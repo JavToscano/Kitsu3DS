@@ -1,6 +1,7 @@
 use crate::exefs::ExeFs;
 use crate::ncch::Ncch;
 use crate::ncsd::Ncsd;
+use crate::romfs::RomFs;
 use crate::smdh::Smdh;
 use crate::testutil::*;
 use crate::{ErrorKind, ReadAt, SeekSource, detect_format, inspect};
@@ -220,5 +221,155 @@ fn mutated_and_truncated_inputs_never_panic() {
     }
     for len in (0..base.len()).step_by(37) {
         let _ = inspect(&base[..len].to_vec());
+    }
+}
+
+#[test]
+fn blz_round_trips_with_and_without_prefix() {
+    let plain: Vec<u8> = (0..6000u32)
+        .map(|i| ((i / 7) % 13) as u8 ^ (i % 3 == 0) as u8)
+        .collect();
+    for prefix in [0usize, 16, 1000] {
+        let packed = compress_blz(&plain, prefix);
+        assert!(
+            packed.len() < plain.len(),
+            "test data should actually compress"
+        );
+        assert_eq!(
+            crate::blz::decompress(&packed).unwrap(),
+            plain,
+            "prefix {prefix}"
+        );
+    }
+    // growth == 0 means "not compressed".
+    let mut raw = vec![7u8; 32];
+    raw[28..].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(crate::blz::decompress(&raw).unwrap(), raw);
+}
+
+#[test]
+fn blz_rejects_hostile_streams() {
+    assert!(crate::blz::decompress(&[1, 2, 3]).is_err());
+    let mut huge = vec![0u8; 16];
+    huge[8..12].copy_from_slice(&(8u32 << 24 | 16).to_le_bytes());
+    huge[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(crate::blz::decompress(&huge).is_err());
+    let mut bad_footer = vec![0u8; 16];
+    bad_footer[8..12].copy_from_slice(&(2u32 << 24 | 99).to_le_bytes());
+    bad_footer[12..16].copy_from_slice(&5u32.to_le_bytes());
+    assert!(crate::blz::decompress(&bad_footer).is_err());
+    let mut x: u64 = 12345;
+    for _ in 0..3000 {
+        let mut d = compress_blz(&vec![1u8; 500], 4);
+        for _ in 0..3 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let i = (x % d.len() as u64) as usize;
+            d[i] = (x >> 8) as u8;
+        }
+        let _ = crate::blz::decompress(&d);
+    }
+}
+
+fn sample_romfs() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("a.txt", b"hello".to_vec()),
+        ("data/b.bin", vec![9u8; 100]),
+        ("data/sub/c.bin", vec![1, 2, 3]),
+        ("z.txt", Vec::new()),
+    ]
+}
+
+#[test]
+fn romfs_lists_reads_and_extracts() {
+    let data = build_ncch(&NcchSpec {
+        romfs: sample_romfs(),
+        ..NcchSpec::default()
+    });
+    let ncch = Ncch::parse(&data, 0).unwrap();
+    let fs = ncch.romfs(&data).unwrap();
+    let mut paths: Vec<&str> = fs.files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["a.txt", "data/b.bin", "data/sub/c.bin", "z.txt"]);
+    assert_eq!(fs.directory_count, 3);
+    assert_eq!(fs.read_file(&data, "a.txt").unwrap(), b"hello");
+    assert_eq!(fs.read_file(&data, "data/sub/c.bin").unwrap(), [1, 2, 3]);
+    assert!(fs.read_file(&data, "missing").is_err());
+
+    let dir = std::env::temp_dir().join(format!("kitsune-romfs-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fs.extract_all(&data, &dir).unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("data/b.bin")).unwrap(),
+        vec![9u8; 100]
+    );
+    assert_eq!(std::fs::read(dir.join("z.txt")).unwrap(), Vec::<u8>::new());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn ncch_without_romfs_reports_it() {
+    let data = build_ncch(&NcchSpec::default());
+    assert!(Ncch::parse(&data, 0).unwrap().romfs(&data).is_err());
+}
+
+#[test]
+fn romfs_rejects_hostile_tables() {
+    let good = build_romfs(&sample_romfs());
+    let l3 = 0x1000;
+    assert!(RomFs::parse(&good, 0, good.len() as u64).is_ok());
+
+    // Directory tree loop: root's first child is the root itself.
+    let mut looped = good.clone();
+    let dir_meta =
+        l3 + u32::from_le_bytes(looped[l3 + 0x0C..l3 + 0x10].try_into().unwrap()) as usize;
+    looped[dir_meta + 8..dir_meta + 12].copy_from_slice(&0u32.to_le_bytes());
+    assert!(RomFs::parse(&looped, 0, looped.len() as u64).is_err());
+
+    // A file named "..".
+    let mut dotdot = good.clone();
+    let file_meta =
+        l3 + u32::from_le_bytes(dotdot[l3 + 0x1C..l3 + 0x20].try_into().unwrap()) as usize;
+    dotdot[file_meta + 0x1C..file_meta + 0x20].copy_from_slice(&4u32.to_le_bytes());
+    dotdot[file_meta + 0x20..file_meta + 0x24].copy_from_slice(&[b'.', 0, b'.', 0]);
+    assert!(RomFs::parse(&dotdot, 0, dotdot.len() as u64).is_err());
+
+    // File data beyond level 3.
+    let mut far = good.clone();
+    far[file_meta + 16..file_meta + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(RomFs::parse(&far, 0, far.len() as u64).is_err());
+
+    // Bad IVFC magic and a level 3 that does not fit.
+    let mut magic = good.clone();
+    magic[0] = 0;
+    assert!(RomFs::parse(&magic, 0, magic.len() as u64).is_err());
+    let mut big = good.clone();
+    big[0x44..0x4C].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(RomFs::parse(&big, 0, big.len() as u64).is_err());
+}
+
+#[test]
+fn romfs_mutations_never_panic() {
+    let base = build_romfs(&sample_romfs());
+    let mut x: u64 = 0xDEAD_BEEF_CAFE_F00D;
+    for _ in 0..4000 {
+        let mut d = base.clone();
+        for _ in 0..4 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let i = if x.is_multiple_of(2) {
+                (x >> 8) as usize % 0x1200
+            } else {
+                (x >> 8) as usize % d.len()
+            };
+            d[i] = (x >> 20) as u8;
+        }
+        if let Ok(fs) = RomFs::parse(&d, 0, d.len() as u64) {
+            for f in &fs.files {
+                let _ = fs.read_file(&d, &f.path);
+            }
+        }
     }
 }

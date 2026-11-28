@@ -4,14 +4,16 @@
 //! field as untrusted, use checked arithmetic, and return structured [`KitsuneError`]s.
 //! Encrypted content is rejected with `UnsupportedEncryption`; no keys are handled here.
 //!
-//! Not implemented yet: RomFS (IVFC) parsing, ExeFS `.code` decompression, CIA, 3DSX, ELF.
+//! Not implemented yet: hash-tree verification, CIA, 3DSX, ELF.
 
+pub mod blz;
 pub mod exefs;
 pub mod exheader;
 pub mod inspect;
 pub mod ncch;
 pub mod ncsd;
 pub mod reader;
+pub mod romfs;
 pub mod smdh;
 
 #[cfg(any(test, feature = "fixtures"))]

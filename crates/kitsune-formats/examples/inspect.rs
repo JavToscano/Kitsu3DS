@@ -35,6 +35,31 @@ fn main() {
                 c.is_encrypted()
             );
             println!("  exefs={:x?} romfs={:x?}", c.exefs, c.romfs);
+            match c.exheader(&src) {
+                Ok(x) => println!("  exheader: {x:x?}"),
+                Err(e) => println!("  exheader failed: {e}"),
+            }
+            match c.code(&src) {
+                Ok(code) => println!(
+                    "  .code decompressed: {:#x} bytes, first words {:02x?}",
+                    code.len(),
+                    &code[..16.min(code.len())]
+                ),
+                Err(e) => println!("  .code failed: {e}"),
+            }
+            match c.romfs(&src) {
+                Ok(r) => {
+                    println!(
+                        "  romfs: {} files, {} dirs",
+                        r.files.len(),
+                        r.directory_count
+                    );
+                    for f in r.files.iter().take(8) {
+                        println!("    {} ({:#x} bytes)", f.path, f.size);
+                    }
+                }
+                Err(e) => println!("  romfs failed: {e}"),
+            }
         }
     }
     match inspect(&src) {

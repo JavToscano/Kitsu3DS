@@ -3,6 +3,7 @@
 use crate::exefs::ExeFs;
 use crate::exheader::ExHeader;
 use crate::reader::{ReadAt, read_array};
+use crate::romfs::RomFs;
 use crate::{invalid, le_u16, le_u32, le_u64};
 use kitsune_errors::{ErrorKind, KitsuneError, Result};
 
@@ -153,5 +154,22 @@ impl Ncch {
         }
         let b: [u8; 0x200] = read_array(src, self.base + EXHEADER_OFFSET)?;
         ExHeader::parse(&b)
+    }
+
+    /// Reads ExeFS `.code`, decompressing it when the extended header says it is compressed.
+    pub fn code(&self, src: &dyn ReadAt) -> Result<Vec<u8>> {
+        let raw = self.exefs(src)?.read_file(src, ".code")?;
+        if self.exheader(src)?.code_compressed {
+            crate::blz::decompress(&raw)
+        } else {
+            Ok(raw)
+        }
+    }
+
+    /// Opens the RomFS file tree. Fails for encrypted content or when there is no RomFS.
+    pub fn romfs(&self, src: &dyn ReadAt) -> Result<RomFs> {
+        self.require_plaintext()?;
+        let r = self.romfs.ok_or_else(|| invalid("NCCH has no RomFS"))?;
+        RomFs::parse(src, self.base + r.offset, r.size)
     }
 }
