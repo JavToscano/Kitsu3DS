@@ -178,7 +178,7 @@ impl Cpu {
         if self.thumb {
             return Err(unsupported("Thumb execution is not implemented yet", pc));
         }
-        let word = mem.read_u32(pc)?;
+        let word = mem.fetch_u32(pc)?;
         let decoded = decode(word).map_err(|e| e.with_context("pc", format!("{pc:#010x}")))?;
         if !self.passes(decoded.cond) {
             self.regs[15] = pc.wrapping_add(4);

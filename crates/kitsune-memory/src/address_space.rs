@@ -1,0 +1,398 @@
+use crate::{Memory, PAGE_SIZE};
+use kitsune_errors::{ErrorKind, KitsuneError, Result};
+use std::ops::BitOr;
+
+const PAGE_COUNT: usize = 1 << 20;
+const PAGE: usize = PAGE_SIZE as usize;
+
+/// Page permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Perm(u8);
+
+impl Perm {
+    /// No access.
+    pub const NONE: Perm = Perm(0);
+    /// Readable.
+    pub const R: Perm = Perm(1);
+    /// Writable.
+    pub const W: Perm = Perm(2);
+    /// Executable.
+    pub const X: Perm = Perm(4);
+    /// Read and write.
+    pub const RW: Perm = Perm(3);
+    /// Read and execute.
+    pub const RX: Perm = Perm(5);
+
+    /// Whether every permission in `other` is granted.
+    pub fn contains(self, other: Perm) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitOr for Perm {
+    type Output = Perm;
+    fn bitor(self, rhs: Perm) -> Perm {
+        Perm(self.0 | rhs.0)
+    }
+}
+
+impl std::fmt::Display for Perm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let c = |p: Perm, ch: char| if self.contains(p) { ch } else { '-' };
+        write!(
+            f,
+            "{}{}{}",
+            c(Perm::R, 'r'),
+            c(Perm::W, 'w'),
+            c(Perm::X, 'x')
+        )
+    }
+}
+
+/// A run of mapped pages with identical permissions, for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    /// First address.
+    pub start: u32,
+    /// Size in bytes.
+    pub size: u64,
+    /// Permissions.
+    pub perm: Perm,
+}
+
+struct Page {
+    data: Box<[u8; PAGE]>,
+    perm: Perm,
+}
+
+/// A 32-bit paged address space with per-page permissions.
+pub struct AddressSpace {
+    pages: Vec<Option<Page>>,
+}
+
+impl Default for AddressSpace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn api_error(msg: &str) -> KitsuneError {
+    KitsuneError::new(ErrorKind::InternalError, msg.to_string())
+}
+
+fn fault(what: &str, address: u32) -> KitsuneError {
+    KitsuneError::new(ErrorKind::InvalidMemoryAccess, what.to_string())
+        .with_context("address", format!("{address:#010x}"))
+}
+
+impl AddressSpace {
+    /// Creates an empty address space.
+    pub fn new() -> Self {
+        let mut pages = Vec::new();
+        pages.resize_with(PAGE_COUNT, || None);
+        Self { pages }
+    }
+
+    fn check_range(address: u32, size: u32) -> Result<(usize, usize)> {
+        if !address.is_multiple_of(PAGE_SIZE) || !size.is_multiple_of(PAGE_SIZE) || size == 0 {
+            return Err(api_error("mappings must be non-empty and page-aligned"));
+        }
+        let end = u64::from(address) + u64::from(size);
+        if end > 1 << 32 {
+            return Err(api_error("mapping exceeds the 32-bit address space"));
+        }
+        Ok((
+            (address / PAGE_SIZE) as usize,
+            (end / u64::from(PAGE_SIZE)) as usize,
+        ))
+    }
+
+    /// Maps `size` zero-filled bytes at `address`.
+    pub fn map_zeroed(&mut self, address: u32, size: u32, perm: Perm) -> Result<()> {
+        let (first, end) = Self::check_range(address, size)?;
+        if self.pages[first..end].iter().any(Option::is_some) {
+            return Err(api_error("mapping overlaps an existing mapping")
+                .with_context("address", format!("{address:#010x}")));
+        }
+        for p in &mut self.pages[first..end] {
+            *p = Some(Page {
+                data: Box::new([0; PAGE]),
+                perm,
+            });
+        }
+        Ok(())
+    }
+
+    /// Maps `size` bytes at `address`, initialised from `bytes` and zero-padded.
+    pub fn map_bytes(&mut self, address: u32, size: u32, bytes: &[u8], perm: Perm) -> Result<()> {
+        if bytes.len() as u64 > u64::from(size) {
+            return Err(api_error("initial data is larger than the mapping"));
+        }
+        self.map_zeroed(address, size, perm)?;
+        let (first, _) = Self::check_range(address, size)?;
+        for (i, chunk) in bytes.chunks(PAGE).enumerate() {
+            if let Some(p) = &mut self.pages[first + i] {
+                p.data[..chunk.len()].copy_from_slice(chunk);
+            }
+        }
+        Ok(())
+    }
+
+    /// Unmaps a range (pages that are not mapped are ignored).
+    pub fn unmap(&mut self, address: u32, size: u32) -> Result<()> {
+        let (first, end) = Self::check_range(address, size)?;
+        for p in &mut self.pages[first..end] {
+            *p = None;
+        }
+        Ok(())
+    }
+
+    /// Changes permissions on a fully mapped range.
+    pub fn protect(&mut self, address: u32, size: u32, perm: Perm) -> Result<()> {
+        let (first, end) = Self::check_range(address, size)?;
+        if self.pages[first..end].iter().any(Option::is_none) {
+            return Err(api_error("protect range is not fully mapped"));
+        }
+        for p in self.pages[first..end].iter_mut().flatten() {
+            p.perm = perm;
+        }
+        Ok(())
+    }
+
+    /// Mapped regions in address order, adjacent pages with equal permissions merged.
+    pub fn regions(&self) -> Vec<Region> {
+        let mut out: Vec<Region> = Vec::new();
+        for (i, p) in self.pages.iter().enumerate() {
+            let Some(p) = p else { continue };
+            let start = (i * PAGE) as u32;
+            match out.last_mut() {
+                Some(r) if r.perm == p.perm && u64::from(r.start) + r.size == u64::from(start) => {
+                    r.size += PAGE as u64
+                }
+                _ => out.push(Region {
+                    start,
+                    size: PAGE as u64,
+                    perm: p.perm,
+                }),
+            }
+        }
+        out
+    }
+
+    fn page(&self, address: u32, need: Perm, what: &str) -> Result<&Page> {
+        match &self.pages[(address / PAGE_SIZE) as usize] {
+            None => Err(fault(&format!("{what} of unmapped memory"), address)),
+            Some(p) if !p.perm.contains(need) => Err(fault(
+                &format!("{what} denied by page permissions ({})", p.perm),
+                address,
+            )),
+            Some(p) => Ok(p),
+        }
+    }
+
+    fn page_mut(&mut self, address: u32) -> Result<&mut Page> {
+        match &mut self.pages[(address / PAGE_SIZE) as usize] {
+            None => Err(fault("write of unmapped memory", address)),
+            Some(p) if !p.perm.contains(Perm::W) => Err(fault(
+                &format!("write denied by page permissions ({})", p.perm),
+                address,
+            )),
+            Some(p) => Ok(p),
+        }
+    }
+
+    /// Reads `len` bytes (read permission required on every page touched).
+    pub fn read_bytes(&self, address: u32, len: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(len.min(1 << 20));
+        for i in 0..len {
+            out.push(self.read_u8(address.wrapping_add(i as u32))?);
+        }
+        Ok(out)
+    }
+
+    /// Writes bytes (write permission required on every page touched).
+    pub fn write_bytes(&mut self, address: u32, data: &[u8]) -> Result<()> {
+        for (i, b) in data.iter().enumerate() {
+            self.write_u8(address.wrapping_add(i as u32), *b)?;
+        }
+        Ok(())
+    }
+
+    fn read_n<const N: usize>(&self, address: u32, need: Perm, what: &str) -> Result<[u8; N]> {
+        let off = (address % PAGE_SIZE) as usize;
+        let mut out = [0u8; N];
+        if off + N <= PAGE {
+            out.copy_from_slice(&self.page(address, need, what)?.data[off..off + N]);
+        } else {
+            for (i, b) in out.iter_mut().enumerate() {
+                let a = address.wrapping_add(i as u32);
+                *b = self.page(a, need, what)?.data[(a % PAGE_SIZE) as usize];
+            }
+        }
+        Ok(out)
+    }
+
+    fn write_n<const N: usize>(&mut self, address: u32, value: [u8; N]) -> Result<()> {
+        let off = (address % PAGE_SIZE) as usize;
+        if off + N <= PAGE {
+            self.page_mut(address)?.data[off..off + N].copy_from_slice(&value);
+            return Ok(());
+        }
+        // Check every page first so a faulting access writes nothing.
+        for i in 0..N {
+            let a = address.wrapping_add(i as u32);
+            self.page(a, Perm::W, "write")?;
+        }
+        for (i, b) in value.iter().enumerate() {
+            let a = address.wrapping_add(i as u32);
+            self.page_mut(a)?.data[(a % PAGE_SIZE) as usize] = *b;
+        }
+        Ok(())
+    }
+}
+
+impl Memory for AddressSpace {
+    fn read_u8(&self, a: u32) -> Result<u8> {
+        Ok(self.read_n::<1>(a, Perm::R, "read")?[0])
+    }
+    fn read_u16(&self, a: u32) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.read_n(a, Perm::R, "read")?))
+    }
+    fn read_u32(&self, a: u32) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.read_n(a, Perm::R, "read")?))
+    }
+    fn write_u8(&mut self, a: u32, v: u8) -> Result<()> {
+        self.write_n(a, [v])
+    }
+    fn write_u16(&mut self, a: u32, v: u16) -> Result<()> {
+        self.write_n(a, v.to_le_bytes())
+    }
+    fn write_u32(&mut self, a: u32, v: u32) -> Result<()> {
+        self.write_n(a, v.to_le_bytes())
+    }
+    fn fetch_u32(&self, a: u32) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.read_n(
+            a,
+            Perm::X,
+            "instruction fetch",
+        )?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(r: Result<impl std::fmt::Debug>) -> ErrorKind {
+        r.unwrap_err().kind()
+    }
+
+    #[test]
+    fn maps_reads_and_writes() {
+        let mut m = AddressSpace::new();
+        m.map_bytes(0x10_0000, 0x2000, &[1, 2, 3, 4], Perm::RW)
+            .unwrap();
+        assert_eq!(m.read_u32(0x10_0000).unwrap(), 0x0403_0201);
+        assert_eq!(m.read_u8(0x10_0001).unwrap(), 2);
+        m.write_u16(0x10_0ffe, 0xBEEF).unwrap();
+        assert_eq!(m.read_u16(0x10_0ffe).unwrap(), 0xBEEF);
+        assert_eq!(m.read_u8(0x10_1fff).unwrap(), 0);
+    }
+
+    #[test]
+    fn accesses_can_cross_pages() {
+        let mut m = AddressSpace::new();
+        m.map_zeroed(0x1000, 0x2000, Perm::RW).unwrap();
+        m.write_u32(0x1ffe, 0xAABB_CCDD).unwrap();
+        assert_eq!(m.read_u32(0x1ffe).unwrap(), 0xAABB_CCDD);
+        assert_eq!(m.read_u8(0x2000).unwrap(), 0xBB);
+    }
+
+    #[test]
+    fn faults_are_reported_with_the_address() {
+        let mut m = AddressSpace::new();
+        m.map_zeroed(0x1000, 0x1000, Perm::R).unwrap();
+        assert_eq!(kind(m.read_u8(0x5000)), ErrorKind::InvalidMemoryAccess);
+        assert_eq!(
+            kind(m.write_u8(0x1000, 1)),
+            ErrorKind::InvalidMemoryAccess,
+            "read-only page"
+        );
+        let e = m.fetch_u32(0x1000).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidMemoryAccess);
+        assert!(e.to_string().contains("0x00001000"));
+    }
+
+    #[test]
+    fn a_faulting_cross_page_write_changes_nothing() {
+        let mut m = AddressSpace::new();
+        m.map_zeroed(0x1000, 0x1000, Perm::RW).unwrap();
+        m.map_zeroed(0x2000, 0x1000, Perm::R).unwrap();
+        assert!(m.write_u32(0x1ffe, 0xFFFF_FFFF).is_err());
+        assert_eq!(m.read_u16(0x1ffe).unwrap(), 0);
+    }
+
+    #[test]
+    fn execute_permission_is_enforced_for_fetches() {
+        let mut m = AddressSpace::new();
+        m.map_bytes(0x1000, 0x1000, &[0x78, 0x56, 0x34, 0x12], Perm::RX)
+            .unwrap();
+        assert_eq!(m.fetch_u32(0x1000).unwrap(), 0x1234_5678);
+        m.protect(0x1000, 0x1000, Perm::RW).unwrap();
+        assert!(m.fetch_u32(0x1000).is_err());
+    }
+
+    #[test]
+    fn mapping_misuse_is_rejected() {
+        let mut m = AddressSpace::new();
+        m.map_zeroed(0x1000, 0x1000, Perm::RW).unwrap();
+        assert_eq!(
+            kind(m.map_zeroed(0x1000, 0x1000, Perm::RW)),
+            ErrorKind::InternalError,
+            "overlap"
+        );
+        assert!(m.map_zeroed(0x1001, 0x1000, Perm::RW).is_err(), "unaligned");
+        assert!(m.map_zeroed(0x1000, 0, Perm::RW).is_err(), "empty");
+        assert!(
+            m.map_zeroed(0xFFFF_F000, 0x2000, Perm::RW).is_err(),
+            "past 4 GiB"
+        );
+        assert!(
+            m.map_bytes(0x8000, 0x1000, &[0; 0x1001], Perm::RW).is_err(),
+            "data too large"
+        );
+        assert!(
+            m.protect(0x1000, 0x2000, Perm::R).is_err(),
+            "partially unmapped"
+        );
+        m.unmap(0x1000, 0x1000).unwrap();
+        assert!(m.read_u8(0x1000).is_err());
+    }
+
+    #[test]
+    fn regions_merge_adjacent_pages() {
+        let mut m = AddressSpace::new();
+        m.map_zeroed(0x1000, 0x2000, Perm::RX).unwrap();
+        m.map_zeroed(0x3000, 0x1000, Perm::RW).unwrap();
+        m.map_zeroed(0x9000, 0x1000, Perm::RW).unwrap();
+        let r = m.regions();
+        assert_eq!(r.len(), 3);
+        assert_eq!(
+            (r[0].start, r[0].size, r[0].perm),
+            (0x1000, 0x2000, Perm::RX)
+        );
+        assert_eq!(r[0].perm.to_string(), "r-x");
+    }
+
+    #[test]
+    fn top_of_address_space_is_usable() {
+        let mut m = AddressSpace::new();
+        m.map_zeroed(0xFFFF_F000, 0x1000, Perm::RW).unwrap();
+        m.write_u32(0xFFFF_FFFC, 7).unwrap();
+        assert_eq!(m.read_u32(0xFFFF_FFFC).unwrap(), 7);
+        assert!(
+            m.read_u32(0xFFFF_FFFE).is_err(),
+            "wraps into unmapped page 0"
+        );
+    }
+}

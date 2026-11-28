@@ -1,0 +1,38 @@
+//! Guest memory.
+//!
+//! [`Memory`] is the interface the CPU uses. [`AddressSpace`] is a 4 GiB paged address space with
+//! per-page permissions; [`FlatMemory`] is a permissionless RAM block for tests and tools.
+//!
+//! Pages are owned by one address space. Shared memory (the same backing at several addresses)
+//! is not supported yet and will change the page representation.
+
+mod address_space;
+mod flat;
+
+pub use address_space::{AddressSpace, Perm, Region};
+pub use flat::FlatMemory;
+
+use kitsune_errors::Result;
+
+/// Size of a page in bytes.
+pub const PAGE_SIZE: u32 = 0x1000;
+
+/// Guest memory as seen by the CPU. Accesses may be unaligned and are little-endian.
+pub trait Memory {
+    /// Reads a byte.
+    fn read_u8(&self, address: u32) -> Result<u8>;
+    /// Reads a halfword.
+    fn read_u16(&self, address: u32) -> Result<u16>;
+    /// Reads a word.
+    fn read_u32(&self, address: u32) -> Result<u32>;
+    /// Writes a byte.
+    fn write_u8(&mut self, address: u32, value: u8) -> Result<()>;
+    /// Writes a halfword.
+    fn write_u16(&mut self, address: u32, value: u16) -> Result<()>;
+    /// Writes a word.
+    fn write_u32(&mut self, address: u32, value: u32) -> Result<()>;
+    /// Fetches an instruction word. Implementations with permissions require execute access.
+    fn fetch_u32(&self, address: u32) -> Result<u32> {
+        self.read_u32(address)
+    }
+}

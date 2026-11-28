@@ -1,0 +1,13 @@
+[package]
+name = "kitsune-memory"
+description = "Guest memory for Kitsu3DS: paged address space with permissions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kitsune-errors = { path = "../kitsune-errors" }
+
+[lints]
+workspace = true

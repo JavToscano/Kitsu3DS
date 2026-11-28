@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 kitsune-errors = { path = "../kitsune-errors" }
+kitsune-memory = { path = "../kitsune-memory" }
 
 [dev-dependencies]
 kitsune-formats = { path = "../kitsune-formats" }
