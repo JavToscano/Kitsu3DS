@@ -537,6 +537,8 @@ impl Kernel {
                         &mut ServiceContext {
                             handles: &mut self.handles,
                             events: &mut self.events,
+                            mem: &mut *mem,
+                            tls: cpu.tls,
                         },
                     );
                     self.services.insert(service.clone(), svc);
@@ -594,6 +596,7 @@ impl Kernel {
                 self.record(KernelEvent::UnsupportedCommand {
                     service: "srv:".into(),
                     header: req.header,
+                    params: req.normal.iter().chain(&req.translate).copied().collect(),
                 });
                 IpcResponse::result(req.command_id, ResultCode::INVALID_COMMAND_HEADER)
             }

@@ -67,8 +67,12 @@ fn main() {
             KernelEvent::UnsupportedService { name } => {
                 println!("  unsupported service/port requested: {name}")
             }
-            KernelEvent::UnsupportedCommand { service, header } => {
-                println!("  unsupported command on {service}: {header:#010x}")
+            KernelEvent::UnsupportedCommand {
+                service,
+                header,
+                params,
+            } => {
+                println!("  unsupported command on {service}: {header:#010x} params {params:x?}")
             }
             KernelEvent::DebugString(s) => println!("  debug: {s}"),
             KernelEvent::Svc { number, args } => println!("  svc {number:#04x} {args:x?}"),

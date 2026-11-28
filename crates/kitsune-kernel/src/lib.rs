@@ -15,7 +15,8 @@ mod svc;
 
 pub use handles::{CURRENT_PROCESS, CURRENT_THREAD, HandleTable, ObjId, Object, ResetType};
 pub use ipc::{
-    COMMAND_BUFFER_OFFSET, COMMAND_WORDS, HleService, IpcRequest, IpcResponse, ServiceContext,
+    COMMAND_BUFFER_OFFSET, COMMAND_WORDS, GuestBuffer, HleService, IpcRequest, IpcResponse,
+    ServiceContext,
 };
 pub use result::ResultCode;
 pub use sched::{MAX_PRIORITY, RunOutcome, TLS_BASE, Thread, ThreadState, Wait};
@@ -97,6 +98,8 @@ pub enum KernelEvent {
         service: String,
         /// IPC header word.
         header: u32,
+        /// Normal parameters followed by translate parameters, for diagnosis.
+        params: Vec<u32>,
     },
     /// Text from `OutputDebugString`.
     DebugString(String),

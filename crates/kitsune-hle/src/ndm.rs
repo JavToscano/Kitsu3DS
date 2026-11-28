@@ -62,54 +62,35 @@ impl HleService for Ndm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kitsune_kernel::{HandleTable, KernelEvent};
-
-    fn call(
-        ndm: &mut Ndm,
-        events: &mut Vec<KernelEvent>,
-        header: u32,
-        normal: &[u32],
-    ) -> IpcResponse {
-        let mut handles = HandleTable::new();
-        let mut words = [0u32; 64];
-        words[0] = header;
-        words[1..1 + normal.len()].copy_from_slice(normal);
-        let request = IpcRequest::parse(&words).unwrap();
-        ndm.dispatch(
-            &request,
-            &mut ServiceContext {
-                handles: &mut handles,
-                events,
-            },
-        )
-        .unwrap()
-    }
+    use crate::testbed::TestBed;
+    use kitsune_kernel::KernelEvent;
 
     #[test]
     fn daemon_commands_are_accepted_and_recorded() {
-        let (mut ndm, mut events) = (Ndm::new(), Vec::new());
+        let (mut ndm, mut bed) = (Ndm::new(), TestBed::new());
         assert_eq!(
-            call(&mut ndm, &mut events, 0x0014_0040, &[1]).words(),
+            bed.call(&mut ndm, 0x0014_0040, &[1]).words(),
             &[0x0014_0040, 0]
         );
         assert_eq!(
-            call(&mut ndm, &mut events, 0x0006_0040, &[1]).words(),
+            bed.call(&mut ndm, 0x0006_0040, &[1]).words(),
             &[0x0006_0040, 0]
         );
         assert_eq!((ndm.override_mask, ndm.suspend_mask), (Some(1), Some(1)));
-        assert!(events.is_empty());
+        assert!(bed.events.is_empty());
     }
 
     #[test]
     fn other_commands_are_refused_and_reported() {
-        let (mut ndm, mut events) = (Ndm::new(), Vec::new());
-        let r = call(&mut ndm, &mut events, 0x0001_0000, &[]);
+        let (mut ndm, mut bed) = (Ndm::new(), TestBed::new());
+        let r = bed.call(&mut ndm, 0x0001_0000, &[]);
         assert_eq!(r.words()[1], ResultCode::INVALID_COMMAND_HEADER.0);
         assert_eq!(
-            events,
+            bed.events,
             [KernelEvent::UnsupportedCommand {
                 service: "ndm:u".into(),
-                header: 0x0001_0000
+                header: 0x0001_0000,
+                params: vec![]
             }]
         );
     }

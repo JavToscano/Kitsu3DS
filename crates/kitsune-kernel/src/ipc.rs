@@ -4,6 +4,7 @@ use crate::KernelEvent;
 use crate::handles::HandleTable;
 use crate::result::ResultCode;
 use kitsune_errors::Result;
+use kitsune_memory::{AddressSpace, Memory};
 
 /// Words in a thread's IPC command buffer.
 pub const COMMAND_WORDS: usize = 64;
@@ -76,6 +77,73 @@ pub struct ServiceContext<'a> {
     pub handles: &'a mut HandleTable,
     /// Kernel diagnostics.
     pub events: &'a mut Vec<KernelEvent>,
+    /// The calling process's memory, for buffers named in the request.
+    pub mem: &'a mut AddressSpace,
+    /// Thread-local storage address of the calling thread (where the command buffer lives).
+    pub tls: u32,
+}
+
+/// Offset of the static buffer descriptors inside the thread-local storage.
+const STATIC_BUFFERS_OFFSET: u32 = 0x180;
+
+/// A buffer in guest memory named by an IPC descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestBuffer {
+    /// Guest address.
+    pub address: u32,
+    /// Size in bytes.
+    pub size: u32,
+}
+
+impl GuestBuffer {
+    /// The static-buffer descriptor word for slot 0 (`size << 14 | id << 10 | 2`).
+    pub fn descriptor(self) -> u32 {
+        (self.size << 14) | 0x2
+    }
+}
+
+impl ServiceContext<'_> {
+    /// The receive buffer the caller registered in static-buffer slot `index` (descriptor type 2),
+    /// or `None` if the slot holds no static buffer descriptor.
+    pub fn static_buffer(&self, index: u32) -> Result<Option<GuestBuffer>> {
+        let at = self.tls.wrapping_add(STATIC_BUFFERS_OFFSET + index * 8);
+        let (desc, address) = (
+            self.mem.read_u32(at)?,
+            self.mem.read_u32(at.wrapping_add(4))?,
+        );
+        Ok((desc & 0xF == 0x2).then_some(GuestBuffer {
+            address,
+            size: desc >> 14,
+        }))
+    }
+
+    /// Writes `data` at the start of `buffer`, failing if it does not fit.
+    pub fn write_buffer(&mut self, buffer: GuestBuffer, data: &[u8]) -> Result<()> {
+        if data.len() as u64 > u64::from(buffer.size) {
+            return Err(kitsune_errors::KitsuneError::new(
+                kitsune_errors::ErrorKind::InvalidMemoryAccess,
+                "reply does not fit in the caller's buffer",
+            )
+            .with_context("size", data.len().to_string())
+            .with_context("capacity", buffer.size.to_string()));
+        }
+        self.mem.write_bytes(buffer.address, data)
+    }
+
+    /// Reads a mapped buffer from the translate parameters: a read-only (`size << 4 | 0xA`),
+    /// write-only (`| 0xC`) or read-write (`| 0xE`) descriptor followed by the address. Returns the
+    /// buffer described at translate word `at` and the descriptor's low nibble.
+    pub fn mapped_buffer(request: &IpcRequest, at: usize) -> Option<(GuestBuffer, u32)> {
+        let desc = *request.translate.get(at)?;
+        let address = *request.translate.get(at + 1)?;
+        matches!(desc & 0xF, 0xA | 0xC | 0xE).then_some((
+            GuestBuffer {
+                address,
+                size: desc >> 4,
+            },
+            desc & 0xF,
+        ))
+    }
 }
 
 impl ServiceContext<'_> {
@@ -85,6 +153,12 @@ impl ServiceContext<'_> {
         self.events.push(KernelEvent::UnsupportedCommand {
             service: service.to_string(),
             header: request.header,
+            params: request
+                .normal
+                .iter()
+                .chain(&request.translate)
+                .copied()
+                .collect(),
         });
         IpcResponse::result(request.command_id, ResultCode::INVALID_COMMAND_HEADER)
     }
