@@ -322,6 +322,13 @@ impl Memory for AddressSpace {
     fn write_u32(&mut self, a: u32, v: u32) -> Result<()> {
         self.write_n(a, v.to_le_bytes())
     }
+    fn fetch_u16(&self, a: u32) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.read_n(
+            a,
+            Perm::X,
+            "instruction fetch",
+        )?))
+    }
     fn fetch_u32(&self, a: u32) -> Result<u32> {
         Ok(u32::from_le_bytes(self.read_n(
             a,
@@ -392,6 +399,16 @@ mod tests {
         assert_eq!(m.fetch_u32(0x1000).unwrap(), 0x1234_5678);
         m.protect(0x1000, 0x1000, Perm::RW).unwrap();
         assert!(m.fetch_u32(0x1000).is_err());
+    }
+
+    #[test]
+    fn thumb_fetches_need_execute_permission_too() {
+        let mut m = AddressSpace::new();
+        m.map_bytes(0x1000, 0x1000, &[0x34, 0x12], Perm::RX)
+            .unwrap();
+        assert_eq!(m.fetch_u16(0x1000).unwrap(), 0x1234);
+        m.protect(0x1000, 0x1000, Perm::R).unwrap();
+        assert!(m.fetch_u16(0x1000).is_err());
     }
 
     #[test]

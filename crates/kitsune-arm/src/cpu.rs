@@ -158,10 +158,8 @@ impl Cpu {
     fn branch(&mut self, next_pc: &mut u32, target: u32, interwork: bool) {
         if interwork {
             self.thumb = target & 1 == 1;
-            *next_pc = target & !1;
-        } else {
-            *next_pc = target & !3;
         }
+        *next_pc = target & if self.thumb { !1 } else { !3 };
     }
 
     fn write_reg(&mut self, next_pc: &mut u32, rd: u8, value: u32, interwork: bool) {
@@ -172,19 +170,45 @@ impl Cpu {
         }
     }
 
+    fn bias(&self) -> u32 {
+        if self.thumb { 4 } else { 8 }
+    }
+
+    /// Value written to LR by a branch with link: the next instruction, with bit 0 set in Thumb.
+    fn link_address(&self, pc: u32, size: u32) -> u32 {
+        if self.thumb {
+            pc.wrapping_add(size) | 1
+        } else {
+            pc.wrapping_add(4)
+        }
+    }
+
     /// Executes one instruction.
     pub fn step(&mut self, mem: &mut dyn Memory) -> Result<StepEvent> {
         let pc = self.regs[15];
-        if self.thumb {
-            return Err(unsupported("Thumb execution is not implemented yet", pc));
-        }
-        let word = mem.fetch_u32(pc)?;
-        let decoded = decode(word).map_err(|e| e.with_context("pc", format!("{pc:#010x}")))?;
+        let (decoded, size) = if self.thumb {
+            let hw = mem.fetch_u16(pc)?;
+            let second = if crate::thumb::is_pair_prefix(hw) {
+                mem.fetch_u16(pc.wrapping_add(2)).ok()
+            } else {
+                None
+            };
+            crate::thumb::decode_thumb(hw, second)
+                .map_err(|e| e.with_context("pc", format!("{pc:#010x}")))?
+        } else {
+            let word = mem.fetch_u32(pc)?;
+            (
+                decode(word).map_err(|e| e.with_context("pc", format!("{pc:#010x}")))?,
+                4,
+            )
+        };
+        let size = u32::from(size);
         if !self.passes(decoded.cond) {
-            self.regs[15] = pc.wrapping_add(4);
+            self.regs[15] = pc.wrapping_add(size);
             return Ok(StepEvent::Executed);
         }
-        let mut next_pc = pc.wrapping_add(4);
+        let mut next_pc = pc.wrapping_add(size);
+        let bias = self.bias();
         let mut event = StepEvent::Executed;
         match decoded.inst {
             Inst::DataProc {
@@ -289,23 +313,24 @@ impl Cpu {
             }
             Inst::Branch { link, offset } => {
                 if link {
-                    self.regs[14] = pc.wrapping_add(4);
+                    self.regs[14] = self.link_address(pc, size);
                 }
-                let target = pc.wrapping_add(8).wrapping_add(offset as u32);
+                let target = pc.wrapping_add(bias).wrapping_add(offset as u32);
                 self.branch(&mut next_pc, target, false);
             }
             Inst::BranchExchange { link, rm } => {
-                let target = self.read(rm, 8);
+                let target = self.read(rm, bias);
                 if link {
-                    self.regs[14] = pc.wrapping_add(4);
+                    self.regs[14] = self.link_address(pc, size);
                 }
                 self.branch(&mut next_pc, target, true);
             }
             Inst::BlxImm { offset } => {
-                self.regs[14] = pc.wrapping_add(4);
-                let target = pc.wrapping_add(8).wrapping_add(offset as u32);
-                self.thumb = true;
-                next_pc = target & !1;
+                self.regs[14] = self.link_address(pc, size);
+                let target = pc.wrapping_add(bias).wrapping_add(offset as u32);
+                // From ARM the target is Thumb; from Thumb it is ARM and word aligned.
+                self.thumb = !self.thumb;
+                next_pc = target & if self.thumb { !1 } else { !3 };
             }
             Inst::Swi { imm } => event = StepEvent::Svc(imm),
             other => self.exec_extra(mem, other)?,
@@ -324,11 +349,12 @@ impl Cpu {
         op2: Operand2,
     ) -> Result<()> {
         let pc = self.regs[15];
-        let bias = if matches!(op2, Operand2::RegReg { .. }) {
-            12
-        } else {
-            8
-        };
+        let bias = self.bias()
+            + if matches!(op2, Operand2::RegReg { .. }) {
+                4
+            } else {
+                0
+            };
         let a = self.read(rn, bias);
         let (b, shifter_carry) = match op2 {
             Operand2::Imm { imm8, rotate } => {
@@ -336,10 +362,10 @@ impl Cpu {
                 (v, if rotate == 0 { self.c } else { v >> 31 == 1 })
             }
             Operand2::RegImm { rm, shift, amount } => {
-                self.shift_imm(shift, self.read(rm, 8), u32::from(amount))
+                self.shift_imm(shift, self.read(rm, self.bias()), u32::from(amount))
             }
             Operand2::RegReg { rm, shift, rs } => {
-                self.shift_reg(shift, self.read(rm, 12), self.read(rs, 12) & 0xFF)
+                self.shift_reg(shift, self.read(rm, bias), self.read(rs, bias) & 0xFF)
             }
         };
         if rd == 15 && s && !op.is_test() {
@@ -404,11 +430,17 @@ impl Cpu {
                 pc,
             ));
         }
-        let base = self.read(rn, 8);
+        let base = if rn == 15 {
+            // Literal loads use the word-aligned PC (already aligned in ARM state).
+            self.read(rn, self.bias()) & !3
+        } else {
+            self.regs[usize::from(rn)]
+        };
         let off = match offset {
             MemOffset::Imm(i) => u32::from(i),
             MemOffset::Reg { rm, shift, amount } => {
-                self.shift_imm(shift, self.read(rm, 8), u32::from(amount)).0
+                self.shift_imm(shift, self.read(rm, self.bias()), u32::from(amount))
+                    .0
             }
         };
         let moved = if up {
@@ -599,6 +631,14 @@ impl Cpu {
         let pc = self.regs[15];
         match inst {
             Inst::Hint { .. } | Inst::Pld => {}
+            Inst::AddPcSp { rd, sp, imm } => {
+                let base = if sp {
+                    self.regs[13]
+                } else {
+                    self.regs[15].wrapping_add(self.bias()) & !3
+                };
+                self.regs[usize::from(rd)] = base.wrapping_add(u32::from(imm));
+            }
             Inst::Clrex => self.exclusive = None,
             Inst::Vfp { .. }
             | Inst::VfpMem { .. }

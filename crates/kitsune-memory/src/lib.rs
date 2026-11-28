@@ -35,4 +35,8 @@ pub trait Memory {
     fn fetch_u32(&self, address: u32) -> Result<u32> {
         self.read_u32(address)
     }
+    /// Fetches a Thumb instruction halfword. Implementations with permissions require execute access.
+    fn fetch_u16(&self, address: u32) -> Result<u16> {
+        self.read_u16(address)
+    }
 }

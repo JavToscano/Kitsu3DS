@@ -236,6 +236,12 @@ pub enum Inst {
     Hint {
         hint: u8,
     },
+    /// Thumb `ADD Rd, PC|SP, #imm` (the PC form uses the word-aligned PC).
+    AddPcSp {
+        rd: u8,
+        sp: bool,
+        imm: u16,
+    },
     /// `SXTB/SXTH/UXTB/UXTH` and their accumulate forms (`rn` is `Some` for `SXTAB` etc.).
     Extend {
         signed: bool,
@@ -469,6 +475,8 @@ impl Inst {
                 (false, ExtKind::Byte16, false) => "uxtb16",
                 (false, ExtKind::Byte16, true) => "uxtab16",
             },
+            Inst::AddPcSp { sp: true, .. } => "add",
+            Inst::AddPcSp { .. } => "adr",
             Inst::Rev { op, .. } => match op {
                 RevOp::Rev => "rev",
                 RevOp::Rev16 => "rev16",

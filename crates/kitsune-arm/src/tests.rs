@@ -127,7 +127,7 @@ fn undecodable_words_are_reported_not_guessed() {
 }
 
 #[test]
-fn faults_and_thumb_are_errors() {
+fn faults_and_undecodable_thumb_are_errors() {
     use kitsune_errors::ErrorKind;
     let mut mem = FlatMemory::new(16);
     let mut cpu = Cpu::new(0x1000);
@@ -137,6 +137,7 @@ fn faults_and_thumb_are_errors() {
     );
     cpu.regs[15] = 0;
     cpu.thumb = true;
+    mem.write_u16(0, 0xDE00).unwrap(); // UDF
     assert_eq!(
         cpu.step(&mut mem).unwrap_err().kind(),
         ErrorKind::UnsupportedInstruction
@@ -392,4 +393,186 @@ fn vfp_nan_propagation_flush_to_zero_and_modes() {
         r.unwrap_err().kind(),
         kitsune_errors::ErrorKind::UnsupportedInstruction
     );
+}
+
+// ---- Thumb ----
+
+const THUMB_BASE: u32 = 0x800;
+
+/// Runs Thumb halfwords entered from ARM state: `add r0, pc, #1; bx r0` jumps to the first
+/// halfword, placed at `THUMB_BASE + 8`. Stops at the first `svc`.
+fn run_thumb(halves: &[u16]) -> (Cpu, FlatMemory, u32) {
+    let mut mem = FlatMemory::new(0x1000);
+    mem.load_words(THUMB_BASE, &[0xE28F_0001, 0xE12F_FF10])
+        .unwrap();
+    for (i, h) in halves.iter().enumerate() {
+        mem.write_u16(THUMB_BASE + 8 + 2 * i as u32, *h).unwrap();
+    }
+    let mut cpu = Cpu::new(THUMB_BASE);
+    cpu.regs[13] = 0x300;
+    for _ in 0..10_000 {
+        if let StepEvent::Svc(n) = cpu.step(&mut mem).unwrap() {
+            return (cpu, mem, n);
+        }
+    }
+    panic!("program did not finish");
+}
+
+use crate::thumb_programs::*;
+
+#[test]
+fn bx_enters_thumb_state() {
+    let (c, _, svc) = run_thumb(T_ALU);
+    assert!(c.thumb);
+    assert_eq!(svc, 0);
+    assert_eq!(c.regs[15], THUMB_BASE + 8 + 2 * T_ALU.len() as u32);
+}
+
+#[test]
+fn thumb_alu_with_flag_setting() {
+    let (c, _, _) = run_thumb(T_ALU);
+    assert_eq!(c.regs[3], 0x3C);
+    assert_eq!(c.regs[4], 0xFC, "ORRS");
+    assert_eq!(c.regs[5], 0xCC, "EORS");
+    assert_eq!(c.regs[6], 0xC3, "BICS");
+    assert_eq!(c.regs[7], 360, "MULS");
+    assert_eq!(c.regs[2], 0x30, "ANDS");
+    assert_eq!(
+        (c.regs[0], c.regs[1]),
+        (0xFFFF_FFFF, 0xFFFF_FFFF),
+        "MVNS, ASRS"
+    );
+}
+
+#[test]
+fn thumb_shifts_negation_and_carry() {
+    let (c, _, _) = run_thumb(T_ALU2);
+    assert_eq!(c.regs[1], 0xFFFF_FFFB, "NEGS");
+    assert_eq!(c.regs[2], 16, "LSLS by register");
+    assert_eq!(c.regs[3], 0x10, "LSRS by register");
+    assert_eq!(c.regs[4], 4, "RORS by register");
+    assert_eq!(c.regs[6], 0x100);
+    assert_eq!(c.regs[7], 0, "ADCS used the cleared carry");
+}
+
+#[test]
+fn thumb_branches_and_loops() {
+    let (c, _, _) = run_thumb(T_BRANCH);
+    assert_eq!(c.regs[0], 55);
+    assert_eq!(c.regs[2], 1, "BNE not taken when equal");
+    assert_eq!(c.regs[3], 0, "unconditional B skips the next instruction");
+}
+
+#[test]
+fn thumb_loads_and_stores() {
+    let (c, m, _) = run_thumb(T_MEMORY);
+    assert_eq!(c.regs[2], 16, "r2 was reused as the LDRSB offset register");
+    assert_eq!(c.regs[3], 0xFFFF_FF80, "LDRSB with a register offset");
+    assert_eq!(c.regs[5], 0x12, "register-offset STR/LDR");
+    assert_eq!(c.regs[7], 0x34, "STRH/LDRH");
+    assert_eq!(c.regs[1], 0x300, "MOV Rd, SP");
+    assert_eq!(m.read_u16(0x10C).unwrap(), 0x34);
+    assert_eq!(m.read_u32(0x108).unwrap(), 0x12);
+}
+
+#[test]
+fn thumb_stack_and_block_transfers() {
+    let (c, m, _) = run_thumb(T_STACK);
+    assert_eq!(c.regs[13], 0x200);
+    assert_eq!((c.regs[4], c.regs[5]), (4, 5), "PUSH/POP");
+    assert_eq!(m.read_u32(0x1F8).unwrap(), 4);
+    assert_eq!(m.read_u32(0x1FC).unwrap(), 5);
+    assert_eq!((c.regs[6], c.regs[7]), (7, 8), "STMIA/LDMIA");
+    assert_eq!(c.regs[1], 0x408, "LDMIA writes back");
+}
+
+#[test]
+fn thumb_high_registers() {
+    let (c, _, _) = run_thumb(T_HI);
+    assert_eq!((c.regs[1], c.regs[2], c.regs[8]), (5, 10, 10));
+    assert!(c.z, "CMP r8, r3 was equal");
+}
+
+#[test]
+fn thumb_extend_and_reverse() {
+    let (c, _, _) = run_thumb(T_EXTEND);
+    assert_eq!(c.regs[1], 0xFFFF_FFFF, "SXTB");
+    assert_eq!(c.regs[2], 0xFF, "UXTB");
+    assert_eq!((c.regs[3], c.regs[4]), (0x7FFF, 0x7FFF), "SXTH, UXTH");
+    assert_eq!(c.regs[6], 0x3412_0000, "REV");
+    assert_eq!(c.regs[7], 0x0000_3412, "REV16");
+}
+
+#[test]
+fn thumb_literal_loads_use_the_aligned_pc() {
+    // The disassembler does not emit the literal pool, so splice it in after the branch.
+    let mut p = T_LITERAL[..4].to_vec();
+    p.extend_from_slice(&[0x5678, 0x1234, 0xDEF0, 0x9ABC]);
+    p.extend_from_slice(&T_LITERAL[4..]);
+    let (c, _, _) = run_thumb(&p);
+    assert_eq!(c.regs[0], 0x1234_5678);
+    assert_eq!(c.regs[1], 0x9ABC_DEF0);
+    assert_eq!(
+        c.regs[2],
+        THUMB_BASE + 8 + 8,
+        "ADR gives the address of the literal"
+    );
+}
+
+#[test]
+fn thumb_bl_and_bx_return() {
+    // bl +4 ; svc #2 ; nop ; movs r0,#7 ; bx lr
+    let (c, _, svc) = run_thumb(&[0xF000, 0xF802, 0xDF02, 0xBF00, 0x2007, 0x4770]);
+    assert_eq!((svc, c.regs[0]), (2, 7));
+    assert_eq!(
+        c.regs[14],
+        THUMB_BASE + 8 + 4 + 1,
+        "LR holds the return address with bit 0 set"
+    );
+}
+
+#[test]
+fn thumb_push_lr_pop_pc_returns_in_thumb_state() {
+    // movs r4,#0x99 ; bl +4 ; svc #4 ; nop ; push {r4,lr} ; movs r4,#3 ; movs r0,#5 ; pop {r4,pc}
+    let program = [
+        0x2499u16, 0xF000, 0xF802, 0xDF04, 0xBF00, 0xB510, 0x2403, 0x2005, 0xBD10,
+    ];
+    let (c, _, svc) = run_thumb(&program);
+    assert_eq!(svc, 4);
+    assert_eq!(c.regs[0], 5);
+    assert_eq!(c.regs[4], 0x99, "POP restored r4");
+    assert!(c.thumb);
+}
+
+#[test]
+fn thumb_blx_switches_to_arm_and_back() {
+    // blx +4 (to ARM) ; svc #3 ; nop ; ARM: mov r0,#9 ; bx lr
+    let (c, _, svc) = run_thumb(&[
+        0xF000, 0xE802, 0xDF03, 0xBF00, 0x0009, 0xE3A0, 0xFF1E, 0xE12F,
+    ]);
+    assert_eq!((svc, c.regs[0]), (3, 9));
+    assert!(c.thumb, "BX LR with bit 0 set returns to Thumb");
+}
+
+#[test]
+fn thumb_decoder_rejects_what_it_does_not_implement() {
+    use crate::thumb::decode_thumb;
+    use kitsune_errors::ErrorKind;
+    for hw in [
+        0xDE00u16, 0xBE00, 0xB672, 0xB650, 0xBF08, 0xB400, 0xC000, 0xE800, 0xF800,
+    ] {
+        assert_eq!(
+            decode_thumb(hw, None).unwrap_err().kind(),
+            ErrorKind::UnsupportedInstruction,
+            "{hw:#06x}"
+        );
+    }
+    // BL prefix needs its suffix.
+    assert!(decode_thumb(0xF000, None).is_err());
+    assert!(decode_thumb(0xF000, Some(0x1234)).is_err());
+    // Every halfword decodes or errors without panicking.
+    for hw in 0..=u16::MAX {
+        let _ = decode_thumb(hw, Some(0xF800));
+        let _ = decode_thumb(hw, Some(0xE800));
+    }
 }

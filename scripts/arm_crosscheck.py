@@ -1,10 +1,11 @@
 # Compares kitsune-arm mnemonics (mine.txt) with llvm-objdump output (big.dis) word by word.
 # Run through scripts/arm_crosscheck.sh; it reads both files from the current directory.
-import re,collections,sys
+import re,collections,sys,os
+STRIDE=int(os.environ.get('STRIDE','4'))
 mine=[l.strip() for l in open('mine.txt')]
 conds=['eq','ne','cs','hs','cc','lo','mi','pl','vs','vc','hi','ls','ge','lt','gt','le','al','']
-mybases={'and','eor','sub','rsb','add','adc','sbc','rsc','tst','teq','cmp','cmn','orr','mov','bic','mvn','mul','mla','umull','umlal','smull','smlal','clz','ldr','ldrb','ldrh','ldrsb','ldrsh','ldrd','str','strb','strh','strd','ldm','stm','b','bl','bx','blx','svc','sxtb','sxtab','sxth','sxtah','sxtb16','sxtab16','uxtb','uxtab','uxth','uxtah','uxtb16','uxtab16','rev','rev16','revsh','pkhbt','pkhtb','ssat','ssat16','usat','usat16','qadd','qsub','qdadd','qdsub','smlabb','smlabt','smlatb','smlatt','smulbb','smulbt','smultb','smultt','smlalbb','smlalbt','smlaltb','smlaltt','smlawb','smlawt','smulwb','smulwt','smlad','smladx','smuad','smuadx','smlsd','smlsdx','smusd','smusdx','umaal','ldrex','ldrexd','ldrexb','ldrexh','strex','strexd','strexb','strexh','clrex','pld','mrs','msr','mrc','mcr','vmla','vmls','vnmla','vnmls','vmul','vnmul','vadd','vsub','vdiv','vmov','vabs','vneg','vsqrt','vcmp','vcmpe','vcvt','vcvtr','vldr','vstr','vldmia','vldmdb','vstmia','vstmdb','vpush','vpop','vmrs','vmsr','nop','yield','wfe','wfi','sev','ldrt','ldrbt','strt','strbt'}
-alias={'lsl':'mov','lsr':'mov','asr':'mov','ror':'mov','rrx':'mov','push':'stm','pop':'ldm'}
+mybases={'and','eor','sub','rsb','add','adc','sbc','rsc','tst','teq','cmp','cmn','orr','mov','bic','mvn','mul','mla','umull','umlal','smull','smlal','clz','ldr','ldrb','ldrh','ldrsb','ldrsh','ldrd','str','strb','strh','strd','ldm','stm','b','bl','bx','blx','svc','sxtb','sxtab','sxth','sxtah','sxtb16','sxtab16','uxtb','uxtab','uxth','uxtah','uxtb16','uxtab16','rev','rev16','revsh','pkhbt','pkhtb','ssat','ssat16','usat','usat16','qadd','qsub','qdadd','qdsub','smlabb','smlabt','smlatb','smlatt','smulbb','smulbt','smultb','smultt','smlalbb','smlalbt','smlaltb','smlaltt','smlawb','smlawt','smulwb','smulwt','smlad','smladx','smuad','smuadx','smlsd','smlsdx','smusd','smusdx','umaal','ldrex','ldrexd','ldrexb','ldrexh','strex','strexd','strexb','strexh','clrex','pld','mrs','msr','mrc','mcr','vmla','vmls','vnmla','vnmls','vmul','vnmul','vadd','vsub','vdiv','vmov','vabs','vneg','vsqrt','vcmp','vcmpe','vcvt','vcvtr','vldr','vstr','vldmia','vldmdb','vstmia','vstmdb','vpush','vpop','vmrs','vmsr','adr','nop','yield','wfe','wfi','sev','ldrt','ldrbt','strt','strbt'}
+alias={'neg':'rsb','lsl':'mov','lsr':'mov','asr':'mov','ror':'mov','rrx':'mov','push':'stm','pop':'ldm'}
 for p in ('stm','ldm'):
     for s in ('ia','ib','da','db','fd','fa','ed','ea'): alias[p+s]=p
 def norm(t):
@@ -23,8 +24,8 @@ def norm(t):
     return t
 dis={}
 for l in open('big.dis'):
-    m=re.match(r'\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+(\S+)',l)
-    if m: dis[int(m.group(1),16)//4]=(m.group(3).lower(),l.strip())
+    m=re.match(r'\s*([0-9a-f]+):\s+(?:[0-9a-f]{8}|[0-9a-f]{4}(?:\s+[0-9a-f]{4})?)\s+(\S+)',l)
+    if m: dis[int(m.group(1),16)//STRIDE]=(m.group(2).lower(),l.strip())
 agree=0;mism=collections.Counter();gap=collections.Counter();fp=collections.Counter();unk_both=0
 ex_m={};ex_fp={};ex_gap={}
 for i,mm in enumerate(mine):
