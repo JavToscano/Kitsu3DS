@@ -8,3 +8,6 @@
 local.properties
 .idea/
 .DS_Store
+
+# Private local test dumps, never committed
+/tests/local/

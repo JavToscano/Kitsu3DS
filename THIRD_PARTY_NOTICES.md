@@ -1,4 +1,12 @@
 # Third-Party Notices
 
-No third-party source code is vendored yet. Rust crates.io dependencies (serde, serde_json) are resolved through `Cargo.lock`.
-Upstream projects audited in K3DS-000 are not included; see docs/UPSTREAM_AUDIT.md.
+No third-party 3DS emulator or recompiler code is included (see docs/adr/ADR-013-from-scratch.md).
+
+General-purpose Rust crates resolved through `Cargo.lock`:
+
+| Crate | Used by | Purpose | License |
+|---|---|---|---|
+| serde, serde_json | kitsune-types | serialization | MIT OR Apache-2.0 |
+| sha2 | kitsune-formats | streaming SHA-256 of source files | MIT OR Apache-2.0 |
+
+Licenses above are the crates' published declarations and should be re-verified with `cargo deny` once it is added to CI.

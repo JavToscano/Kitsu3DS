@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kitsune-errors", "crates/kitsune-types"]
+members = ["crates/kitsune-errors", "crates/kitsune-types", "crates/kitsune-formats"]
 
 [workspace.package]
 version = "0.0.1"

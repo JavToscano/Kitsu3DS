@@ -1,0 +1,19 @@
+[package]
+name = "kitsune-formats"
+description = "Nintendo 3DS container parsers (NCSD, NCCH, ExeFS, ExHeader, SMDH)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Exposes synthetic fixture builders to other crates' tests.
+fixtures = []
+
+[dependencies]
+kitsune-errors = { path = "../kitsune-errors" }
+kitsune-types = { path = "../kitsune-types" }
+sha2 = "0.10"
+
+[lints]
+workspace = true
