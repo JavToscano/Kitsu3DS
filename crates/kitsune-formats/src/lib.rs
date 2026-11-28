@@ -12,6 +12,7 @@ pub mod exheader;
 pub mod inspect;
 pub mod ncch;
 pub mod ncsd;
+pub mod png;
 pub mod reader;
 pub mod romfs;
 pub mod smdh;

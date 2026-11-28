@@ -40,6 +40,52 @@ pub struct SmdhTitle {
     pub publisher: String,
 }
 
+/// A decoded image: `rgba` is `width * height * 4` bytes, top row first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IconImage {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// 8-bit RGBA pixels.
+    pub rgba: Vec<u8>,
+}
+
+/// Position of pixel `i` (0..64) inside an 8x8 tile: the 3DS stores pixels in Morton (Z) order.
+fn morton_8x8(i: usize) -> (usize, usize) {
+    let x = (i & 1) | ((i >> 1) & 2) | ((i >> 2) & 4);
+    let y = ((i >> 1) & 1) | ((i >> 2) & 2) | ((i >> 3) & 4);
+    (x, y)
+}
+
+/// Decodes a square RGB565 image stored as row-major 8x8 tiles of Morton-ordered pixels.
+fn decode_tiled_rgb565(data: &[u8], size: usize) -> IconImage {
+    let tiles_per_row = size / 8;
+    let mut rgba = vec![255u8; size * size * 4];
+    for (index, px) in data.as_chunks::<2>().0.iter().enumerate() {
+        let (tile, within) = (index / 64, index % 64);
+        let (tx, ty) = (tile % tiles_per_row, tile / tiles_per_row);
+        let (px_x, px_y) = morton_8x8(within);
+        let (x, y) = (tx * 8 + px_x, ty * 8 + px_y);
+        let v = u16::from_le_bytes(*px);
+        let (r, g, b) = (
+            u32::from(v >> 11),
+            u32::from((v >> 5) & 0x3F),
+            u32::from(v & 0x1F),
+        );
+        let o = (y * size + x) * 4;
+        // Expand 5/6-bit channels to 8 bits by replicating the high bits.
+        rgba[o] = ((r << 3) | (r >> 2)) as u8;
+        rgba[o + 1] = ((g << 2) | (g >> 4)) as u8;
+        rgba[o + 2] = ((b << 3) | (b >> 2)) as u8;
+    }
+    IconImage {
+        width: size as u32,
+        height: size as u32,
+        rgba,
+    }
+}
+
 /// Parsed SMDH.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Smdh {
@@ -94,6 +140,16 @@ impl Smdh {
             small_icon: b[SMALL_ICON_OFFSET..SMALL_ICON_OFFSET + SMALL_ICON_SIZE].to_vec(),
             large_icon: b[LARGE_ICON_OFFSET..LARGE_ICON_OFFSET + LARGE_ICON_SIZE].to_vec(),
         })
+    }
+
+    /// The 24x24 icon decoded to RGBA.
+    pub fn small_icon_image(&self) -> IconImage {
+        decode_tiled_rgb565(&self.small_icon, 24)
+    }
+
+    /// The 48x48 icon decoded to RGBA.
+    pub fn large_icon_image(&self) -> IconImage {
+        decode_tiled_rgb565(&self.large_icon, 48)
     }
 
     /// English title if non-empty, otherwise the first non-empty one.

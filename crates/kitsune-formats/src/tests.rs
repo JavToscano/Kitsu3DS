@@ -373,3 +373,56 @@ fn romfs_mutations_never_panic() {
         }
     }
 }
+
+#[test]
+fn icons_decode_from_morton_tiles_to_rgba() {
+    // Build a 48x48 image where pixel (x, y) has a unique colour, tile and Morton-encode it the
+    // way the hardware format does, and check the decoder restores every pixel.
+    let colour = |x: usize, y: usize| -> u16 {
+        let r = (x % 32) as u16;
+        let g = ((y * 5 + x) % 64) as u16;
+        let b = ((x * 3 + y * 7) % 32) as u16;
+        (r << 11) | (g << 5) | b
+    };
+    let mut tiled = vec![0u8; 48 * 48 * 2];
+    for y in 0..48usize {
+        for x in 0..48usize {
+            let (tile, (tx, ty)) = ((y / 8) * 6 + x / 8, (x % 8, y % 8));
+            let morton = (0..3).fold(0usize, |m, bit| {
+                m | ((tx >> bit & 1) << (2 * bit)) | ((ty >> bit & 1) << (2 * bit + 1))
+            });
+            let at = (tile * 64 + morton) * 2;
+            tiled[at..at + 2].copy_from_slice(&colour(x, y).to_le_bytes());
+        }
+    }
+    let mut smdh = build_smdh("t", "l", "p", 1);
+    smdh[0x24C0..0x24C0 + tiled.len()].copy_from_slice(&tiled);
+    let img = Smdh::parse(&smdh).unwrap().large_icon_image();
+    assert_eq!((img.width, img.height), (48, 48));
+    for y in 0..48usize {
+        for x in 0..48usize {
+            let c = colour(x, y);
+            let (r, g, b) = (
+                u32::from(c >> 11),
+                u32::from((c >> 5) & 0x3F),
+                u32::from(c & 0x1F),
+            );
+            let o = (y * 48 + x) * 4;
+            assert_eq!(
+                &img.rgba[o..o + 4],
+                &[
+                    ((r << 3) | (r >> 2)) as u8,
+                    ((g << 2) | (g >> 4)) as u8,
+                    ((b << 3) | (b >> 2)) as u8,
+                    255
+                ],
+                "pixel ({x},{y})"
+            );
+        }
+    }
+    let small = Smdh::parse(&smdh).unwrap().small_icon_image();
+    assert_eq!(
+        (small.width, small.height, small.rgba.len()),
+        (24, 24, 24 * 24 * 4)
+    );
+}
