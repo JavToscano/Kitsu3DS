@@ -1,5 +1,6 @@
 //! IPC command buffer encoding and the HLE service interface.
 
+use crate::KernelEvent;
 use crate::handles::HandleTable;
 use crate::result::ResultCode;
 use kitsune_errors::Result;
@@ -73,6 +74,20 @@ impl IpcResponse {
 pub struct ServiceContext<'a> {
     /// The process handle table.
     pub handles: &'a mut HandleTable,
+    /// Kernel diagnostics.
+    pub events: &'a mut Vec<KernelEvent>,
+}
+
+impl ServiceContext<'_> {
+    /// Records that `service` received a command it does not implement and returns the failure
+    /// response to send back. Use this instead of inventing a successful reply.
+    pub fn unsupported_command(&mut self, service: &str, request: &IpcRequest) -> IpcResponse {
+        self.events.push(KernelEvent::UnsupportedCommand {
+            service: service.to_string(),
+            header: request.header,
+        });
+        IpcResponse::result(request.command_id, ResultCode::INVALID_COMMAND_HEADER)
+    }
 }
 
 /// A high-level-emulated service.

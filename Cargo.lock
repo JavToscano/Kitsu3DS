@@ -85,12 +85,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "kitsune-kernel"
+name = "kitsune-hle"
 version = "0.0.1"
 dependencies = [
  "kitsune-arm",
  "kitsune-errors",
  "kitsune-formats",
+ "kitsune-kernel",
+ "kitsune-memory",
+]
+
+[[package]]
+name = "kitsune-kernel"
+version = "0.0.1"
+dependencies = [
+ "kitsune-arm",
+ "kitsune-errors",
  "kitsune-memory",
 ]
 

@@ -536,6 +536,7 @@ impl Kernel {
                         &req,
                         &mut ServiceContext {
                             handles: &mut self.handles,
+                            events: &mut self.events,
                         },
                     );
                     self.services.insert(service.clone(), svc);
@@ -573,12 +574,17 @@ impl Kernel {
                 let mut bytes = [0u8; 8];
                 bytes[..4].copy_from_slice(&req.normal[0].to_le_bytes());
                 bytes[4..].copy_from_slice(&req.normal[1].to_le_bytes());
-                let name = String::from_utf8_lossy(&bytes[..len]).into_owned();
+                let requested = String::from_utf8_lossy(&bytes[..len]).into_owned();
+                let name = self
+                    .aliases
+                    .get(&requested)
+                    .cloned()
+                    .unwrap_or_else(|| requested.clone());
                 if self.services.contains_key(&name) {
                     let h = self.handles.insert(Object::Session { service: name });
                     IpcResponse::new(0x0005, &[ResultCode::SUCCESS.0], &[0, h])
                 } else {
-                    self.record(KernelEvent::UnsupportedService { name });
+                    self.record(KernelEvent::UnsupportedService { name: requested });
                     IpcResponse::result(0x0005, ResultCode::SERVICE_NOT_FOUND)
                 }
             }

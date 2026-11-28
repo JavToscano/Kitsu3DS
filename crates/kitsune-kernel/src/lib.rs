@@ -139,6 +139,7 @@ pub struct Kernel {
     /// All threads ever created, including exited ones.
     pub threads: Vec<Thread>,
     pub(crate) services: HashMap<String, Box<dyn HleService>>,
+    pub(crate) aliases: HashMap<String, String>,
     pub(crate) committed: u32,
     pub(crate) linear_next: u32,
     pub(crate) ticks: u64,
@@ -161,6 +162,7 @@ impl Kernel {
             quantum: 100_000,
             threads: Vec::new(),
             services: HashMap::new(),
+            aliases: HashMap::new(),
             committed: 0,
             linear_next: LINEAR_BASE,
             ticks: 0,
@@ -174,6 +176,12 @@ impl Kernel {
     /// Registers an HLE service that `srv:` can hand out.
     pub fn register_service(&mut self, service: Box<dyn HleService>) {
         self.services.insert(service.name().to_string(), service);
+    }
+
+    /// Makes `alias` resolve to the already registered service `target` (several `srv:` names can
+    /// share one service and its state; access control per name is not modelled).
+    pub fn register_alias(&mut self, alias: &str, target: &str) {
+        self.aliases.insert(alias.to_string(), target.to_string());
     }
 
     pub(crate) fn record(&mut self, event: KernelEvent) {

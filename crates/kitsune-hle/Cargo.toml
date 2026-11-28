@@ -1,0 +1,19 @@
+[package]
+name = "kitsune-hle"
+description = "High-level emulated Horizon services for Kitsu3DS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kitsune-errors = { path = "../kitsune-errors" }
+kitsune-kernel = { path = "../kitsune-kernel" }
+
+[dev-dependencies]
+kitsune-arm = { path = "../kitsune-arm" }
+kitsune-formats = { path = "../kitsune-formats" }
+kitsune-memory = { path = "../kitsune-memory" }
+
+[lints]
+workspace = true

@@ -31,6 +31,7 @@ fn main() {
     } = load_process(std::path::Path::new(path));
     let mut kernel = Kernel::new(KernelConfig::old3ds(system_mode).expect("system mode"));
     kernel.trace_svcs = args.iter().any(|a| a == "--trace-svcs");
+    kitsune_hle::register_all(&mut kernel);
     kernel.install(&mut memory).unwrap();
     kernel
         .create_main_thread(&mut memory, entry, STACK_TOP, priority)

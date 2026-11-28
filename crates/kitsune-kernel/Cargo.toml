@@ -11,8 +11,5 @@ kitsune-errors = { path = "../kitsune-errors" }
 kitsune-memory = { path = "../kitsune-memory" }
 kitsune-arm = { path = "../kitsune-arm" }
 
-[dev-dependencies]
-kitsune-formats = { path = "../kitsune-formats" }
-
 [lints]
 workspace = true
