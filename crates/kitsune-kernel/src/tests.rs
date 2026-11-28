@@ -6,10 +6,12 @@ const TLS: u32 = 0x1FF8_2000;
 
 fn setup() -> (Kernel, Cpu, AddressSpace) {
     let mut mem = AddressSpace::new();
-    let kernel = Kernel::new(KernelConfig::old3ds(0).unwrap());
+    let mut kernel = Kernel::new(KernelConfig::old3ds(0).unwrap());
     kernel.install(&mut mem).unwrap();
-    mem.map_zeroed(TLS, 0x1000, Perm::RW).unwrap();
     mem.map_zeroed(0x0010_0000, 0x1000, Perm::RW).unwrap();
+    kernel
+        .create_main_thread(&mut mem, 0x0010_0000, 0x0010_1000, 0x30)
+        .unwrap();
     let mut cpu = Cpu::new(0x0010_0000);
     cpu.tls = TLS;
     (kernel, cpu, mem)
@@ -174,15 +176,18 @@ fn handles_events_mutexes_and_semaphores() {
     call(&mut k, &mut cpu, &mut mem, 0x24, &[ev, 0, 0, 0]).unwrap();
     assert_eq!(cpu.regs[0], ResultCode::TIMEOUT.0, "one-shot events clear");
     // An infinite wait on an unsignalled event can never finish with one thread.
-    let e = call(
-        &mut k,
-        &mut cpu,
-        &mut mem,
-        0x24,
-        &[ev, 0, u32::MAX, u32::MAX],
-    )
-    .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::RuntimeCrash);
+    assert_eq!(
+        call(
+            &mut k,
+            &mut cpu,
+            &mut mem,
+            0x24,
+            &[ev, 0, u32::MAX, u32::MAX]
+        )
+        .unwrap(),
+        SvcOutcome::Blocked,
+        "an infinite wait on an unsignalled event blocks the thread"
+    );
 
     call(&mut k, &mut cpu, &mut mem, 0x15, &[0, 1, 3]).unwrap();
     let sem = cpu.regs[1];
@@ -220,8 +225,10 @@ fn address_arbiter_waits_are_deadlocks_with_one_thread() {
     assert_eq!(cpu.regs[0], 0, "signal succeeds");
     call(&mut k, &mut cpu, &mut mem, 0x22, &[arb, 0x0010_0000, 1, 3]).unwrap();
     assert_eq!(cpu.regs[0], 0, "5 is not less than 3: no wait");
-    let e = call(&mut k, &mut cpu, &mut mem, 0x22, &[arb, 0x0010_0000, 1, 9]).unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::RuntimeCrash);
+    assert_eq!(
+        call(&mut k, &mut cpu, &mut mem, 0x22, &[arb, 0x0010_0000, 1, 9]).unwrap(),
+        SvcOutcome::Blocked
+    );
     call(&mut k, &mut cpu, &mut mem, 0x22, &[arb, 0x0010_0000, 4, 9]).unwrap();
     assert_eq!(cpu.regs[0], ResultCode::TIMEOUT.0);
     assert_eq!(
@@ -342,17 +349,27 @@ fn process_info_debug_output_break_and_exit() {
     call(&mut k, &mut cpu, &mut mem, 0x3D, &[0x0010_0000, 5]).unwrap();
     assert!(k.events.contains(&KernelEvent::DebugString("hello".into())));
 
-    let t0 = {
-        call(&mut k, &mut cpu, &mut mem, 0x28, &[]).unwrap();
-        (u64::from(cpu.regs[1]) << 32) | u64::from(cpu.regs[0])
-    };
-    call(&mut k, &mut cpu, &mut mem, 0x0A, &[1_000_000_000, 0]).unwrap();
-    call(&mut k, &mut cpu, &mut mem, 0x28, &[]).unwrap();
-    let t1 = (u64::from(cpu.regs[1]) << 32) | u64::from(cpu.regs[0]);
-    assert!(
-        t1 - t0 >= 268_000_000,
-        "a one second sleep advances the tick counter by about 268M"
+    let before = k.ticks;
+    assert_eq!(
+        call(&mut k, &mut cpu, &mut mem, 0x0A, &[1_000_000_000, 0]).unwrap(),
+        SvcOutcome::Blocked
     );
+    let deadline = match &k.threads[0].state {
+        ThreadState::Waiting(Wait::Sleep { deadline }) => *deadline,
+        other => panic!("expected a sleeping thread, got {other:?}"),
+    };
+    assert!(
+        deadline - before >= 268_000_000,
+        "a one second sleep is about 268M ticks"
+    );
+    k.update_waiters();
+    assert!(
+        matches!(k.threads[0].state, ThreadState::Waiting(_)),
+        "not expired yet"
+    );
+    k.ticks = deadline;
+    k.update_waiters();
+    assert_eq!(k.threads[0].state, ThreadState::Ready);
 
     assert_eq!(
         call(&mut k, &mut cpu, &mut mem, 0x3C, &[2]).unwrap(),
@@ -362,4 +379,189 @@ fn process_info_debug_output_break_and_exit() {
         call(&mut k, &mut cpu, &mut mem, 0x03, &[]).unwrap(),
         SvcOutcome::Exit
     );
+}
+
+// ---- scheduler, driven by assembled programs ----
+
+use crate::thread_programs::*;
+
+const CODE: u32 = 0x0010_0000;
+const DATA: u32 = 0x0020_0000;
+
+fn boot(words: &[u32]) -> (Kernel, AddressSpace) {
+    let mut mem = AddressSpace::new();
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    mem.map_bytes(CODE, 0x1000, &bytes, Perm::RX).unwrap();
+    mem.map_zeroed(DATA, 0x1000, Perm::RW).unwrap();
+    mem.map_zeroed(0x002F_0000, 0x0003_0000, Perm::RW).unwrap();
+    let mut k = Kernel::new(KernelConfig::old3ds(0).unwrap());
+    k.install(&mut mem).unwrap();
+    k.create_main_thread(&mut mem, CODE, 0x0032_0000, 0x30)
+        .unwrap();
+    (k, mem)
+}
+
+fn finish(words: &[u32]) -> Kernel {
+    let (mut k, mut mem) = boot(words);
+    assert_eq!(k.run(&mut mem, 1_000_000).unwrap(), RunOutcome::ProcessExit);
+    k
+}
+
+fn reg(k: &Kernel, r: usize) -> u32 {
+    k.threads[0].cpu.regs[r]
+}
+
+#[test]
+fn a_blocked_thread_is_woken_by_another_threads_signal() {
+    let k = finish(EVENT_HANDOFF);
+    assert_eq!(reg(&k, 7), 0, "wait succeeded");
+    assert_eq!(reg(&k, 8), 0x77, "the child wrote before signalling");
+    assert!(
+        k.events
+            .iter()
+            .any(|e| matches!(e, KernelEvent::ThreadSwitch { from: 1, to: 2 }))
+    );
+}
+
+#[test]
+fn higher_priority_threads_preempt_and_lower_ones_wait() {
+    let k = finish(PRIORITIES);
+    assert_eq!(
+        reg(&k, 5),
+        1,
+        "a higher-priority thread ran as soon as it was created"
+    );
+    assert_eq!(reg(&k, 6), 0, "a lower-priority thread did not run yet");
+    assert_eq!(reg(&k, 7), 1, "it ran while the main thread slept");
+}
+
+#[test]
+fn mutex_ownership_blocks_other_threads_until_release() {
+    let k = finish(MUTEX);
+    assert_eq!(
+        reg(&k, 6),
+        0,
+        "the child was blocked while main held the mutex"
+    );
+    assert_eq!(reg(&k, 8), 0, "ReleaseMutex by the owner succeeds");
+    assert_eq!(reg(&k, 7), 0xAA, "the child acquired it after the release");
+}
+
+#[test]
+fn address_arbiter_wait_and_signal() {
+    let k = finish(ARBITER);
+    assert_eq!(reg(&k, 6), 0, "the waiter is blocked until signalled");
+    assert_eq!(reg(&k, 7), 0xBB, "SIGNAL woke it");
+}
+
+#[test]
+fn sleeping_threads_wake_in_deadline_order() {
+    let k = finish(SLEEP_ORDER);
+    assert_eq!(reg(&k, 7), 2, "two log entries");
+    assert_eq!(
+        (reg(&k, 5), reg(&k, 6)),
+        (0x59, 0x58),
+        "Y (1 ms) before X (3 ms)"
+    );
+}
+
+#[test]
+fn wait_synchronization_n_any_and_all() {
+    let k = finish(WAIT_N);
+    assert_eq!(
+        (reg(&k, 8), reg(&k, 7)),
+        (0, 1),
+        "any: success with the index of the second event"
+    );
+    assert_eq!(reg(&k, 9), 0, "all: satisfied once both were signalled");
+}
+
+#[test]
+fn waiting_on_a_thread_handle_finishes_when_it_exits() {
+    let k = finish(THREAD_EXIT_WAIT);
+    assert_eq!((reg(&k, 7), reg(&k, 8)), (0, 0x42));
+}
+
+#[test]
+fn deadlock_is_detected_and_describes_the_blocked_threads() {
+    let (mut k, mut mem) = boot(DEADLOCK);
+    let e = k.run(&mut mem, 1_000_000).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::RuntimeCrash);
+    assert!(
+        e.to_string().contains("deadlock") && e.to_string().contains("thread 1"),
+        "{e}"
+    );
+}
+
+#[test]
+fn equal_priority_busy_waiting_is_resolved_by_the_quantum() {
+    let (mut k, mut mem) = boot(SPIN);
+    k.quantum = 1_000;
+    assert_eq!(k.run(&mut mem, 5_000_000).unwrap(), RunOutcome::ProcessExit);
+    assert_eq!(mem.read_u32(DATA).unwrap(), 1);
+}
+
+#[test]
+fn the_step_budget_stops_a_runaway_program() {
+    // `b .`: an infinite loop.
+    let (mut k, mut mem) = boot(&[0xEAFF_FFFE]);
+    assert_eq!(k.run(&mut mem, 10_000).unwrap(), RunOutcome::StepLimit);
+}
+
+#[test]
+fn unsupported_svcs_stop_the_run_with_the_thread_named() {
+    // svc #0x7f
+    let (mut k, mut mem) = boot(&[0xEF00_007F]);
+    let e = k.run(&mut mem, 100).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::UnsupportedService);
+    assert!(e.to_string().contains("thread=1"), "{e}");
+}
+
+#[test]
+fn duplicated_handles_share_the_object() {
+    let (mut k, mut cpu, mut mem) = setup();
+    call(&mut k, &mut cpu, &mut mem, 0x17, &[0, 1]).unwrap(); // sticky event
+    let ev = cpu.regs[1];
+    call(&mut k, &mut cpu, &mut mem, 0x27, &[0, ev]).unwrap();
+    let dup = cpu.regs[1];
+    assert_ne!(dup, ev);
+    call(&mut k, &mut cpu, &mut mem, 0x18, &[dup]).unwrap();
+    call(&mut k, &mut cpu, &mut mem, 0x24, &[ev, 0, 0, 0]).unwrap();
+    assert_eq!(
+        cpu.regs[0], 0,
+        "signalled through the duplicate, observed through the original"
+    );
+    // The object survives closing one handle and goes with the last.
+    call(&mut k, &mut cpu, &mut mem, 0x23, &[ev]).unwrap();
+    call(&mut k, &mut cpu, &mut mem, 0x24, &[dup, 0, 0, 0]).unwrap();
+    assert_eq!(cpu.regs[0], 0);
+    call(&mut k, &mut cpu, &mut mem, 0x23, &[dup]).unwrap();
+    call(&mut k, &mut cpu, &mut mem, 0x24, &[dup, 0, 0, 0]).unwrap();
+    assert_eq!(cpu.regs[0], ResultCode::INVALID_HANDLE.0);
+}
+
+#[test]
+fn thread_ids_priorities_and_mutex_ownership_errors() {
+    let (mut k, mut cpu, mut mem) = setup();
+    call(&mut k, &mut cpu, &mut mem, 0x37, &[0, CURRENT_THREAD]).unwrap();
+    assert_eq!((cpu.regs[0], cpu.regs[1]), (0, 1));
+    call(&mut k, &mut cpu, &mut mem, 0x27, &[0, CURRENT_THREAD]).unwrap();
+    let h = cpu.regs[1];
+    call(&mut k, &mut cpu, &mut mem, 0x0B, &[0, h]).unwrap();
+    assert_eq!((cpu.regs[0], cpu.regs[1]), (0, 0x30));
+    call(&mut k, &mut cpu, &mut mem, 0x0C, &[h, 0x20]).unwrap();
+    assert_eq!(cpu.regs[0], 0);
+    assert_eq!(k.threads[0].priority, 0x20);
+    call(&mut k, &mut cpu, &mut mem, 0x0C, &[h, 0x40]).unwrap();
+    assert_eq!(
+        cpu.regs[0],
+        ResultCode::INVALID_ENUM_VALUE.0,
+        "priority above 0x3f"
+    );
+
+    // Releasing a mutex that is not held (or not owned) fails.
+    call(&mut k, &mut cpu, &mut mem, 0x13, &[0, 0]).unwrap();
+    let m = cpu.regs[1];
+    call(&mut k, &mut cpu, &mut mem, 0x14, &[m]).unwrap();
+    assert_eq!(cpu.regs[0], ResultCode::NOT_OWNER.0);
 }

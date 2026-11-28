@@ -1,4 +1,7 @@
 //! Kernel objects and the handle table.
+//!
+//! Handles refer to objects by id so duplicated handles share state (a duplicated event handle
+//! signals the same event). An object lives until its last handle is closed.
 
 use std::collections::HashMap;
 
@@ -7,6 +10,9 @@ pub const CURRENT_THREAD: u32 = 0xFFFF_8000;
 /// Pseudo-handle meaning "the current process".
 pub const CURRENT_PROCESS: u32 = 0xFFFF_8001;
 
+/// Identifies a kernel object independently of the handles that refer to it.
+pub type ObjId = u32;
+
 /// Event reset behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetType {
@@ -14,7 +20,7 @@ pub enum ResetType {
     OneShot,
     /// Stays signalled until cleared.
     Sticky,
-    /// Signals and clears immediately.
+    /// Signals, releases every current waiter and clears.
     Pulse,
 }
 
@@ -30,10 +36,12 @@ pub enum Object {
         /// Reset behaviour.
         reset: ResetType,
     },
-    /// Mutex (single-threaded for now).
+    /// Mutex, recursive, owned by a thread.
     Mutex {
-        /// Whether it is held.
-        locked: bool,
+        /// Owning thread id, if held.
+        owner: Option<u32>,
+        /// Recursion depth.
+        count: u32,
     },
     /// Semaphore.
     Semaphore {
@@ -42,6 +50,13 @@ pub enum Object {
         /// Maximum count.
         max: i32,
     },
+    /// A thread; signalled once the thread has exited.
+    Thread {
+        /// Thread id.
+        id: u32,
+    },
+    /// The process (a handle to it can be duplicated; waiting on it is not implemented).
+    Process,
     /// Resource limit of the process.
     ResourceLimit,
     /// A client session to a named service.
@@ -54,54 +69,107 @@ pub enum Object {
 /// Maps handle values to objects.
 #[derive(Debug, Default)]
 pub struct HandleTable {
-    objects: HashMap<u32, Object>,
-    next: u32,
+    objects: HashMap<ObjId, Object>,
+    refs: HashMap<ObjId, u32>,
+    handles: HashMap<u32, ObjId>,
+    next_handle: u32,
+    next_object: ObjId,
 }
 
 impl HandleTable {
     /// Creates an empty table. Handles start at 0x100 and increase.
     pub fn new() -> Self {
         Self {
-            objects: HashMap::new(),
-            next: 0x100,
+            next_handle: 0x100,
+            next_object: 1,
+            ..Self::default()
         }
     }
 
-    /// Inserts an object and returns its handle.
+    /// Creates an object and a handle to it.
     pub fn insert(&mut self, object: Object) -> u32 {
-        let h = self.next;
-        self.next += 1;
-        self.objects.insert(h, object);
+        let id = self.next_object;
+        self.next_object += 1;
+        self.objects.insert(id, object);
+        self.refs.insert(id, 1);
+        self.new_handle(id)
+    }
+
+    fn new_handle(&mut self, id: ObjId) -> u32 {
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.handles.insert(h, id);
         h
     }
 
-    /// Looks up an object.
+    /// Creates another handle to the object `handle` refers to.
+    pub fn duplicate(&mut self, handle: u32) -> Option<u32> {
+        let id = *self.handles.get(&handle)?;
+        *self.refs.get_mut(&id)? += 1;
+        Some(self.new_handle(id))
+    }
+
+    /// The object id behind a handle.
+    pub fn obj_id(&self, handle: u32) -> Option<ObjId> {
+        self.handles.get(&handle).copied()
+    }
+
+    /// Looks up an object by handle.
     pub fn get(&self, handle: u32) -> Option<&Object> {
-        self.objects.get(&handle)
+        self.objects.get(self.handles.get(&handle)?)
     }
 
-    /// Looks up an object mutably.
+    /// Looks up an object mutably by handle.
     pub fn get_mut(&mut self, handle: u32) -> Option<&mut Object> {
-        self.objects.get_mut(&handle)
+        let id = *self.handles.get(&handle)?;
+        self.objects.get_mut(&id)
     }
 
-    /// Closes a handle, returning whether it existed.
+    /// Looks up an object by id.
+    pub fn object(&self, id: ObjId) -> Option<&Object> {
+        self.objects.get(&id)
+    }
+
+    /// Looks up an object mutably by id.
+    pub fn object_mut(&mut self, id: ObjId) -> Option<&mut Object> {
+        self.objects.get_mut(&id)
+    }
+
+    /// Mutable access to every object (used for bulk updates such as releasing mutexes).
+    pub fn objects_mut(&mut self) -> impl Iterator<Item = &mut Object> {
+        self.objects.values_mut()
+    }
+
+    /// Closes a handle, returning whether it existed. The object is dropped with its last handle.
     pub fn close(&mut self, handle: u32) -> bool {
-        self.objects.remove(&handle).is_some()
+        let Some(id) = self.handles.remove(&handle) else {
+            return false;
+        };
+        if let Some(r) = self.refs.get_mut(&id) {
+            *r -= 1;
+            if *r == 0 {
+                self.refs.remove(&id);
+                self.objects.remove(&id);
+            }
+        }
+        true
     }
 
-    /// Number of open objects matching `pred`.
+    /// Number of open handles to objects matching `pred`.
     pub fn count(&self, pred: impl Fn(&Object) -> bool) -> usize {
-        self.objects.values().filter(|o| pred(o)).count()
+        self.handles
+            .values()
+            .filter(|id| self.objects.get(id).is_some_and(&pred))
+            .count()
     }
 
     /// Number of open handles.
     pub fn len(&self) -> usize {
-        self.objects.len()
+        self.handles.len()
     }
 
     /// Whether no handles are open.
     pub fn is_empty(&self) -> bool {
-        self.objects.is_empty()
+        self.handles.is_empty()
     }
 }

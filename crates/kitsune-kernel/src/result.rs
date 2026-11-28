@@ -21,6 +21,8 @@ impl ResultCode {
     pub const INVALID_ENUM_VALUE: Self = Self(0xD8E0_07ED);
     /// A value is out of range, for example releasing a semaphore past its maximum (assumed value).
     pub const OUT_OF_RANGE: Self = Self(0xE0E0_1BFD);
+    /// The calling thread does not own the mutex (assumed value).
+    pub const NOT_OWNER: Self = Self(0xD640_03F7);
     /// Wait timed out (assumed value).
     pub const TIMEOUT: Self = Self(0x0940_1BFE);
     /// Malformed or unknown IPC command header (assumed value).

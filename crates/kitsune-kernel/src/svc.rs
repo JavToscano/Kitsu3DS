@@ -3,13 +3,11 @@
 use crate::handles::{CURRENT_PROCESS, CURRENT_THREAD, Object, ResetType};
 use crate::ipc::{COMMAND_BUFFER_OFFSET, COMMAND_WORDS, IpcRequest, IpcResponse, ServiceContext};
 use crate::result::ResultCode;
+use crate::sched::{MAX_PRIORITY, ThreadState, Wait, ns_to_ticks};
 use crate::{HEAP_BASE, HEAP_END, Kernel, KernelEvent, LINEAR_BASE, LINEAR_END, SvcOutcome};
 use kitsune_arm::Cpu;
 use kitsune_errors::{ErrorKind, KitsuneError, Result};
 use kitsune_memory::{AddressSpace, Memory, Perm};
-
-/// System tick frequency (ARM11 clock), used to convert sleeps into ticks.
-const TICKS_PER_SECOND: u128 = 268_111_856;
 
 fn unsupported_svc(number: u32, cpu: &Cpu) -> KitsuneError {
     KitsuneError::new(
@@ -21,14 +19,6 @@ fn unsupported_svc(number: u32, cpu: &Cpu) -> KitsuneError {
     .with_context("r1", format!("{:#x}", cpu.regs[1]))
     .with_context("r2", format!("{:#x}", cpu.regs[2]))
     .with_context("r3", format!("{:#x}", cpu.regs[3]))
-}
-
-fn deadlock(what: &str, cpu: &Cpu) -> KitsuneError {
-    KitsuneError::new(
-        ErrorKind::RuntimeCrash,
-        format!("deadlock: {what} would block the only thread forever"),
-    )
-    .with_context("pc", format!("{:#010x}", cpu.regs[15].wrapping_sub(4)))
 }
 
 fn perm_from_bits(bits: u32) -> Perm {
@@ -49,18 +39,24 @@ fn set_result(cpu: &mut Cpu, code: ResultCode) {
     cpu.regs[0] = code.0;
 }
 
+fn i64_from(lo: u32, hi: u32) -> i64 {
+    (u64::from(lo) | (u64::from(hi) << 32)) as i64
+}
+
 impl Kernel {
-    /// Handles `SVC number`. On success the result code is in `r0` and outputs in `r1...`.
+    /// Handles `SVC number` for the current thread (`cpu` holds its registers). On success the
+    /// result code is in `r0` and outputs in `r1...`.
     ///
-    /// Unimplemented SVCs return `UnsupportedService` (the caller should stop and report), and
-    /// calls that would block the only thread forever return `RuntimeCrash`.
+    /// Unimplemented SVCs return `UnsupportedService` (the caller should stop and report). Calls
+    /// that must wait mark the thread blocked and return [`SvcOutcome::Blocked`]; `r0` is filled in
+    /// when the thread wakes.
     pub fn svc(
         &mut self,
         number: u32,
         cpu: &mut Cpu,
         mem: &mut AddressSpace,
     ) -> Result<SvcOutcome> {
-        self.ticks += 1_000; // placeholder clock: monotonic, not tied to executed cycles
+        self.ticks += 1_000; // fixed SVC cost on the virtual clock
         if self.trace_svcs {
             let args = [cpu.regs[0], cpu.regs[1], cpu.regs[2], cpu.regs[3]];
             self.record(KernelEvent::Svc { number, args });
@@ -69,26 +65,50 @@ impl Kernel {
             0x01 => self.control_memory(cpu, mem),
             0x02 => self.query_memory(cpu, mem),
             0x03 => return Ok(SvcOutcome::Exit),
+            0x08 => self.create_thread_svc(cpu, mem)?,
+            0x09 => {
+                self.exit_current_thread();
+                return Ok(SvcOutcome::ThreadExit);
+            }
             0x0A => {
-                let ns = u128::from(cpu.regs[0]) | (u128::from(cpu.regs[1]) << 32);
-                self.ticks +=
-                    u64::try_from(ns * TICKS_PER_SECOND / 1_000_000_000).unwrap_or(u64::MAX);
+                let ns = i64_from(cpu.regs[0], cpu.regs[1]);
                 set_result(cpu, ResultCode::SUCCESS);
+                if ns <= 0 {
+                    // Yield: stay ready; the scheduler moves this thread behind its peers.
+                    return Ok(SvcOutcome::Continue);
+                }
+                let deadline = self.ticks.saturating_add(ns_to_ticks(ns as u64));
+                self.block(Wait::Sleep { deadline });
+                return Ok(SvcOutcome::Blocked);
+            }
+            0x0B | 0x0C => self.thread_priority_svc(number == 0x0C, cpu),
+            0x11 => {
+                set_result(cpu, ResultCode::SUCCESS);
+                cpu.regs[1] = 0;
             }
             0x13 => {
+                let owner = (cpu.regs[1] != 0).then(|| self.threads[self.cur()].id);
                 let h = self.handles.insert(Object::Mutex {
-                    locked: cpu.regs[1] != 0,
+                    owner,
+                    count: u32::from(owner.is_some()),
                 });
                 set_result(cpu, ResultCode::SUCCESS);
                 cpu.regs[1] = h;
             }
-            0x14 => match self.handles.get_mut(cpu.regs[0]) {
-                Some(Object::Mutex { locked }) => {
-                    *locked = false;
-                    set_result(cpu, ResultCode::SUCCESS);
+            0x14 => {
+                let tid = self.threads[self.cur()].id;
+                match self.handles.get_mut(cpu.regs[0]) {
+                    Some(Object::Mutex { owner, count }) if *owner == Some(tid) => {
+                        *count -= 1;
+                        if *count == 0 {
+                            *owner = None;
+                        }
+                        set_result(cpu, ResultCode::SUCCESS);
+                    }
+                    Some(Object::Mutex { .. }) => set_result(cpu, ResultCode::NOT_OWNER),
+                    _ => set_result(cpu, ResultCode::INVALID_HANDLE),
                 }
-                _ => set_result(cpu, ResultCode::INVALID_HANDLE),
-            },
+            }
             0x15 => {
                 let (count, max) = (cpu.regs[1] as i32, cpu.regs[2] as i32);
                 let h = self.handles.insert(Object::Semaphore { count, max });
@@ -127,8 +147,8 @@ impl Kernel {
                 }
             }
             0x18 | 0x19 => match self.handles.get_mut(cpu.regs[0]) {
-                Some(Object::Event { signaled, reset }) => {
-                    *signaled = number == 0x18 && *reset != ResetType::Pulse;
+                Some(Object::Event { signaled, .. }) => {
+                    *signaled = number == 0x18;
                     set_result(cpu, ResultCode::SUCCESS);
                 }
                 _ => set_result(cpu, ResultCode::INVALID_HANDLE),
@@ -138,7 +158,7 @@ impl Kernel {
                 set_result(cpu, ResultCode::SUCCESS);
                 cpu.regs[1] = h;
             }
-            0x22 => self.arbitrate_address(cpu, mem)?,
+            0x22 => return self.arbitrate_address(cpu, mem),
             0x23 => {
                 let ok = self.handles.close(cpu.regs[0]);
                 set_result(
@@ -150,24 +170,66 @@ impl Kernel {
                     },
                 );
             }
-            0x24 => self.wait_synchronization(cpu)?,
+            0x24 => {
+                let timeout = i64_from(cpu.regs[2], cpu.regs[3]);
+                let Some(obj) = self.handles.obj_id(cpu.regs[0]) else {
+                    set_result(cpu, ResultCode::INVALID_HANDLE);
+                    return Ok(SvcOutcome::Continue);
+                };
+                let blocked = self.wait_sync(cpu, vec![obj], false, timeout, false)?;
+                return Ok(if blocked {
+                    SvcOutcome::Blocked
+                } else {
+                    SvcOutcome::Continue
+                });
+            }
+            0x25 => return self.wait_sync_n(cpu, mem),
+            0x27 => {
+                let handle = match cpu.regs[1] {
+                    CURRENT_THREAD => Some(self.handles.insert(Object::Thread {
+                        id: self.threads[self.cur()].id,
+                    })),
+                    CURRENT_PROCESS => Some(self.handles.insert(Object::Process)),
+                    h => self.handles.duplicate(h),
+                };
+                match handle {
+                    Some(h) => {
+                        set_result(cpu, ResultCode::SUCCESS);
+                        cpu.regs[1] = h;
+                    }
+                    None => set_result(cpu, ResultCode::INVALID_HANDLE),
+                }
+            }
             0x28 => {
                 cpu.regs[0] = self.ticks as u32;
                 cpu.regs[1] = (self.ticks >> 32) as u32;
             }
             0x2D => self.connect_to_port(cpu, mem)?,
             0x32 => self.send_sync_request(cpu, mem)?,
-            0x35 | 0x37 => {
-                let (expected, value) = if number == 0x35 {
-                    (CURRENT_PROCESS, self.config.process_id)
-                } else {
-                    (CURRENT_THREAD, 1)
-                };
-                if cpu.regs[1] == expected {
+            0x35 => {
+                if cpu.regs[1] == CURRENT_PROCESS
+                    || matches!(self.handles.get(cpu.regs[1]), Some(Object::Process))
+                {
                     set_result(cpu, ResultCode::SUCCESS);
-                    cpu.regs[1] = value;
+                    cpu.regs[1] = self.config.process_id;
                 } else {
                     set_result(cpu, ResultCode::INVALID_HANDLE);
+                }
+            }
+            0x37 => {
+                let id = match cpu.regs[1] {
+                    CURRENT_THREAD => Some(self.threads[self.cur()].id),
+                    h => match self.handles.get(h) {
+                        Some(Object::Thread { id }) => Some(*id),
+                        _ => None,
+                    },
+                };
+                match id {
+                    Some(id) => {
+                        set_result(cpu, ResultCode::SUCCESS);
+                        cpu.regs[1] = id;
+                    }
+                    None => set_result(cpu, ResultCode::INVALID_HANDLE),
                 }
             }
             0x38 => {
@@ -194,6 +256,114 @@ impl Kernel {
         Ok(SvcOutcome::Continue)
     }
 
+    /// `CreateThread(priority r0, entry r1, arg r2, stack_top r3, processor r4)` -> handle in `r1`.
+    fn create_thread_svc(&mut self, cpu: &mut Cpu, mem: &mut AddressSpace) -> Result<()> {
+        let priority = cpu.regs[0];
+        if priority > u32::from(MAX_PRIORITY) {
+            set_result(cpu, ResultCode::INVALID_ENUM_VALUE);
+            return Ok(());
+        }
+        let id = self.create_thread(mem, priority as u8, cpu.regs[1], cpu.regs[2], cpu.regs[3])?;
+        let h = self.handles.insert(Object::Thread { id });
+        set_result(cpu, ResultCode::SUCCESS);
+        cpu.regs[1] = h;
+        Ok(())
+    }
+
+    /// `GetThreadPriority` (`r1` = handle, result in `r1`) and `SetThreadPriority` (`r0` = handle,
+    /// `r1` = priority).
+    fn thread_priority_svc(&mut self, set: bool, cpu: &mut Cpu) {
+        let handle = if set { cpu.regs[0] } else { cpu.regs[1] };
+        let id = match handle {
+            CURRENT_THREAD => Some(self.threads[self.cur()].id),
+            h => match self.handles.get(h) {
+                Some(Object::Thread { id }) => Some(*id),
+                _ => None,
+            },
+        };
+        let Some(index) = id.and_then(|id| self.thread_index(id)) else {
+            return set_result(cpu, ResultCode::INVALID_HANDLE);
+        };
+        if set {
+            if cpu.regs[1] > u32::from(MAX_PRIORITY) {
+                return set_result(cpu, ResultCode::INVALID_ENUM_VALUE);
+            }
+            self.threads[index].priority = cpu.regs[1] as u8;
+            set_result(cpu, ResultCode::SUCCESS);
+        } else {
+            set_result(cpu, ResultCode::SUCCESS);
+            cpu.regs[1] = u32::from(self.threads[index].priority);
+        }
+    }
+
+    /// `WaitSynchronizationN`: `r0` timeout low, `r1` handles pointer, `r2` count, `r3` wait-all,
+    /// `r4` timeout high; the index of the satisfied handle is returned in `r1`.
+    fn wait_sync_n(&mut self, cpu: &mut Cpu, mem: &mut AddressSpace) -> Result<SvcOutcome> {
+        let timeout = i64_from(cpu.regs[0], cpu.regs[4]);
+        let (ptr, count, all) = (cpu.regs[1], cpu.regs[2], cpu.regs[3] != 0);
+        if count == 0 || count > 64 {
+            set_result(cpu, ResultCode::INVALID_ENUM_VALUE);
+            return Ok(SvcOutcome::Continue);
+        }
+        let mut objects = Vec::new();
+        for i in 0..count {
+            let h = mem.read_u32(ptr.wrapping_add(i * 4))?;
+            match self.handles.obj_id(h) {
+                Some(o) => objects.push(o),
+                None => {
+                    set_result(cpu, ResultCode::INVALID_HANDLE);
+                    return Ok(SvcOutcome::Continue);
+                }
+            }
+        }
+        let blocked = self.wait_sync(cpu, objects, all, timeout, true)?;
+        Ok(if blocked {
+            SvcOutcome::Blocked
+        } else {
+            SvcOutcome::Continue
+        })
+    }
+
+    /// `ArbitrateAddress`: `r0` arbiter, `r1` address, `r2` type, `r3` value, `r4`/`r5` timeout.
+    fn arbitrate_address(&mut self, cpu: &mut Cpu, mem: &mut AddressSpace) -> Result<SvcOutcome> {
+        if !matches!(self.handles.get(cpu.regs[0]), Some(Object::AddressArbiter)) {
+            set_result(cpu, ResultCode::INVALID_HANDLE);
+            return Ok(SvcOutcome::Continue);
+        }
+        let (addr, kind, value) = (cpu.regs[1], cpu.regs[2], cpu.regs[3] as i32);
+        if kind == 0 {
+            self.signal_arbiter(addr, value);
+            set_result(cpu, ResultCode::SUCCESS);
+            return Ok(SvcOutcome::Continue);
+        }
+        if !(1..=4).contains(&kind) {
+            set_result(cpu, ResultCode::INVALID_ENUM_VALUE);
+            return Ok(SvcOutcome::Continue);
+        }
+        let (decrement, timed) = (kind == 2 || kind == 4, kind >= 3);
+        let current = mem.read_u32(addr)? as i32;
+        if current >= value {
+            set_result(cpu, ResultCode::SUCCESS);
+            return Ok(SvcOutcome::Continue);
+        }
+        if decrement {
+            mem.write_u32(addr, (current - 1) as u32)?;
+        }
+        let timeout = if timed {
+            i64_from(cpu.regs[4], cpu.regs[5])
+        } else {
+            -1
+        };
+        if timeout == 0 {
+            set_result(cpu, ResultCode::TIMEOUT);
+            return Ok(SvcOutcome::Continue);
+        }
+        let deadline =
+            (timeout > 0).then(|| self.ticks.saturating_add(ns_to_ticks(timeout as u64)));
+        self.block(Wait::Arbiter { addr, deadline });
+        Ok(SvcOutcome::Blocked)
+    }
+
     /// `GetResourceLimitLimitValues` (`current == false`) and `GetResourceLimitCurrentValues`.
     ///
     /// The limits follow the application resource limit category as remembered from public
@@ -212,10 +382,15 @@ impl Kernel {
         }
         for i in 0..count.min(16) {
             let kind = mem.read_u32(names.wrapping_add(i * 4))?;
+            let live = self
+                .threads
+                .iter()
+                .filter(|t| t.state != ThreadState::Exited)
+                .count() as i64;
             let value: i64 = if current {
                 match kind {
                     1 => i64::from(self.committed),
-                    2 => 1,
+                    2 => live,
                     3 => self.handles.count(|o| matches!(o, Object::Event { .. })) as i64,
                     4 => self.handles.count(|o| matches!(o, Object::Mutex { .. })) as i64,
                     5 => self
@@ -317,81 +492,6 @@ impl Kernel {
         cpu.regs[3] = perm_bits;
         cpu.regs[4] = state;
         cpu.regs[5] = 0;
-    }
-
-    fn arbitrate_address(&mut self, cpu: &mut Cpu, mem: &mut AddressSpace) -> Result<()> {
-        if !matches!(self.handles.get(cpu.regs[0]), Some(Object::AddressArbiter)) {
-            set_result(cpu, ResultCode::INVALID_HANDLE);
-            return Ok(());
-        }
-        let (addr, kind, value) = (cpu.regs[1], cpu.regs[2], cpu.regs[3] as i32);
-        let current = mem.read_u32(addr)? as i32;
-        let (waits, decrement, timed) = match kind {
-            0 => {
-                set_result(cpu, ResultCode::SUCCESS);
-                return Ok(());
-            }
-            1 => (current < value, false, false),
-            2 => (current < value, true, false),
-            3 => (current < value, false, true),
-            4 => (current < value, true, true),
-            _ => {
-                set_result(cpu, ResultCode::INVALID_ENUM_VALUE);
-                return Ok(());
-            }
-        };
-        if waits {
-            if decrement {
-                mem.write_u32(addr, (current - 1) as u32)?;
-            }
-            if !timed {
-                return Err(deadlock("ArbitrateAddress", cpu));
-            }
-            set_result(cpu, ResultCode::TIMEOUT);
-        } else {
-            set_result(cpu, ResultCode::SUCCESS);
-        }
-        Ok(())
-    }
-
-    fn wait_synchronization(&mut self, cpu: &mut Cpu) -> Result<()> {
-        let timeout = i64::from(cpu.regs[2]) | (i64::from(cpu.regs[3]) << 32);
-        let acquired = match self.handles.get_mut(cpu.regs[0]) {
-            Some(Object::Event { signaled, reset }) => {
-                let was = *signaled;
-                if was && *reset == ResetType::OneShot {
-                    *signaled = false;
-                }
-                was
-            }
-            Some(Object::Semaphore { count, .. }) if *count > 0 => {
-                *count -= 1;
-                true
-            }
-            Some(Object::Mutex { locked }) if !*locked => {
-                *locked = true;
-                true
-            }
-            Some(Object::Semaphore { .. } | Object::Mutex { .. }) => false,
-            Some(_) => return Err(unsupported_svc(0x24, cpu)),
-            None => {
-                set_result(cpu, ResultCode::INVALID_HANDLE);
-                return Ok(());
-            }
-        };
-        if acquired {
-            set_result(cpu, ResultCode::SUCCESS);
-        } else if timeout < 0 {
-            return Err(deadlock(
-                "WaitSynchronization with an infinite timeout",
-                cpu,
-            ));
-        } else {
-            self.ticks +=
-                u64::try_from(timeout as u128 * TICKS_PER_SECOND / 1_000_000_000).unwrap_or(0);
-            set_result(cpu, ResultCode::TIMEOUT);
-        }
-        Ok(())
     }
 
     fn connect_to_port(&mut self, cpu: &mut Cpu, mem: &AddressSpace) -> Result<()> {

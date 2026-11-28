@@ -1,22 +1,24 @@
 //! Horizon kernel services for a single recompiled process.
 //!
-//! Scope: one process with one thread. Implemented: handles, events, mutexes, semaphores, address
-//! arbiters, `ControlMemory`/`QueryMemory`, the kernel configuration and shared pages, IPC over
-//! `SendSyncRequest`, and the `srv:` service manager. **Not implemented**: threads and scheduling
-//! (any call that would block forever is reported as a deadlock), shared memory blocks, timers and
-//! most services. Unsupported SVCs and services are explicit errors/diagnostics, never fake
+//! Scope: one process on one emulated core. Implemented: threads with a priority scheduler,
+//! handles, events, mutexes, semaphores, address arbiters, blocking waits with timeouts,
+//! `ControlMemory`/`QueryMemory`, the kernel configuration and shared pages, IPC over
+//! `SendSyncRequest`, and the `srv:` service manager. **Not implemented**: multiple cores,
+//! time-accurate scheduling, shared memory blocks, timers and most services. Unsupported SVCs and services are explicit errors/diagnostics, never fake
 //! successes.
 
 mod handles;
 mod ipc;
 mod result;
+mod sched;
 mod svc;
 
-pub use handles::{CURRENT_PROCESS, CURRENT_THREAD, HandleTable, Object, ResetType};
+pub use handles::{CURRENT_PROCESS, CURRENT_THREAD, HandleTable, ObjId, Object, ResetType};
 pub use ipc::{
     COMMAND_BUFFER_OFFSET, COMMAND_WORDS, HleService, IpcRequest, IpcResponse, ServiceContext,
 };
 pub use result::ResultCode;
+pub use sched::{MAX_PRIORITY, RunOutcome, TLS_BASE, Thread, ThreadState, Wait};
 
 use kitsune_errors::{ErrorKind, KitsuneError, Result};
 use kitsune_memory::{AddressSpace, Perm};
@@ -98,6 +100,13 @@ pub enum KernelEvent {
     },
     /// Text from `OutputDebugString`.
     DebugString(String),
+    /// The scheduler switched threads.
+    ThreadSwitch {
+        /// Previous thread id.
+        from: u32,
+        /// Next thread id.
+        to: u32,
+    },
 }
 
 /// What the caller should do after an SVC.
@@ -109,6 +118,10 @@ pub enum SvcOutcome {
     Exit,
     /// The process called `Break` with this reason.
     Break(u32),
+    /// The calling thread is now waiting; its `r0` is set when it wakes.
+    Blocked,
+    /// The calling thread exited.
+    ThreadExit,
 }
 
 /// Kernel state for one process.
@@ -121,10 +134,18 @@ pub struct Kernel {
     pub events: Vec<KernelEvent>,
     /// Record every SVC as a [`KernelEvent::Svc`].
     pub trace_svcs: bool,
+    /// Instructions a thread may run before equal-priority threads get a turn.
+    pub quantum: u64,
+    /// All threads ever created, including exited ones.
+    pub threads: Vec<Thread>,
     pub(crate) services: HashMap<String, Box<dyn HleService>>,
     pub(crate) committed: u32,
     pub(crate) linear_next: u32,
     pub(crate) ticks: u64,
+    pub(crate) current: usize,
+    pub(crate) next_thread_id: u32,
+    pub(crate) stamp: u64,
+    pub(crate) tls_slots: u32,
 }
 
 const MAX_EVENTS: usize = 100_000;
@@ -137,10 +158,16 @@ impl Kernel {
             config,
             events: Vec::new(),
             trace_svcs: false,
+            quantum: 100_000,
+            threads: Vec::new(),
             services: HashMap::new(),
             committed: 0,
             linear_next: LINEAR_BASE,
             ticks: 0,
+            current: 0,
+            next_thread_id: 1,
+            stamp: 0,
+            tls_slots: 0,
         }
     }
 
@@ -174,3 +201,5 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod thread_programs;
