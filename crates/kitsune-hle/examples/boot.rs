@@ -1,7 +1,7 @@
 //! Runs a decrypted dump's executable on the interpreter with this kernel until the process
 //! exits, breaks, hits an unsupported SVC or instruction, deadlocks, or the step limit is reached.
 //!
-//! Usage: `boot <dump.3ds> [--max-steps N] [--trace-svcs]`
+//! Usage: `boot <dump.3ds> [--max-steps N] [--trace-svcs] [--shared-font <file> | --dummy-shared-font]`
 
 #[path = "../../kitsune-arm/tests/common/mod.rs"]
 mod common;
@@ -47,7 +47,23 @@ fn main() {
     ));
     let mut kernel = Kernel::new(KernelConfig::old3ds(system_mode).expect("system mode"));
     kernel.trace_svcs = args.iter().any(|a| a == "--trace-svcs");
-    kitsune_hle::register_all(&mut kernel, rom);
+    // Optional: the system shared font image from your own console, `--shared-font <file>`.
+    let mut shared_font = args
+        .iter()
+        .position(|a| a == "--shared-font")
+        .and_then(|i| args.get(i + 1))
+        .map(|p| std::fs::read(p).expect("cannot read the shared font file"));
+    // Exploration only: an empty block with a "loaded" header, so the run can get past the point
+    // where the font is requested. It contains no glyphs; do not read anything into what follows
+    // about text rendering.
+    if shared_font.is_none() && args.iter().any(|a| a == "--dummy-shared-font") {
+        let mut block = vec![0u8; 0x33_2000];
+        block[0..4].copy_from_slice(&2u32.to_le_bytes()); // status: loaded
+        block[4..8].copy_from_slice(&1u32.to_le_bytes()); // region
+        block[8..12].copy_from_slice(&(0x33_2000u32 - 0x80).to_le_bytes());
+        shared_font = Some(block);
+    }
+    kitsune_hle::register_all(&mut kernel, rom, shared_font);
     kernel.install(&mut memory).unwrap();
     kernel
         .create_main_thread(&mut memory, entry, STACK_TOP, priority)

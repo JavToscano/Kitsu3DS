@@ -4,7 +4,10 @@ use crate::handles::{CURRENT_PROCESS, CURRENT_THREAD, Object, ResetType};
 use crate::ipc::{COMMAND_BUFFER_OFFSET, COMMAND_WORDS, IpcRequest, IpcResponse, ServiceContext};
 use crate::result::ResultCode;
 use crate::sched::{MAX_PRIORITY, ThreadState, Wait, ns_to_ticks};
-use crate::{HEAP_BASE, HEAP_END, Kernel, KernelEvent, LINEAR_BASE, LINEAR_END, SvcOutcome};
+use crate::{
+    HEAP_BASE, HEAP_END, Kernel, KernelEvent, LINEAR_BASE, LINEAR_END, SHARED_BASE, SHARED_END,
+    SvcOutcome,
+};
 use kitsune_arm::Cpu;
 use kitsune_errors::{ErrorKind, KitsuneError, Result};
 use kitsune_memory::{AddressSpace, Memory, Perm};
@@ -153,6 +156,8 @@ impl Kernel {
                 }
                 _ => set_result(cpu, ResultCode::INVALID_HANDLE),
             },
+            0x1F => self.map_memory_block(cpu, mem),
+            0x20 => self.unmap_memory_block(cpu, mem),
             0x21 => {
                 let h = self.handles.insert(Object::AddressArbiter);
                 set_result(cpu, ResultCode::SUCCESS);
@@ -362,6 +367,88 @@ impl Kernel {
             (timeout > 0).then(|| self.ticks.saturating_add(ns_to_ticks(timeout as u64)));
         self.block(Wait::Arbiter { addr, deadline });
         Ok(SvcOutcome::Blocked)
+    }
+
+    /// `MapMemoryBlock(handle r0, address r1, own permissions r2, other permissions r3)`.
+    ///
+    /// Shared blocks can only be mapped into the shared-memory region. The content is copied into
+    /// the process's pages; later changes go through [`Kernel::update_shared_memory`].
+    fn map_memory_block(&mut self, cpu: &mut Cpu, mem: &mut AddressSpace) {
+        let (handle, addr, perm) = (cpu.regs[0], cpu.regs[1], cpu.regs[2]);
+        let (data, default_address) = match self.handles.get(handle) {
+            Some(Object::SharedMemory {
+                data,
+                default_address,
+                ..
+            }) => (data.clone(), *default_address),
+            _ => return set_result(cpu, ResultCode::INVALID_HANDLE),
+        };
+        let addr = if addr == 0 { default_address } else { addr };
+        let size = (data.len() as u32).div_ceil(0x1000) * 0x1000;
+        let end = u64::from(addr) + u64::from(size);
+        if size == 0
+            || !addr.is_multiple_of(0x1000)
+            || addr < SHARED_BASE
+            || end > u64::from(SHARED_END)
+        {
+            return set_result(cpu, ResultCode::INVALID_ADDRESS);
+        }
+        // Without an explicit permission (0 or "don't care") map read/write.
+        let perm = if perm & 7 == 0 {
+            Perm::RW
+        } else {
+            perm_from_bits(perm)
+        };
+        if mem.map_zeroed(addr, size, perm).is_err() || mem.kernel_write(addr, &data).is_err() {
+            return set_result(cpu, ResultCode::INVALID_ADDRESS);
+        }
+        if let Some(Object::SharedMemory { mappings, .. }) = self.handles.get_mut(handle) {
+            mappings.push(addr);
+        }
+        set_result(cpu, ResultCode::SUCCESS);
+    }
+
+    /// `UnmapMemoryBlock(handle r0, address r1)`.
+    fn unmap_memory_block(&mut self, cpu: &mut Cpu, mem: &mut AddressSpace) {
+        let (handle, addr) = (cpu.regs[0], cpu.regs[1]);
+        let size = match self.handles.get(handle) {
+            Some(Object::SharedMemory { data, mappings, .. }) if mappings.contains(&addr) => {
+                (data.len() as u32).div_ceil(0x1000) * 0x1000
+            }
+            Some(Object::SharedMemory { .. }) => {
+                return set_result(cpu, ResultCode::INVALID_ADDRESS);
+            }
+            _ => return set_result(cpu, ResultCode::INVALID_HANDLE),
+        };
+        let _ = mem.unmap(addr, size);
+        if let Some(Object::SharedMemory { mappings, .. }) = self.handles.get_mut(handle) {
+            mappings.retain(|&a| a != addr);
+        }
+        set_result(cpu, ResultCode::SUCCESS);
+    }
+
+    /// Writes `bytes` at `offset` of a shared memory block, in its stored content and in every
+    /// place it is mapped. Returns `false` if `handle` is not a shared block or the range does not
+    /// fit. Services use this to publish state (such as input) after the guest mapped the block.
+    pub fn update_shared_memory(
+        &mut self,
+        handle: u32,
+        offset: u32,
+        bytes: &[u8],
+        mem: &mut AddressSpace,
+    ) -> Result<bool> {
+        let Some(Object::SharedMemory { data, mappings, .. }) = self.handles.get_mut(handle) else {
+            return Ok(false);
+        };
+        let end = offset as usize + bytes.len();
+        if end > data.len() {
+            return Ok(false);
+        }
+        data[offset as usize..end].copy_from_slice(bytes);
+        for &base in mappings.iter() {
+            mem.kernel_write(base + offset, bytes)?;
+        }
+        Ok(true)
     }
 
     /// `GetResourceLimitLimitValues` (`current == false`) and `GetResourceLimitCurrentValues`.

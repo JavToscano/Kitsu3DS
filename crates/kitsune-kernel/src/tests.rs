@@ -565,3 +565,131 @@ fn thread_ids_priorities_and_mutex_ownership_errors() {
     call(&mut k, &mut cpu, &mut mem, 0x14, &[m]).unwrap();
     assert_eq!(cpu.regs[0], ResultCode::NOT_OWNER.0);
 }
+
+#[test]
+fn shared_memory_blocks_map_update_and_unmap() {
+    let (mut k, mut cpu, mut mem) = setup();
+    let h = k.handles.insert(Object::SharedMemory {
+        data: (0..0x30u8).collect(),
+        mappings: vec![],
+        default_address: 0,
+    });
+    call(
+        &mut k,
+        &mut cpu,
+        &mut mem,
+        0x1F,
+        &[h, SHARED_BASE + 0x1000, 3, 3],
+    )
+    .unwrap();
+    assert_eq!(cpu.regs[0], 0);
+    assert_eq!(
+        mem.read_bytes(SHARED_BASE + 0x1000, 4).unwrap(),
+        [0, 1, 2, 3],
+        "content is copied in"
+    );
+    assert_eq!(
+        mem.query(SHARED_BASE + 0x1000).1,
+        0x1000,
+        "mapped in whole pages"
+    );
+
+    // Updates reach the stored content and the live mapping.
+    assert!(k.update_shared_memory(h, 2, &[9, 9], &mut mem).unwrap());
+    assert_eq!(
+        mem.read_bytes(SHARED_BASE + 0x1000, 4).unwrap(),
+        [0, 1, 9, 9]
+    );
+    assert!(
+        !k.update_shared_memory(h, 0x2F, &[1, 2], &mut mem).unwrap(),
+        "out of range"
+    );
+    assert!(
+        !k.update_shared_memory(0xDEAD, 0, &[1], &mut mem).unwrap(),
+        "not a shared block"
+    );
+
+    call(&mut k, &mut cpu, &mut mem, 0x20, &[h, SHARED_BASE + 0x1000]).unwrap();
+    assert_eq!(cpu.regs[0], 0);
+    assert!(mem.read_u8(SHARED_BASE + 0x1000).is_err(), "unmapped");
+    call(&mut k, &mut cpu, &mut mem, 0x20, &[h, SHARED_BASE + 0x1000]).unwrap();
+    assert_eq!(
+        cpu.regs[0],
+        ResultCode::INVALID_ADDRESS.0,
+        "not mapped any more"
+    );
+}
+
+#[test]
+fn shared_memory_mapping_is_validated() {
+    let (mut k, mut cpu, mut mem) = setup();
+    let h = k.handles.insert(Object::SharedMemory {
+        data: vec![0; 0x10],
+        mappings: vec![],
+        default_address: 0,
+    });
+    for addr in [
+        SHARED_BASE + 1,
+        SHARED_BASE - 0x1000,
+        SHARED_END,
+        0x0010_0000,
+    ] {
+        call(&mut k, &mut cpu, &mut mem, 0x1F, &[h, addr, 3, 3]).unwrap();
+        assert_eq!(cpu.regs[0], ResultCode::INVALID_ADDRESS.0, "{addr:#x}");
+    }
+    call(
+        &mut k,
+        &mut cpu,
+        &mut mem,
+        0x1F,
+        &[0xBEEF, SHARED_BASE, 3, 3],
+    )
+    .unwrap();
+    assert_eq!(cpu.regs[0], ResultCode::INVALID_HANDLE.0);
+    // A handle that is not shared memory.
+    call(&mut k, &mut cpu, &mut mem, 0x21, &[0]).unwrap();
+    let arbiter = cpu.regs[1];
+    call(
+        &mut k,
+        &mut cpu,
+        &mut mem,
+        0x1F,
+        &[arbiter, SHARED_BASE, 3, 3],
+    )
+    .unwrap();
+    assert_eq!(cpu.regs[0], ResultCode::INVALID_HANDLE.0);
+    // Mapping twice at the same place fails and leaves one mapping.
+    call(&mut k, &mut cpu, &mut mem, 0x1F, &[h, SHARED_BASE, 3, 3]).unwrap();
+    assert_eq!(cpu.regs[0], 0);
+    call(&mut k, &mut cpu, &mut mem, 0x1F, &[h, SHARED_BASE, 3, 3]).unwrap();
+    assert_eq!(cpu.regs[0], ResultCode::INVALID_ADDRESS.0);
+}
+
+#[test]
+fn mapping_with_address_zero_uses_the_blocks_default_address() {
+    let (mut k, mut cpu, mut mem) = setup();
+    let with_default = k.handles.insert(Object::SharedMemory {
+        data: vec![7; 8],
+        mappings: vec![],
+        default_address: SHARED_BASE + 0x8000,
+    });
+    call(&mut k, &mut cpu, &mut mem, 0x1F, &[with_default, 0, 1, 0]).unwrap();
+    assert_eq!(cpu.regs[0], 0);
+    assert_eq!(mem.read_u8(SHARED_BASE + 0x8000).unwrap(), 7);
+    assert!(
+        mem.write_u8(SHARED_BASE + 0x8000, 1).is_err(),
+        "mapped read-only as asked"
+    );
+
+    let without = k.handles.insert(Object::SharedMemory {
+        data: vec![0; 8],
+        mappings: vec![],
+        default_address: 0,
+    });
+    call(&mut k, &mut cpu, &mut mem, 0x1F, &[without, 0, 3, 0]).unwrap();
+    assert_eq!(
+        cpu.regs[0],
+        ResultCode::INVALID_ADDRESS.0,
+        "no default address to fall back on"
+    );
+}

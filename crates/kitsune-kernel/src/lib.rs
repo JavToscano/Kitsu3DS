@@ -33,6 +33,10 @@ pub const SHARED_PAGE: u32 = 0x1FF8_1000;
 pub const HEAP_BASE: u32 = 0x0800_0000;
 /// End of the application heap region.
 pub const HEAP_END: u32 = 0x0E00_0000;
+/// Region where shared memory blocks can be mapped.
+pub const SHARED_BASE: u32 = 0x1000_0000;
+/// End of the shared memory region.
+pub const SHARED_END: u32 = 0x1C00_0000;
 /// Linear (physically contiguous) heap region.
 pub const LINEAR_BASE: u32 = 0x1400_0000;
 /// End of the linear heap region.

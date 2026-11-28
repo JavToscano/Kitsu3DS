@@ -22,6 +22,7 @@ mod cmd {
     pub const RECEIVE_PARAMETER: u16 = 0x000D;
     pub const GLANCE_PARAMETER: u16 = 0x000E;
     pub const NOTIFY_TO_WAIT: u16 = 0x0043;
+    pub const GET_SHARED_FONT: u16 = 0x0044;
     pub const APPLET_UTILITY: u16 = 0x004B;
     pub const SET_SCREEN_CAPTURE_POST_PERMISSION: u16 = 0x0055;
 }
@@ -33,6 +34,8 @@ pub const COMMAND_WAKEUP: u32 = 1;
 /// Returned by `ReceiveParameter`/`GlanceParameter` when no parameter is pending. The pages say an
 /// error is returned but not its value, so this number is an **assumed placeholder**.
 pub const NO_PARAMETER: ResultCode = ResultCode(0xC880_CFFA);
+/// Address the shared font block is to be mapped at (the "map address" of `GetSharedFont`).
+pub const SHARED_FONT_ADDRESS: u32 = 0x1800_0000;
 /// Largest parameter the interface carries.
 const MAX_PARAMETER: u32 = 0x1000;
 
@@ -53,6 +56,8 @@ pub struct Apt {
     lock: Option<u32>,
     events: Option<(u32, u32)>,
     parameters: VecDeque<Parameter>,
+    shared_font: Option<Vec<u8>>,
+    shared_font_handle: Option<u32>,
     /// Transition currently locked through `LockTransition`/`TryLockTransition`.
     pub locked_transition: Option<u32>,
     /// Application id and attributes given to `Initialize`.
@@ -73,6 +78,14 @@ impl Apt {
 
     /// Canonical name; `APT:S` and `APT:U` are registered as aliases of it.
     pub const NAME: &'static str = "APT:A";
+
+    /// Supplies the system shared font as the complete shared memory image (0x80-byte header
+    /// followed by the font data), taken from the user's own console. It is copyrighted and is
+    /// never shipped with Kitsu3DS; without it `GetSharedFont` fails.
+    pub fn set_shared_font(&mut self, image: Vec<u8>) {
+        self.shared_font = Some(image);
+        self.shared_font_handle = None;
+    }
 
     /// Queues a parameter for the application.
     pub fn push_parameter(&mut self, parameter: Parameter) {
@@ -179,6 +192,25 @@ impl HleService for Apt {
             cmd::GLANCE_PARAMETER if request.normal.len() == 2 => {
                 self.parameter_reply(cmd::GLANCE_PARAMETER, request, ctx, false)?
             }
+            // GetSharedFont() -> map address, shared memory handle.
+            cmd::GET_SHARED_FONT if request.normal.is_empty() => match &self.shared_font {
+                Some(image) => {
+                    let handle = *self.shared_font_handle.get_or_insert_with(|| {
+                        ctx.handles.insert(Object::SharedMemory {
+                            data: image.clone(),
+                            mappings: Vec::new(),
+                            default_address: SHARED_FONT_ADDRESS,
+                        })
+                    });
+                    IpcResponse::new(
+                        cmd::GET_SHARED_FONT,
+                        &[ok, SHARED_FONT_ADDRESS],
+                        &[0, handle],
+                    )
+                }
+                // No font was provided: refuse (and say so) instead of handing out an empty block.
+                None => ctx.unsupported_command(Self::NAME, request),
+            },
             // NotifyToWait(app id): one parameter, result only (from the header).
             cmd::NOTIFY_TO_WAIT if request.normal.len() == 1 => {
                 self.notified_to_wait = Some(request.normal[0]);
@@ -482,5 +514,30 @@ mod tests {
         // A known utility without its 4-byte argument is also refused.
         let r = utility(&mut bed, &mut apt, 7, &[], 1);
         assert_eq!(r.words()[1], ResultCode::INVALID_COMMAND_HEADER.0);
+    }
+
+    #[test]
+    fn shared_font_needs_a_user_supplied_image() {
+        let (mut apt, mut bed) = (Apt::new(), TestBed::new());
+        let r = bed.call_words(&mut apt, &[0x0044_0000]);
+        assert_eq!(
+            r.words()[1],
+            ResultCode::INVALID_COMMAND_HEADER.0,
+            "no font was provided"
+        );
+        assert_eq!(bed.events.len(), 1);
+
+        apt.set_shared_font(vec![2, 0, 0, 0, 1, 0, 0, 0]);
+        let r = bed.call_words(&mut apt, &[0x0044_0000]);
+        assert_eq!(&r.words()[..4], &[0x0044_0082, 0, SHARED_FONT_ADDRESS, 0]);
+        let handle = r.words()[4];
+        assert!(
+            matches!(bed.handles.get(handle), Some(Object::SharedMemory { data, .. }) if data.len() == 8)
+        );
+        assert_eq!(
+            bed.call_words(&mut apt, &[0x0044_0000]).words()[4],
+            handle,
+            "one block per font"
+        );
     }
 }

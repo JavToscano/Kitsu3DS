@@ -11,6 +11,23 @@ use std::collections::HashMap;
 
 mod cmd {
     pub const GET_CONFIG_INFO_BLK2: u16 = 0x0001;
+    pub const GET_REGION: u16 = 0x0002;
+}
+
+/// Console region ids (`SecureInfo` region byte).
+pub mod region {
+    /// Japan.
+    pub const JPN: u8 = 0;
+    /// North America.
+    pub const USA: u8 = 1;
+    /// Europe.
+    pub const EUR: u8 = 2;
+    /// China.
+    pub const CHN: u8 = 4;
+    /// Korea.
+    pub const KOR: u8 = 5;
+    /// Taiwan.
+    pub const TWN: u8 = 6;
 }
 
 /// Block ids used here.
@@ -44,6 +61,7 @@ pub mod language {
 /// The configuration service and its block store.
 pub struct Cfg {
     blocks: HashMap<u32, Vec<u8>>,
+    region: u8,
 }
 
 impl Default for Cfg {
@@ -60,6 +78,7 @@ impl Cfg {
     pub fn new() -> Self {
         let mut cfg = Self {
             blocks: HashMap::new(),
+            region: region::USA,
         };
         let mut name = vec![0u8; 0x1C];
         for (i, u) in "Kitsu".encode_utf16().enumerate() {
@@ -74,6 +93,11 @@ impl Cfg {
     /// Sets (or replaces) a block.
     pub fn set_block(&mut self, id: u32, data: Vec<u8>) {
         self.blocks.insert(id, data);
+    }
+
+    /// Sets the console region reported by `GetRegion` (one of [`region`]).
+    pub fn set_region(&mut self, id: u8) {
+        self.region = id;
     }
 
     /// Sets the system language (one of [`language`]).
@@ -108,6 +132,12 @@ impl HleService for Cfg {
                     _ => ctx.unsupported_command(Self::NAME, request),
                 }
             }
+            // GetRegion() -> region byte (the reply layout follows from the header).
+            cmd::GET_REGION if request.normal.is_empty() => IpcResponse::new(
+                cmd::GET_REGION,
+                &[ResultCode::SUCCESS.0, u32::from(self.region)],
+                &[],
+            ),
             _ => ctx.unsupported_command(Self::NAME, request),
         })
     }
@@ -142,6 +172,17 @@ mod tests {
         get(&mut cfg, &mut bed, 1, 0x000A_0002);
         assert_eq!(bed.mem.read_bytes(OUT, 1).unwrap(), [language::JAPANESE]);
         assert!(bed.events.is_empty());
+    }
+
+    #[test]
+    fn region_defaults_to_usa_and_can_be_changed() {
+        let (mut cfg, mut bed) = (Cfg::new(), bed());
+        assert_eq!(
+            bed.call_words(&mut cfg, &[0x0002_0000]).words(),
+            &[0x0002_0080, 0, 1]
+        );
+        cfg.set_region(region::EUR);
+        assert_eq!(bed.call_words(&mut cfg, &[0x0002_0000]).words()[2], 2);
     }
 
     #[test]

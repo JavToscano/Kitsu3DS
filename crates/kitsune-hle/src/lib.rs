@@ -9,26 +9,33 @@
 pub mod apt;
 pub mod cfg;
 pub mod fs;
+pub mod hid;
 pub mod ndm;
 pub mod ptm;
 
 pub use apt::Apt;
 pub use cfg::Cfg;
 pub use fs::{Fs, RomImage};
+pub use hid::Hid;
 pub use ndm::Ndm;
 pub use ptm::Ptm;
 
 use kitsune_kernel::Kernel;
 
 /// Registers the services implemented so far.
-pub fn register_all(kernel: &mut Kernel, rom: Option<RomImage>) {
-    kernel.register_service(Box::new(Apt::new()));
+pub fn register_all(kernel: &mut Kernel, rom: Option<RomImage>, shared_font: Option<Vec<u8>>) {
+    let mut apt = Apt::new();
+    if let Some(font) = shared_font {
+        apt.set_shared_font(font);
+    }
+    kernel.register_service(Box::new(apt));
     kernel.register_alias("APT:S", Apt::NAME);
     kernel.register_alias("APT:U", Apt::NAME);
     kernel.register_service(Box::new(Ndm::new()));
     kernel.register_service(Box::new(Cfg::new()));
     kernel.register_service(Box::new(Ptm));
     kernel.register_service(Box::new(Fs::new(rom)));
+    kernel.register_service(Box::new(Hid::new()));
 }
 
 /// Shared harness for service unit tests: a handle table, diagnostics, and an address space with

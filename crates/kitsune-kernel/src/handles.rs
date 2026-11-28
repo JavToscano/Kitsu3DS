@@ -57,6 +57,17 @@ pub enum Object {
     },
     /// The process (a handle to it can be duplicated; waiting on it is not implemented).
     Process,
+    /// A block of memory shared with the guest. `data` is the block's content; each entry of
+    /// `mappings` is a guest address where it is currently mapped.
+    SharedMemory {
+        /// Content of the block.
+        data: Vec<u8>,
+        /// Guest addresses the block is mapped at.
+        mappings: Vec<u32>,
+        /// Address used when the guest maps the block with address 0 (0 if it has none). Software
+        /// does this for blocks the system created (inferred from observed behaviour).
+        default_address: u32,
+    },
     /// Resource limit of the process.
     ResourceLimit,
     /// A client session to a named service.
