@@ -1,0 +1,10 @@
+/target
+*.3ds
+*.cia
+*.cci
+*.cxi
+*.3dsx
+*.so
+local.properties
+.idea/
+.DS_Store
