@@ -1,0 +1,45 @@
+# Compares kitsune-arm mnemonics (mine.txt) with llvm-objdump output (big.dis) word by word.
+# Run through scripts/arm_crosscheck.sh; it reads both files from the current directory.
+import re,collections,sys
+mine=[l.strip() for l in open('mine.txt')]
+conds=['eq','ne','cs','hs','cc','lo','mi','pl','vs','vc','hi','ls','ge','lt','gt','le','al','']
+mybases={'and','eor','sub','rsb','add','adc','sbc','rsc','tst','teq','cmp','cmn','orr','mov','bic','mvn','mul','mla','umull','umlal','smull','smlal','clz','ldr','ldrb','ldrh','ldrsb','ldrsh','ldrd','str','strb','strh','strd','ldm','stm','b','bl','bx','blx','svc','nop','yield','wfe','wfi','sev','ldrt','ldrbt','strt','strbt'}
+alias={'lsl':'mov','lsr':'mov','asr':'mov','ror':'mov','rrx':'mov','push':'stm','pop':'ldm'}
+for p in ('stm','ldm'):
+    for s in ('ia','ib','da','db','fd','fa','ed','ea'): alias[p+s]=p
+def norm(t):
+    best=None
+    for c in conds:
+        if c and not t.endswith(c): continue
+        t2=t[:len(t)-len(c)] if c else t
+        for s in ('s',''):
+            if s and not t2.endswith('s'): continue
+            t3=t2[:len(t2)-len(s)] if s else t2
+            b=alias.get(t3,t3)
+            if b in mybases or t3 in alias: return b
+    return t
+dis={}
+for l in open('big.dis'):
+    m=re.match(r'\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+(\S+)',l)
+    if m: dis[int(m.group(1),16)//4]=(m.group(3).lower(),l.strip())
+agree=0;mism=collections.Counter();gap=collections.Counter();fp=collections.Counter();unk_both=0
+ex_m={};ex_fp={};ex_gap={}
+for i,mm in enumerate(mine):
+    d=dis.get(i)
+    if d is None: continue
+    t,line=d
+    unknown = t.startswith('<unknown') or t.startswith('.')
+    if mm=='ERR':
+        if unknown: unk_both+=1
+        else:
+            k=norm(t); gap[k]+=1; ex_gap.setdefault(k,line)
+    else:
+        if unknown: fp[mm]+=1; ex_fp.setdefault(mm,line)
+        elif norm(t)==mm: agree+=1
+        else:
+            k=(mm,norm(t)); mism[k]+=1; ex_m.setdefault(k,line)
+tot=len(mine)
+print(f'words {tot}: agree {agree}, both-undecodable {unk_both}, mismatch {sum(mism.values())}, I-decode-but-objdump-unknown {sum(fp.values())}, gap(I ERR, objdump decodes) {sum(gap.values())}')
+print('\nMISMATCH top:');[print(' ',k,v,ex_m[k]) for k,v in mism.most_common(12)]
+print('\nFALSE-POSITIVE top:');[print(' ',k,v,ex_fp[k]) for k,v in fp.most_common(12)]
+print('\nGAP top:');[print(' ',k,v,ex_gap[k]) for k,v in gap.most_common(40)]

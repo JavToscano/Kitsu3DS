@@ -1,0 +1,16 @@
+[package]
+name = "kitsune-arm"
+description = "ARM11 (ARMv6K) instruction decoder and reference interpreter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kitsune-errors = { path = "../kitsune-errors" }
+
+[dev-dependencies]
+kitsune-formats = { path = "../kitsune-formats" }
+
+[lints]
+workspace = true
