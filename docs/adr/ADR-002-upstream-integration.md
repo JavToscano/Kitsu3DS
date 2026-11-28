@@ -1,7 +1,7 @@
 # ADR-002: Upstream integration strategy
 
 ## Status
-Proposed
+Superseded by ADR-013
 
 ## Context
 See UPSTREAM_AUDIT.md. Pocket Native (MIT, Rust) contains runtime, GLES renderer, Android activity with dual-screen support, and a Rust recompiler emitting C. Forge is a reference with an ambiguous license and an unprovenanced binary. `nathsou/3dsrecomp` is EUPL-1.2. Azahar is GPL-3.0.

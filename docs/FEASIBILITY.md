@@ -91,3 +91,6 @@ On-device compilation (Forge-style) is deliberately a later experiment because s
 - Licensing feasibility: **unresolved** (B2, B3).
 - Native-execution feasibility: **unresolved** (B1), but the path is plausible and well-evidenced in source.
 - The SDD says not to proceed to full implementation while these are unresolved. This document therefore recommends **not starting K3DS-001 implementation** until B1 and B2 have an answer, while permitting the zero-risk scaffolding in `K3DS-001-PLAN.md` that does not depend on them (workspace, CI, docs).
+
+## 10. Update 2026-11-28
+Owner decision (ADR-013): no upstream code. B2, B3, B6 are void. Open: B1, B4, B5, B7 (B7 now means defining our own ABI). The upstream findings remain useful only as background on what Android allows.

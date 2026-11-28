@@ -6,7 +6,7 @@ Rules (from SDD §47.2, abridged):
 - Rust for new core code; Kotlin + Compose for Android UI.
 - Never commit ROMs, firmware, keys, or Nintendo assets.
 - Never fabricate test, compatibility, or benchmark results; mark hardware tests Pending unless run on the device.
-- Do not copy GPL/EUPL code (Azahar, nathsou/3dsrecomp). Audit upstreams before integrating; pin SHAs.
+- Write everything from scratch (ADR-013): never copy, vendor or port code from other 3DS emulators/recompilers (Pocket Native, Forge, 3dsrecomp, Bergamota, Azahar, Citra, ...). Use public documentation and our own tests. General-purpose crates need justification and a notices entry.
 - No panics across FFI. Document every `unsafe` block (`unsafe_code` is forbidden workspace-wide until an ADR relaxes it per crate).
 - Only create crates when needed. Stay within the assigned milestone; respect the K3DS-000 gate in docs/FEASIBILITY.md §9.
 - Before finishing: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.

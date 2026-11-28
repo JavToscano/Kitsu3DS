@@ -17,16 +17,15 @@ Acceptance: all four commands in SDD §39.2 pass locally and in CI.
 9. Gradle task invoking `cargo build --target aarch64-linux-android` (via `cargo-ndk` or a direct linker config; decide with a small spike).
 Acceptance: APK installs on the device, Kotlin shows Rust's response (needs the device; mark Pending until run).
 
-## Increment 3 (after gate): upstream hookup
-10. Add `third_party/pocket-native` submodule at the pinned SHA, with `THIRD_PARTY_NOTICES.md` entries, `cargo deny` policy, and the transitive license review (audit §5).
-11. `native/runtime-adapter`: build `recomp-abi` for Android and expose `open(path) -> Result` through the bridge, still without a UI.
-(This overlaps with K3DS-002; keep it to the build proof.)
+## Increment 3 (replaces the upstream hookup, see ADR-013): first own subsystem
+10. `kitsune-formats`: NCSD/NCCH/ExeFS/SMDH parsers from public format documentation, with synthetic fixtures we generate, bounds/overflow checks and a fuzz target. Pure Rust, no device needed.
+11. Defer `kitsune-arm` (decoder + interpreter) to K3DS-002; the interpreter comes before the recompiler so it can serve as the differential oracle.
 
 ## Risks specific to K3DS-001
 - NDK/AGP/Gradle version matrix: pin and document the exact combination that builds.
 - `cargo`-in-Gradle integration friction; time-box the spike to one day.
 
 ## Decisions needed from the user
-1. Resolve B2: contact the upstream author about the license, or accept the risk for private development only.
+1. (B2 no longer applies, see ADR-013.)
 2. Provide the AYN Thor Max for B1/B4 (one `adb` session) or confirm another reference device.
 3. Confirm the first commercial target.
