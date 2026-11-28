@@ -150,6 +150,7 @@ pub struct Kernel {
     pub(crate) next_thread_id: u32,
     pub(crate) stamp: u64,
     pub(crate) tls_slots: u32,
+    pub(crate) next_session: u32,
 }
 
 const MAX_EVENTS: usize = 100_000;
@@ -173,6 +174,7 @@ impl Kernel {
             next_thread_id: 1,
             stamp: 0,
             tls_slots: 0,
+            next_session: 0,
         }
     }
 

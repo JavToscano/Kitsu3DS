@@ -1,0 +1,479 @@
+//! `fs:USER`, the filesystem service, and the file sessions it hands out.
+//!
+//! Layouts follow the public 3dbrew pages for each command. Implemented: session set-up
+//! (`InitializeWithSdkVersion`, `SetPriority`), `OpenFileDirectly` for the process's own RomFS
+//! (archive `0x3`, "SelfNCCH") and the file commands `GetSize`, `Read`, `Close`, `SetPriority`.
+//! Other archives, `OpenArchive`/`OpenFile`, directories and writes are not implemented.
+
+use kitsune_errors::Result;
+use kitsune_formats::ReadAt;
+use kitsune_kernel::{HleService, IpcRequest, IpcResponse, ResultCode, ServiceContext};
+use std::sync::Arc;
+
+mod cmd {
+    pub const OPEN_FILE_DIRECTLY: u16 = 0x0803;
+    pub const INITIALIZE_WITH_SDK_VERSION: u16 = 0x0861;
+    pub const SET_PRIORITY: u16 = 0x0862;
+    pub const GET_PRIORITY: u16 = 0x0863;
+}
+
+/// Command IDs of file sessions.
+mod file_cmd {
+    pub const READ: u16 = 0x0802;
+    pub const GET_SIZE: u16 = 0x0804;
+    pub const CLOSE: u16 = 0x0808;
+    pub const SET_PRIORITY: u16 = 0x080A;
+}
+
+/// Archive id of "SelfNCCH": the running title's own RomFS/ExeFS.
+pub const ARCHIVE_SELF_NCCH: u32 = 0x0000_0003;
+/// Path type `EMPTY`.
+const PATH_EMPTY: u32 = 1;
+/// Path type `BINARY`.
+const PATH_BINARY: u32 = 2;
+/// Open flag: read.
+const OPEN_READ: u32 = 1;
+/// Error documented for opening SelfNCCH with the file-path access types 1 and 3.
+const SELF_NCCH_ACCESS_ERROR: ResultCode = ResultCode(0xE0E0_46BE);
+/// Largest read served in one request.
+const MAX_READ: u32 = 64 << 20;
+
+/// The level-3 RomFS image of the running title: where its bytes are in the game file.
+#[derive(Clone)]
+pub struct RomImage {
+    source: Arc<dyn ReadAt + Send + Sync>,
+    offset: u64,
+    size: u64,
+}
+
+impl RomImage {
+    /// Describes the level-3 image at `offset`, `size` bytes long, inside `source`.
+    pub fn new(source: Arc<dyn ReadAt + Send + Sync>, offset: u64, size: u64) -> Self {
+        Self {
+            source,
+            offset,
+            size,
+        }
+    }
+}
+
+/// The filesystem service.
+#[derive(Default)]
+pub struct Fs {
+    rom: Option<RomImage>,
+    /// SDK version given to `InitializeWithSdkVersion`.
+    pub sdk_version: Option<u32>,
+    /// Process id given with the initialisation.
+    pub process_id: Option<u32>,
+    /// Priority given to `SetPriority`.
+    pub priority: Option<u32>,
+}
+
+impl Fs {
+    /// Service name.
+    pub const NAME: &'static str = "fs:USER";
+
+    /// Creates the service. Without a [`RomImage`] the SelfNCCH archive cannot be opened.
+    pub fn new(rom: Option<RomImage>) -> Self {
+        Self {
+            rom,
+            ..Self::default()
+        }
+    }
+
+    /// `OpenFileDirectly(transaction, archive id, archive path type/size, file path type/size,
+    /// flags, attributes)` with the two path buffers in the translate parameters.
+    fn open_file_directly(
+        &mut self,
+        request: &IpcRequest,
+        ctx: &mut ServiceContext<'_>,
+    ) -> Result<IpcResponse> {
+        let id = cmd::OPEN_FILE_DIRECTLY;
+        let [
+            _transaction,
+            archive,
+            archive_path_type,
+            archive_path_size,
+            file_path_type,
+            file_path_size,
+            flags,
+            _attributes,
+        ] = request.normal[..]
+        else {
+            return Ok(ctx.unsupported_command(Self::NAME, request));
+        };
+        let (a_desc, a_ptr, f_desc, f_ptr) = (
+            request.translate[0],
+            request.translate[1],
+            request.translate[2],
+            request.translate[3],
+        );
+        if a_desc != (archive_path_size << 14) | 0x802
+            || f_desc != (file_path_size << 14) | 2
+            || archive_path_size > 0x1000
+            || file_path_size > 0x1000
+        {
+            return Ok(ctx.unsupported_command(Self::NAME, request));
+        }
+        let file_path = ctx.mem.read_bytes(f_ptr, file_path_size as usize)?;
+        let _archive_path = ctx.mem.read_bytes(a_ptr, archive_path_size as usize)?;
+
+        // Only the running title's own RomFS, opened read-only, is available.
+        let image = match (archive, archive_path_type, file_path_type, &self.rom) {
+            (ARCHIVE_SELF_NCCH, PATH_EMPTY, PATH_BINARY, Some(rom))
+                if file_path.len() == 12 && flags == OPEN_READ =>
+            {
+                // The first word selects what to open: 0 is the base title's RomFS; 1 and 3 are
+                // documented errors; anything else (update RomFS, save data, ...) is not available.
+                match u32::from_le_bytes([file_path[0], file_path[1], file_path[2], file_path[3]]) {
+                    0 => rom.clone(),
+                    1 | 3 => return Ok(IpcResponse::result(id, SELF_NCCH_ACCESS_ERROR)),
+                    _ => return Ok(ctx.unsupported_command(Self::NAME, request)),
+                }
+            }
+            _ => return Ok(ctx.unsupported_command(Self::NAME, request)),
+        };
+        let handle = ctx.open_session(Box::new(RomFsFile { image }));
+        // Reply: result, "move one handle" descriptor, file session handle.
+        Ok(IpcResponse::new(
+            id,
+            &[ResultCode::SUCCESS.0],
+            &[0x10, handle],
+        ))
+    }
+}
+
+impl HleService for Fs {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    fn dispatch(
+        &mut self,
+        request: &IpcRequest,
+        ctx: &mut ServiceContext<'_>,
+    ) -> Result<IpcResponse> {
+        Ok(match request.command_id {
+            // InitializeWithSdkVersion(version) + process id header (0x20) and the id.
+            cmd::INITIALIZE_WITH_SDK_VERSION
+                if request.normal.len() == 1
+                    && request.translate.len() == 2
+                    && request.translate[0] == 0x20 =>
+            {
+                self.sdk_version = Some(request.normal[0]);
+                self.process_id = Some(request.translate[1]);
+                IpcResponse::result(cmd::INITIALIZE_WITH_SDK_VERSION, ResultCode::SUCCESS)
+            }
+            // SetPriority(priority)
+            cmd::SET_PRIORITY if request.normal.len() == 1 => {
+                self.priority = Some(request.normal[0]);
+                IpcResponse::result(cmd::SET_PRIORITY, ResultCode::SUCCESS)
+            }
+            // GetPriority() -> priority (the value last set, 0 initially)
+            cmd::GET_PRIORITY if request.normal.is_empty() => IpcResponse::new(
+                cmd::GET_PRIORITY,
+                &[ResultCode::SUCCESS.0, self.priority.unwrap_or(0)],
+                &[],
+            ),
+            cmd::OPEN_FILE_DIRECTLY
+                if request.normal.len() == 8 && request.translate.len() == 4 =>
+            {
+                self.open_file_directly(request, ctx)?
+            }
+            _ => ctx.unsupported_command(Self::NAME, request),
+        })
+    }
+}
+
+/// An open read-only file backed by the title's RomFS level-3 image.
+struct RomFsFile {
+    image: RomImage,
+}
+
+impl HleService for RomFsFile {
+    fn name(&self) -> &str {
+        "fs:file"
+    }
+
+    fn dispatch(
+        &mut self,
+        request: &IpcRequest,
+        ctx: &mut ServiceContext<'_>,
+    ) -> Result<IpcResponse> {
+        let size = self.image.size;
+        Ok(match request.command_id {
+            // GetSize() -> u64
+            file_cmd::GET_SIZE if request.normal.is_empty() => IpcResponse::new(
+                file_cmd::GET_SIZE,
+                &[ResultCode::SUCCESS.0, size as u32, (size >> 32) as u32],
+                &[],
+            ),
+            // Read(offset u64, size) with a write-only mapped buffer -> bytes read
+            file_cmd::READ if request.normal.len() == 3 && request.translate.len() == 2 => {
+                let offset = u64::from(request.normal[0]) | (u64::from(request.normal[1]) << 32);
+                let want = request.normal[2];
+                let (desc, ptr) = (request.translate[0], request.translate[1]);
+                if desc != (want << 4) | 0xC || want > MAX_READ {
+                    return Ok(ctx.unsupported_command("fs:file", request));
+                }
+                let count = u64::from(want).min(size.saturating_sub(offset)) as usize;
+                let mut data = vec![0u8; count];
+                if count > 0 {
+                    self.image
+                        .source
+                        .read_at(self.image.offset + offset, &mut data)?;
+                    ctx.mem.write_bytes(ptr, &data)?;
+                }
+                IpcResponse::new(file_cmd::READ, &[ResultCode::SUCCESS.0, count as u32], &[])
+            }
+            file_cmd::CLOSE if request.normal.is_empty() => {
+                IpcResponse::result(file_cmd::CLOSE, ResultCode::SUCCESS)
+            }
+            file_cmd::SET_PRIORITY if request.normal.len() == 1 => {
+                IpcResponse::result(file_cmd::SET_PRIORITY, ResultCode::SUCCESS)
+            }
+            _ => ctx.unsupported_command("fs:file", request),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testbed::TestBed;
+    use kitsune_kernel::Object;
+    use kitsune_memory::Perm;
+
+    const PATHS: u32 = 0x0030_0000;
+    const OUT: u32 = 0x0031_0000;
+
+    /// A fake game file: byte `i` of the level-3 image (at offset 0x100) is `i as u8`.
+    fn image(len: usize) -> RomImage {
+        let mut bytes = vec![0xEEu8; 0x100];
+        bytes.extend((0..len).map(|i| i as u8));
+        RomImage::new(Arc::new(bytes), 0x100, len as u64)
+    }
+
+    fn bed() -> TestBed {
+        let mut bed = TestBed::new();
+        bed.mem.map_zeroed(PATHS, 0x1000, Perm::RW).unwrap();
+        bed.mem.map_zeroed(OUT, 0x1000, Perm::RW).unwrap();
+        bed
+    }
+
+    /// Builds and sends `OpenFileDirectly` for the given archive and file paths.
+    fn open(
+        fs: &mut Fs,
+        bed: &mut TestBed,
+        archive: u32,
+        a_type: u32,
+        file_path: &[u8],
+        f_type: u32,
+        flags: u32,
+    ) -> IpcResponse {
+        bed.mem.write_bytes(PATHS, &[0]).unwrap();
+        bed.mem.write_bytes(PATHS + 0x100, file_path).unwrap();
+        let (a_size, f_size) = (1u32, file_path.len() as u32);
+        bed.call_words(
+            fs,
+            &[
+                0x0803_0204,
+                0,
+                archive,
+                a_type,
+                a_size,
+                f_type,
+                f_size,
+                flags,
+                0,
+                (a_size << 14) | 0x802,
+                PATHS,
+                (f_size << 14) | 2,
+                PATHS + 0x100,
+            ],
+        )
+    }
+
+    #[test]
+    fn session_setup() {
+        let (mut fs, mut bed) = (Fs::new(None), TestBed::new());
+        let r = bed.call_words(&mut fs, &[0x0861_0042, 0x0701_01C8, 0x20, 0x11A]);
+        assert_eq!(r.words(), &[0x0861_0040, 0]);
+        assert_eq!(
+            (fs.sdk_version, fs.process_id),
+            (Some(0x0701_01C8), Some(0x11A))
+        );
+        assert_eq!(
+            bed.call_words(&mut fs, &[0x0862_0040, 0]).words(),
+            &[0x0862_0040, 0]
+        );
+        assert_eq!(fs.priority, Some(0));
+        assert_eq!(bed.call_words(&mut fs, &[0x0862_0040, 7]).words()[1], 0);
+        assert_eq!(
+            bed.call_words(&mut fs, &[0x0863_0000]).words(),
+            &[0x0863_0080, 0, 7],
+            "GetPriority returns what SetPriority stored"
+        );
+        assert!(bed.events.is_empty());
+        let r = bed.call_words(&mut fs, &[0x0861_0042, 1, 0x30, 5]);
+        assert_eq!(
+            r.words()[1],
+            ResultCode::INVALID_COMMAND_HEADER.0,
+            "needs the process id header"
+        );
+    }
+
+    #[test]
+    fn opens_the_own_romfs_and_reads_it() {
+        let (mut fs, mut bed) = (Fs::new(Some(image(5000))), bed());
+        let r = open(
+            &mut fs,
+            &mut bed,
+            ARCHIVE_SELF_NCCH,
+            PATH_EMPTY,
+            &[0; 12],
+            PATH_BINARY,
+            OPEN_READ,
+        );
+        assert_eq!(
+            &r.words()[..3],
+            &[0x0803_0042, 0, 0x10],
+            "result, move-handle descriptor"
+        );
+        assert!(matches!(
+            bed.handles.get(r.words()[3]),
+            Some(Object::Session { .. })
+        ));
+        let mut file = bed
+            .new_services
+            .pop()
+            .expect("a file session was created")
+            .1;
+
+        let r = bed.call_words(&mut *file, &[0x0804_0000]);
+        assert_eq!(r.words(), &[0x0804_00C0, 0, 5000, 0], "GetSize");
+
+        let r = bed.call_words(&mut *file, &[0x0802_00C2, 10, 0, 6, (6 << 4) | 0xC, OUT]);
+        assert_eq!(
+            r.words(),
+            &[0x0802_0080, 0, 6],
+            "Read returns the byte count"
+        );
+        assert_eq!(
+            bed.mem.read_bytes(OUT, 6).unwrap(),
+            [10, 11, 12, 13, 14, 15],
+            "from the level-3 offset, not the file start"
+        );
+
+        // A read past the end is short; one entirely past the end reads nothing.
+        let r = bed.call_words(
+            &mut *file,
+            &[0x0802_00C2, 4998, 0, 16, (16 << 4) | 0xC, OUT],
+        );
+        assert_eq!(r.words()[2], 2);
+        let r = bed.call_words(
+            &mut *file,
+            &[0x0802_00C2, 6000, 0, 16, (16 << 4) | 0xC, OUT],
+        );
+        assert_eq!((r.words()[1], r.words()[2]), (0, 0));
+
+        assert_eq!(
+            bed.call_words(&mut *file, &[0x080A_0040, 0]).words(),
+            &[0x080A_0040, 0]
+        );
+        assert_eq!(
+            bed.call_words(&mut *file, &[0x0808_0000]).words(),
+            &[0x0808_0040, 0],
+            "Close"
+        );
+        assert!(bed.events.is_empty());
+    }
+
+    #[test]
+    fn refused_archives_paths_and_modes_are_reported() {
+        let (mut fs, mut bed) = (Fs::new(Some(image(100))), bed());
+        // SaveData archive: not implemented.
+        let r = open(
+            &mut fs,
+            &mut bed,
+            4,
+            PATH_EMPTY,
+            &[0; 12],
+            PATH_BINARY,
+            OPEN_READ,
+        );
+        assert_eq!(r.words()[1], ResultCode::INVALID_COMMAND_HEADER.0);
+        // Write access to the RomFS.
+        let r = open(
+            &mut fs,
+            &mut bed,
+            ARCHIVE_SELF_NCCH,
+            PATH_EMPTY,
+            &[0; 12],
+            PATH_BINARY,
+            3,
+        );
+        assert_eq!(r.words()[1], ResultCode::INVALID_COMMAND_HEADER.0);
+        // The update RomFS (first word 5) does not exist here.
+        let mut update = [0u8; 12];
+        update[0] = 5;
+        let r = open(
+            &mut fs,
+            &mut bed,
+            ARCHIVE_SELF_NCCH,
+            PATH_EMPTY,
+            &update,
+            PATH_BINARY,
+            OPEN_READ,
+        );
+        assert_eq!(r.words()[1], ResultCode::INVALID_COMMAND_HEADER.0);
+        // Access types 1 and 3 have a documented error.
+        update[0] = 1;
+        let r = open(
+            &mut fs,
+            &mut bed,
+            ARCHIVE_SELF_NCCH,
+            PATH_EMPTY,
+            &update,
+            PATH_BINARY,
+            OPEN_READ,
+        );
+        assert_eq!(r.words()[1], SELF_NCCH_ACCESS_ERROR.0);
+        assert!(bed.new_services.is_empty(), "no session was created");
+        // Without a game image nothing can be opened.
+        let mut empty = Fs::new(None);
+        let r = open(
+            &mut empty,
+            &mut bed,
+            ARCHIVE_SELF_NCCH,
+            PATH_EMPTY,
+            &[0; 12],
+            PATH_BINARY,
+            OPEN_READ,
+        );
+        assert_eq!(r.words()[1], ResultCode::INVALID_COMMAND_HEADER.0);
+    }
+
+    #[test]
+    fn read_validates_its_descriptor_and_buffer() {
+        let (mut fs, mut bed) = (Fs::new(Some(image(64))), bed());
+        open(
+            &mut fs,
+            &mut bed,
+            ARCHIVE_SELF_NCCH,
+            PATH_EMPTY,
+            &[0; 12],
+            PATH_BINARY,
+            OPEN_READ,
+        );
+        let mut file = bed.new_services.pop().unwrap().1;
+        // Wrong descriptor for the requested size.
+        let r = bed.call_words(&mut *file, &[0x0802_00C2, 0, 0, 8, (4 << 4) | 0xC, OUT]);
+        assert_eq!(r.words()[1], ResultCode::INVALID_COMMAND_HEADER.0);
+        // Unknown file command.
+        assert_eq!(
+            bed.call_words(&mut *file, &[0x0809_0000]).words()[1],
+            ResultCode::INVALID_COMMAND_HEADER.0
+        );
+    }
+}

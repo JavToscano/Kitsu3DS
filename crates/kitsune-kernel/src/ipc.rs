@@ -81,6 +81,10 @@ pub struct ServiceContext<'a> {
     pub mem: &'a mut AddressSpace,
     /// Thread-local storage address of the calling thread (where the command buffer lives).
     pub tls: u32,
+    /// Services created during this request, registered by the kernel afterwards.
+    pub new_services: &'a mut Vec<(String, Box<dyn HleService>)>,
+    /// Counter used to name dynamically created sessions.
+    pub next_session: &'a mut u32,
 }
 
 /// Offset of the static buffer descriptors inside the thread-local storage.
@@ -147,6 +151,16 @@ impl ServiceContext<'_> {
 }
 
 impl ServiceContext<'_> {
+    /// Creates a new client session served by `service` (for example an open file) and returns
+    /// its handle. The service lives as long as the kernel.
+    pub fn open_session(&mut self, service: Box<dyn HleService>) -> u32 {
+        let name = format!("#session{}", *self.next_session);
+        *self.next_session += 1;
+        self.new_services.push((name.clone(), service));
+        self.handles
+            .insert(crate::Object::Session { service: name })
+    }
+
     /// Records that `service` received a command it does not implement and returns the failure
     /// response to send back. Use this instead of inventing a successful reply.
     pub fn unsupported_command(&mut self, service: &str, request: &IpcRequest) -> IpcResponse {

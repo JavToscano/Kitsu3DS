@@ -532,6 +532,7 @@ impl Kernel {
             Some(req) if service == "srv:" => self.srv(&req),
             Some(req) => match self.services.remove(&service) {
                 Some(mut svc) => {
+                    let mut created = Vec::new();
                     let r = svc.dispatch(
                         &req,
                         &mut ServiceContext {
@@ -539,9 +540,12 @@ impl Kernel {
                             events: &mut self.events,
                             mem: &mut *mem,
                             tls: cpu.tls,
+                            new_services: &mut created,
+                            next_session: &mut self.next_session,
                         },
                     );
                     self.services.insert(service.clone(), svc);
+                    self.services.extend(created);
                     r?
                 }
                 None => {

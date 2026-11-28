@@ -8,24 +8,27 @@
 
 pub mod apt;
 pub mod cfg;
+pub mod fs;
 pub mod ndm;
 pub mod ptm;
 
 pub use apt::Apt;
 pub use cfg::Cfg;
+pub use fs::{Fs, RomImage};
 pub use ndm::Ndm;
 pub use ptm::Ptm;
 
 use kitsune_kernel::Kernel;
 
 /// Registers the services implemented so far.
-pub fn register_all(kernel: &mut Kernel) {
+pub fn register_all(kernel: &mut Kernel, rom: Option<RomImage>) {
     kernel.register_service(Box::new(Apt::new()));
     kernel.register_alias("APT:S", Apt::NAME);
     kernel.register_alias("APT:U", Apt::NAME);
     kernel.register_service(Box::new(Ndm::new()));
-    kernel.register_service(Box::new(Cfg));
+    kernel.register_service(Box::new(Cfg::new()));
     kernel.register_service(Box::new(Ptm));
+    kernel.register_service(Box::new(Fs::new(rom)));
 }
 
 /// Shared harness for service unit tests: a handle table, diagnostics, and an address space with
@@ -43,6 +46,8 @@ pub(crate) mod testbed {
         pub handles: HandleTable,
         pub events: Vec<KernelEvent>,
         pub mem: AddressSpace,
+        pub new_services: Vec<(String, Box<dyn HleService>)>,
+        next_session: u32,
     }
 
     impl TestBed {
@@ -53,6 +58,8 @@ pub(crate) mod testbed {
                 handles: HandleTable::new(),
                 events: Vec::new(),
                 mem,
+                new_services: Vec::new(),
+                next_session: 0,
             }
         }
 
@@ -76,15 +83,23 @@ pub(crate) mod testbed {
             header: u32,
             normal: &[u32],
         ) -> IpcResponse {
-            let mut words = [0u32; 64];
-            words[0] = header;
-            words[1..1 + normal.len()].copy_from_slice(normal);
-            let request = IpcRequest::parse(&words).unwrap();
+            let mut words = vec![header];
+            words.extend_from_slice(normal);
+            self.call_words(service, &words)
+        }
+
+        /// Sends a complete command buffer (header first).
+        pub fn call_words(&mut self, service: &mut dyn HleService, words: &[u32]) -> IpcResponse {
+            let mut buf = [0u32; 64];
+            buf[..words.len()].copy_from_slice(words);
+            let request = IpcRequest::parse(&buf).unwrap();
             let mut ctx = ServiceContext {
                 handles: &mut self.handles,
                 events: &mut self.events,
                 mem: &mut self.mem,
                 tls: TLS,
+                new_services: &mut self.new_services,
+                next_session: &mut self.next_session,
             };
             service.dispatch(&request, &mut ctx).unwrap()
         }

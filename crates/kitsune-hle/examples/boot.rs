@@ -6,7 +6,13 @@
 #[path = "../../kitsune-arm/tests/common/mod.rs"]
 mod common;
 
+use std::sync::Arc;
+
 use common::{Process, STACK_TOP, load_process};
+use kitsune_formats::SeekSource;
+use kitsune_formats::ncch::Ncch;
+use kitsune_formats::ncsd::Ncsd;
+use kitsune_hle::RomImage;
 use kitsune_kernel::{Kernel, KernelConfig, KernelEvent, RunOutcome, ThreadState};
 
 fn main() {
@@ -29,9 +35,19 @@ fn main() {
         system_mode,
         priority,
     } = load_process(std::path::Path::new(path));
+    // The title's own RomFS (level-3 image), served through fs:USER's SelfNCCH archive.
+    let source = Arc::new(SeekSource::new(std::fs::File::open(path).unwrap()).unwrap());
+    let ncsd = Ncsd::parse(&*source).unwrap();
+    let ncch = Ncch::parse(&*source, ncsd.partition(0).unwrap().offset).unwrap();
+    let romfs = ncch.romfs(&*source).unwrap();
+    let rom = Some(RomImage::new(
+        source.clone(),
+        romfs.level3_offset,
+        romfs.level3_size,
+    ));
     let mut kernel = Kernel::new(KernelConfig::old3ds(system_mode).expect("system mode"));
     kernel.trace_svcs = args.iter().any(|a| a == "--trace-svcs");
-    kitsune_hle::register_all(&mut kernel);
+    kitsune_hle::register_all(&mut kernel, rom);
     kernel.install(&mut memory).unwrap();
     kernel
         .create_main_thread(&mut memory, entry, STACK_TOP, priority)

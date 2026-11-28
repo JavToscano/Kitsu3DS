@@ -428,23 +428,18 @@ mod tests {
         output_size: u32,
     ) -> IpcResponse {
         bed.mem.write_bytes(0x0030_1800, input).unwrap();
-        let mut words = [0u32; 64];
-        words[..6].copy_from_slice(&[
-            0x004B_00C2,
-            id,
-            input.len() as u32,
-            output_size,
-            ((input.len() as u32) << 14) | 0x402,
-            0x0030_1800,
-        ]);
-        let request = IpcRequest::parse(&words).unwrap();
-        let mut ctx = ServiceContext {
-            handles: &mut bed.handles,
-            events: &mut bed.events,
-            mem: &mut bed.mem,
-            tls: crate::testbed::TLS,
-        };
-        apt.dispatch(&request, &mut ctx).unwrap()
+        let n = input.len() as u32;
+        bed.call_words(
+            apt,
+            &[
+                0x004B_00C2,
+                id,
+                n,
+                output_size,
+                (n << 14) | 0x402,
+                0x0030_1800,
+            ],
+        )
     }
 
     #[test]

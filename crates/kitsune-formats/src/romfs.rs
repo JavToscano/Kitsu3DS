@@ -33,6 +33,10 @@ pub struct RomFs {
     pub files: Vec<RomFsFile>,
     /// Number of directories, including the root.
     pub directory_count: usize,
+    /// Absolute offset of the level-3 image (what software parses when it reads the RomFS).
+    pub level3_offset: u64,
+    /// Size of the level-3 image in bytes.
+    pub level3_size: u64,
 }
 
 fn align_up(v: u64, a: u64) -> Result<u64> {
@@ -174,6 +178,8 @@ impl RomFs {
         Ok(Self {
             files: out,
             directory_count: seen_dirs.len(),
+            level3_offset: l3_abs,
+            level3_size: l3_size,
         })
     }
 
