@@ -218,6 +218,58 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Writes bytes ignoring page permissions (kernel-side writes into read-only pages). Every
+    /// page must be mapped; nothing is written if one is not.
+    pub fn kernel_write(&mut self, address: u32, data: &[u8]) -> Result<()> {
+        for i in 0..data.len() {
+            let a = address.wrapping_add(i as u32);
+            if self.pages[(a / PAGE_SIZE) as usize].is_none() {
+                return Err(fault("kernel write of unmapped memory", a));
+            }
+        }
+        for (i, b) in data.iter().enumerate() {
+            let a = address.wrapping_add(i as u32);
+            if let Some(p) = &mut self.pages[(a / PAGE_SIZE) as usize] {
+                p.data[(a % PAGE_SIZE) as usize] = *b;
+            }
+        }
+        Ok(())
+    }
+
+    /// Describes the mapping state at `address`: `Some((base, size, perm))` for the run of
+    /// equally-permissioned mapped pages containing it, or the free gap as `None` with its bounds.
+    pub fn query(&self, address: u32) -> (u32, u64, Option<Perm>) {
+        let page = (address / PAGE_SIZE) as usize;
+        match &self.pages[page] {
+            Some(p) => {
+                let mut lo = page;
+                while lo > 0
+                    && self.pages[lo - 1]
+                        .as_ref()
+                        .is_some_and(|q| q.perm == p.perm)
+                {
+                    lo -= 1;
+                }
+                let mut hi = page + 1;
+                while hi < PAGE_COUNT && self.pages[hi].as_ref().is_some_and(|q| q.perm == p.perm) {
+                    hi += 1;
+                }
+                ((lo * PAGE) as u32, ((hi - lo) * PAGE) as u64, Some(p.perm))
+            }
+            None => {
+                let mut lo = page;
+                while lo > 0 && self.pages[lo - 1].is_none() {
+                    lo -= 1;
+                }
+                let mut hi = page + 1;
+                while hi < PAGE_COUNT && self.pages[hi].is_none() {
+                    hi += 1;
+                }
+                ((lo * PAGE) as u32, ((hi - lo) * PAGE) as u64, None)
+            }
+        }
+    }
+
     fn read_n<const N: usize>(&self, address: u32, need: Perm, what: &str) -> Result<[u8; N]> {
         let off = (address % PAGE_SIZE) as usize;
         let mut out = [0u8; N];
@@ -382,6 +434,28 @@ mod tests {
             (0x1000, 0x2000, Perm::RX)
         );
         assert_eq!(r[0].perm.to_string(), "r-x");
+    }
+
+    #[test]
+    fn kernel_writes_bypass_permissions_but_need_mappings() {
+        let mut m = AddressSpace::new();
+        m.map_zeroed(0x1000, 0x1000, Perm::R).unwrap();
+        m.kernel_write(0x1000, &[9, 8]).unwrap();
+        assert_eq!(m.read_u16(0x1000).unwrap(), 0x0809);
+        assert!(
+            m.kernel_write(0x1ffe, &[1, 2, 3, 4]).is_err(),
+            "runs into unmapped memory"
+        );
+        assert_eq!(m.read_u16(0x1ffe).unwrap(), 0, "nothing was written");
+    }
+
+    #[test]
+    fn query_reports_mapped_runs_and_free_gaps() {
+        let mut m = AddressSpace::new();
+        m.map_zeroed(0x2000, 0x2000, Perm::RW).unwrap();
+        assert_eq!(m.query(0x3000), (0x2000, 0x2000, Some(Perm::RW)));
+        assert_eq!(m.query(0x1000), (0, 0x2000, None));
+        assert_eq!(m.query(0x4000).2, None);
     }
 
     #[test]

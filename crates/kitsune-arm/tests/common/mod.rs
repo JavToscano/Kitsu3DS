@@ -16,6 +16,7 @@ pub struct Process {
     pub program_id: u64,
     pub entry: u32,
     pub memory: AddressSpace,
+    pub system_mode: u8,
 }
 
 /// Maps the executable of a decrypted dump: text (r-x), rodata (r--), data and bss (rw-), the
@@ -64,5 +65,6 @@ pub fn load_process(path: &std::path::Path) -> Process {
         program_id: ncch.program_id,
         entry: ex.text.address,
         memory,
+        system_mode: ex.aci.map_or(0, |a| a.old3ds_system_mode()),
     }
 }

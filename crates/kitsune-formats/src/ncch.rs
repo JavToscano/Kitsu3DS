@@ -149,10 +149,10 @@ impl Ncch {
         if self.exheader_size == 0 {
             return Err(invalid("NCCH has no extended header"));
         }
-        if EXHEADER_OFFSET + 0x200 > self.content_size {
+        if EXHEADER_OFFSET + 0x400 > self.content_size {
             return Err(invalid("extended header outside NCCH content"));
         }
-        let b: [u8; 0x200] = read_array(src, self.base + EXHEADER_OFFSET)?;
+        let b: [u8; 0x400] = read_array(src, self.base + EXHEADER_OFFSET)?;
         ExHeader::parse(&b)
     }
 

@@ -1,0 +1,176 @@
+//! Horizon kernel services for a single recompiled process.
+//!
+//! Scope: one process with one thread. Implemented: handles, events, mutexes, semaphores, address
+//! arbiters, `ControlMemory`/`QueryMemory`, the kernel configuration and shared pages, IPC over
+//! `SendSyncRequest`, and the `srv:` service manager. **Not implemented**: threads and scheduling
+//! (any call that would block forever is reported as a deadlock), shared memory blocks, timers and
+//! most services. Unsupported SVCs and services are explicit errors/diagnostics, never fake
+//! successes.
+
+mod handles;
+mod ipc;
+mod result;
+mod svc;
+
+pub use handles::{CURRENT_PROCESS, CURRENT_THREAD, HandleTable, Object, ResetType};
+pub use ipc::{
+    COMMAND_BUFFER_OFFSET, COMMAND_WORDS, HleService, IpcRequest, IpcResponse, ServiceContext,
+};
+pub use result::ResultCode;
+
+use kitsune_errors::{ErrorKind, KitsuneError, Result};
+use kitsune_memory::{AddressSpace, Perm};
+use std::collections::HashMap;
+
+/// Kernel configuration page (read-only for the process).
+pub const CONFIG_PAGE: u32 = 0x1FF8_0000;
+/// Shared page (time, battery, sliders; not populated yet).
+pub const SHARED_PAGE: u32 = 0x1FF8_1000;
+/// Application heap region.
+pub const HEAP_BASE: u32 = 0x0800_0000;
+/// End of the application heap region.
+pub const HEAP_END: u32 = 0x0E00_0000;
+/// Linear (physically contiguous) heap region.
+pub const LINEAR_BASE: u32 = 0x1400_0000;
+/// End of the linear heap region.
+pub const LINEAR_END: u32 = 0x1C00_0000;
+
+/// Values published through the configuration page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelConfig {
+    /// Application memory mode as reported at `0x1FF80030`.
+    pub app_mem_type: u32,
+    /// Bytes available to the application (`0x1FF80040`).
+    pub app_mem_alloc: u32,
+    /// Bytes reserved for system modules (`0x1FF80044`).
+    pub sys_mem_alloc: u32,
+    /// Bytes reserved for the base region (`0x1FF80048`).
+    pub base_mem_alloc: u32,
+    /// Kernel version as (major, minor, revision). **Assumed**, typical of a late retail kernel.
+    pub kernel_version: (u8, u8, u8),
+    /// Process ID reported to the guest. **Arbitrary.**
+    pub process_id: u32,
+}
+
+impl KernelConfig {
+    /// Configuration for an Old 3DS system mode. Only mode 0 (64 MiB application memory, 44 MiB
+    /// system, 20 MiB base) is implemented.
+    pub fn old3ds(system_mode: u8) -> Result<Self> {
+        if system_mode != 0 {
+            return Err(KitsuneError::new(
+                ErrorKind::UnsupportedFormat,
+                "only Old 3DS system mode 0 is implemented",
+            )
+            .with_context("system_mode", system_mode.to_string()));
+        }
+        Ok(Self {
+            app_mem_type: 0,
+            app_mem_alloc: 0x0400_0000,
+            sys_mem_alloc: 0x02C0_0000,
+            base_mem_alloc: 0x0140_0000,
+            kernel_version: (2, 50, 11),
+            process_id: 0x20,
+        })
+    }
+}
+
+/// Something worth telling the developer about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelEvent {
+    /// A supervisor call (only recorded while tracing is on).
+    Svc {
+        /// SVC number.
+        number: u32,
+        /// r0-r3 on entry.
+        args: [u32; 4],
+    },
+    /// The guest asked for a service or port that is not implemented.
+    UnsupportedService {
+        /// Requested name.
+        name: String,
+    },
+    /// A service received a command it does not implement.
+    UnsupportedCommand {
+        /// Service name.
+        service: String,
+        /// IPC header word.
+        header: u32,
+    },
+    /// Text from `OutputDebugString`.
+    DebugString(String),
+}
+
+/// What the caller should do after an SVC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvcOutcome {
+    /// Keep running.
+    Continue,
+    /// The process called `ExitProcess`.
+    Exit,
+    /// The process called `Break` with this reason.
+    Break(u32),
+}
+
+/// Kernel state for one process.
+pub struct Kernel {
+    /// Open handles.
+    pub handles: HandleTable,
+    /// Configuration published to the guest.
+    pub config: KernelConfig,
+    /// Diagnostics, oldest first.
+    pub events: Vec<KernelEvent>,
+    /// Record every SVC as a [`KernelEvent::Svc`].
+    pub trace_svcs: bool,
+    pub(crate) services: HashMap<String, Box<dyn HleService>>,
+    pub(crate) committed: u32,
+    pub(crate) linear_next: u32,
+    pub(crate) ticks: u64,
+}
+
+const MAX_EVENTS: usize = 100_000;
+
+impl Kernel {
+    /// Creates a kernel with the given configuration and no services except the built-in `srv:`.
+    pub fn new(config: KernelConfig) -> Self {
+        Self {
+            handles: HandleTable::new(),
+            config,
+            events: Vec::new(),
+            trace_svcs: false,
+            services: HashMap::new(),
+            committed: 0,
+            linear_next: LINEAR_BASE,
+            ticks: 0,
+        }
+    }
+
+    /// Registers an HLE service that `srv:` can hand out.
+    pub fn register_service(&mut self, service: Box<dyn HleService>) {
+        self.services.insert(service.name().to_string(), service);
+    }
+
+    pub(crate) fn record(&mut self, event: KernelEvent) {
+        if self.events.len() < MAX_EVENTS {
+            self.events.push(event);
+        }
+    }
+
+    /// Maps and fills the configuration and shared pages (read-only for the guest).
+    pub fn install(&self, mem: &mut AddressSpace) -> Result<()> {
+        mem.map_zeroed(CONFIG_PAGE, 0x1000, Perm::R)?;
+        mem.map_zeroed(SHARED_PAGE, 0x1000, Perm::R)?;
+        let c = &self.config;
+        let (major, minor, revision) = c.kernel_version;
+        let mut put = |offset: u32, bytes: &[u8]| mem.kernel_write(CONFIG_PAGE + offset, bytes);
+        put(0x00, &[revision, minor, major])?;
+        put(0x14, &1u32.to_le_bytes())?; // ENVINFO: retail
+        put(0x30, &c.app_mem_type.to_le_bytes())?;
+        put(0x40, &c.app_mem_alloc.to_le_bytes())?;
+        put(0x44, &c.sys_mem_alloc.to_le_bytes())?;
+        put(0x48, &c.base_mem_alloc.to_le_bytes())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

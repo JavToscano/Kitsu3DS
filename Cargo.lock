@@ -85,6 +85,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kitsune-kernel"
+version = "0.0.1"
+dependencies = [
+ "kitsune-arm",
+ "kitsune-errors",
+ "kitsune-formats",
+ "kitsune-memory",
+]
+
+[[package]]
 name = "kitsune-memory"
 version = "0.0.1"
 dependencies = [

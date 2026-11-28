@@ -28,6 +28,7 @@ fn main() {
         program_id,
         entry,
         mut memory,
+        ..
     } = load_process(std::path::Path::new(path));
     let mem = &mut memory;
     println!("{name} ({program_id:016x})");
