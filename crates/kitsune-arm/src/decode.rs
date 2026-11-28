@@ -321,6 +321,59 @@ pub enum Inst {
         rm: u8,
     },
     /// `MRC` (`load`) or `MCR`.
+    /// VFP data processing. Register numbers are absolute: 0-31 for singles, 0-15 for doubles.
+    /// `double` is the floating-point precision (the source precision for `CvtToInt`).
+    Vfp {
+        op: VfpOp,
+        double: bool,
+        d: u8,
+        n: u8,
+        m: u8,
+    },
+    /// `VLDR`/`VSTR`: `offset` is imm8 (words).
+    VfpMem {
+        load: bool,
+        double: bool,
+        up: bool,
+        rn: u8,
+        d: u8,
+        offset: u8,
+    },
+    /// `VLDM`/`VSTM` (and `VPUSH`/`VPOP`). `words` is the raw imm8 (doubles use two words each).
+    VfpBlock {
+        load: bool,
+        double: bool,
+        pre: bool,
+        up: bool,
+        writeback: bool,
+        rn: u8,
+        d: u8,
+        words: u8,
+    },
+    /// `VMOV Rt, Sn` / `VMOV Sn, Rt`.
+    VfpMovCore {
+        to_core: bool,
+        n: u8,
+        rt: u8,
+    },
+    /// `VMOV Rt, Rt2, Dm` or `VMOV Rt, Rt2, Sm, Sm+1`.
+    VfpMov64 {
+        to_core: bool,
+        double: bool,
+        rt: u8,
+        rt2: u8,
+        m: u8,
+    },
+    /// `VMRS Rt, <reg>` (`rt == 15` is `APSR_nzcv`).
+    VfpMrs {
+        reg: u8,
+        rt: u8,
+    },
+    /// `VMSR <reg>, Rt`.
+    VfpMsr {
+        reg: u8,
+        rt: u8,
+    },
     CoprocReg {
         load: bool,
         cp: u8,
@@ -474,6 +527,27 @@ impl Inst {
             Inst::Pld => "pld",
             Inst::Mrs { .. } => "mrs",
             Inst::Msr { .. } => "msr",
+            Inst::Vfp { op, double, .. } => vfp_name(*op, *double),
+            Inst::VfpMem { load: true, .. } => "vldr",
+            Inst::VfpMem { .. } => "vstr",
+            Inst::VfpBlock {
+                load,
+                pre,
+                up,
+                writeback,
+                rn,
+                ..
+            } => match (load, pre, up) {
+                (true, false, true) if *writeback && *rn == 13 => "vpop",
+                (false, true, false) if *writeback && *rn == 13 => "vpush",
+                (true, false, _) => "vldmia",
+                (true, true, _) => "vldmdb",
+                (false, false, _) => "vstmia",
+                (false, true, _) => "vstmdb",
+            },
+            Inst::VfpMovCore { .. } | Inst::VfpMov64 { .. } => "vmov",
+            Inst::VfpMrs { .. } => "vmrs",
+            Inst::VfpMsr { .. } => "vmsr",
             Inst::CoprocReg { load: true, .. } => "mrc",
             Inst::CoprocReg { .. } => "mcr",
         }
@@ -536,6 +610,41 @@ pub enum ExSize {
     Double,
     Byte,
     Half,
+}
+
+/// VFP data-processing operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum VfpOp {
+    Mla,
+    Mls,
+    Nmla,
+    Nmls,
+    Mul,
+    Nmul,
+    Add,
+    Sub,
+    Div,
+    Mov,
+    Abs,
+    Neg,
+    Sqrt,
+    /// `VCMP`/`VCMPE`, optionally against zero.
+    Cmp {
+        signal_nan: bool,
+        zero: bool,
+    },
+    CvtDoubleToSingle,
+    CvtSingleToDouble,
+    /// Integer in a single register to floating point.
+    CvtFromInt {
+        signed: bool,
+    },
+    /// Floating point to an integer in a single register (`round_zero` is `VCVT`, else `VCVTR`).
+    CvtToInt {
+        signed: bool,
+        round_zero: bool,
+    },
 }
 
 /// A decoded word with its condition.
@@ -630,14 +739,14 @@ pub fn decode(w: u32) -> Result<Decoded> {
             link: w & (1 << 24) != 0,
             offset: sign_extend_branch(w),
         },
-        0b110 => return Err(unsupported(w, "coprocessor load/store")),
+        0b110 => decode_cop110(w)?,
         _ => {
             if w & (1 << 24) != 0 {
                 Inst::Swi {
                     imm: w & 0x00FF_FFFF,
                 }
             } else {
-                decode_coproc_reg(w)?
+                decode_cop111(w)?
             }
         }
     };
@@ -1065,4 +1174,296 @@ fn decode_coproc_reg(w: u32) -> Result<Inst> {
         crm: (w & 0xF) as u8,
         opc2: bits(w, 7, 5) as u8,
     })
+}
+
+fn vfp_name(op: VfpOp, double: bool) -> &'static str {
+    let i = usize::from(double);
+    match op {
+        VfpOp::Mla => ["vmla.f32", "vmla.f64"][i],
+        VfpOp::Mls => ["vmls.f32", "vmls.f64"][i],
+        VfpOp::Nmla => ["vnmla.f32", "vnmla.f64"][i],
+        VfpOp::Nmls => ["vnmls.f32", "vnmls.f64"][i],
+        VfpOp::Mul => ["vmul.f32", "vmul.f64"][i],
+        VfpOp::Nmul => ["vnmul.f32", "vnmul.f64"][i],
+        VfpOp::Add => ["vadd.f32", "vadd.f64"][i],
+        VfpOp::Sub => ["vsub.f32", "vsub.f64"][i],
+        VfpOp::Div => ["vdiv.f32", "vdiv.f64"][i],
+        VfpOp::Mov => ["vmov.f32", "vmov.f64"][i],
+        VfpOp::Abs => ["vabs.f32", "vabs.f64"][i],
+        VfpOp::Neg => ["vneg.f32", "vneg.f64"][i],
+        VfpOp::Sqrt => ["vsqrt.f32", "vsqrt.f64"][i],
+        VfpOp::Cmp {
+            signal_nan: false, ..
+        } => ["vcmp.f32", "vcmp.f64"][i],
+        VfpOp::Cmp {
+            signal_nan: true, ..
+        } => ["vcmpe.f32", "vcmpe.f64"][i],
+        VfpOp::CvtDoubleToSingle => "vcvt.f32.f64",
+        VfpOp::CvtSingleToDouble => "vcvt.f64.f32",
+        VfpOp::CvtFromInt { signed: true } => ["vcvt.f32.s32", "vcvt.f64.s32"][i],
+        VfpOp::CvtFromInt { signed: false } => ["vcvt.f32.u32", "vcvt.f64.u32"][i],
+        VfpOp::CvtToInt {
+            signed: true,
+            round_zero: true,
+        } => ["vcvt.s32.f32", "vcvt.s32.f64"][i],
+        VfpOp::CvtToInt {
+            signed: false,
+            round_zero: true,
+        } => ["vcvt.u32.f32", "vcvt.u32.f64"][i],
+        VfpOp::CvtToInt {
+            signed: true,
+            round_zero: false,
+        } => ["vcvtr.s32.f32", "vcvtr.s32.f64"][i],
+        VfpOp::CvtToInt {
+            signed: false,
+            round_zero: false,
+        } => ["vcvtr.u32.f32", "vcvtr.u32.f64"][i],
+    }
+}
+
+/// Single register number from `Vx:bit`.
+fn single_reg(v: u32, bit: u32) -> u8 {
+    ((v << 1) | bit) as u8
+}
+
+/// Double register number; `bit` (D16-D31) does not exist on VFPv2.
+fn double_reg(w: u32, v: u32, bit: u32) -> Result<u8> {
+    if bit != 0 {
+        return Err(unsupported(w, "D16-D31 do not exist on VFPv2"));
+    }
+    Ok(v as u8)
+}
+
+fn is_vfp_cp(w: u32) -> bool {
+    matches!(bits(w, 11, 8), 10 | 11)
+}
+
+/// Coprocessor load/store class (`110`): VFP memory transfers only.
+fn decode_cop110(w: u32) -> Result<Inst> {
+    if !is_vfp_cp(w) {
+        return Err(unsupported(w, "coprocessor load/store (non-VFP)"));
+    }
+    let double = bits(w, 11, 8) == 11;
+    let (p, u, d_bit, wb, l) = (
+        w & (1 << 24) != 0,
+        w & (1 << 23) != 0,
+        bits(w, 22, 22),
+        w & (1 << 21) != 0,
+        w & (1 << 20) != 0,
+    );
+    // 64-bit transfers between core registers and VFP registers.
+    if w & 0x0FE0_00D0 == 0x0C40_0010 {
+        let m = if double {
+            double_reg(w, w & 0xF, bits(w, 5, 5))?
+        } else {
+            single_reg(w & 0xF, bits(w, 5, 5))
+        };
+        let (rt, rt2) = (bits(w, 15, 12) as u8, bits(w, 19, 16) as u8);
+        if rt == 15 || rt2 == 15 || (l && rt == rt2) {
+            return Err(unsupported(w, "unpredictable 64-bit VFP transfer"));
+        }
+        return Ok(Inst::VfpMov64 {
+            to_core: l,
+            double,
+            rt,
+            rt2,
+            m,
+        });
+    }
+    let vd = bits(w, 15, 12);
+    let d = if double {
+        double_reg(w, vd, d_bit)?
+    } else {
+        single_reg(vd, d_bit)
+    };
+    let rn = bits(w, 19, 16) as u8;
+    let imm8 = bits(w, 7, 0) as u8;
+    if p && !wb {
+        return Ok(Inst::VfpMem {
+            load: l,
+            double,
+            up: u,
+            rn,
+            d,
+            offset: imm8,
+        });
+    }
+    let valid = (!p && u) || (p && !u && wb);
+    if !valid || imm8 == 0 {
+        return Err(unsupported(
+            w,
+            "invalid VLDM/VSTM addressing mode or empty list",
+        ));
+    }
+    if double
+        && (!imm8.is_multiple_of(2) || imm8 / 2 > 16 || u32::from(d) + u32::from(imm8 / 2) > 16)
+    {
+        return Err(unsupported(
+            w,
+            "VLDM/VSTM double register range out of bounds",
+        ));
+    }
+    if !double && u32::from(d) + u32::from(imm8) > 32 {
+        return Err(unsupported(
+            w,
+            "VLDM/VSTM single register range out of bounds",
+        ));
+    }
+    Ok(Inst::VfpBlock {
+        load: l,
+        double,
+        pre: p,
+        up: u,
+        writeback: wb,
+        rn,
+        d,
+        words: imm8,
+    })
+}
+
+/// Coprocessor data/register class (`1110`): VFP data processing and core transfers, or `MRC`/`MCR`.
+fn decode_cop111(w: u32) -> Result<Inst> {
+    if !is_vfp_cp(w) {
+        return decode_coproc_reg(w);
+    }
+    let double = bits(w, 11, 8) == 11;
+    if w & 0x10 == 0 {
+        return decode_vfp_data(w, double);
+    }
+    // Register transfers.
+    let rt = bits(w, 15, 12) as u8;
+    if !double && w & 0x0FE0_0F7F == 0x0E00_0A10 {
+        // VMOV Sn <-> Rt: 1110 000 L Vn Rt 1010 N 00 1 0000
+        let n = single_reg(bits(w, 19, 16), bits(w, 7, 7));
+        if rt == 15 {
+            return Err(unsupported(w, "VMOV with PC"));
+        }
+        return Ok(Inst::VfpMovCore {
+            to_core: w & (1 << 20) != 0,
+            n,
+            rt,
+        });
+    }
+    if !double && w & 0x0FE0_0FFF == 0x0EE0_0A10 {
+        // VMSR: 1110 1110 reg Rt 1010 0001 0000 ; VMRS: 1110 1111 ...
+        let reg = bits(w, 19, 16) as u8;
+        return if w & (1 << 20) != 0 {
+            Ok(Inst::VfpMrs { reg, rt })
+        } else {
+            Ok(Inst::VfpMsr { reg, rt })
+        };
+    }
+    Err(unsupported(w, "VFP register transfer (scalar moves)"))
+}
+
+fn decode_vfp_data(w: u32, double: bool) -> Result<Inst> {
+    let (vd, vn, vm) = (bits(w, 15, 12), bits(w, 19, 16), w & 0xF);
+    let (d_bit, n_bit, m_bit) = (bits(w, 22, 22), bits(w, 7, 7), bits(w, 5, 5));
+    let s_bit = w & 0x40 != 0;
+    let reg = |v: u32, b: u32| -> Result<u8> {
+        if double {
+            double_reg(w, v, b)
+        } else {
+            Ok(single_reg(v, b))
+        }
+    };
+    let p = w & (1 << 23) != 0;
+    let qr = bits(w, 21, 20);
+
+    if !p || qr == 0 {
+        let op = if !p {
+            match (qr, s_bit) {
+                (0, false) => VfpOp::Mla,
+                (0, true) => VfpOp::Mls,
+                (1, false) => VfpOp::Nmls,
+                (1, true) => VfpOp::Nmla,
+                (2, false) => VfpOp::Mul,
+                (2, true) => VfpOp::Nmul,
+                (_, false) => VfpOp::Add,
+                (_, true) => VfpOp::Sub,
+            }
+        } else if s_bit {
+            return Err(unsupported(w, "reserved VFP data-processing encoding"));
+        } else {
+            VfpOp::Div
+        };
+        return Ok(Inst::Vfp {
+            op,
+            double,
+            d: reg(vd, d_bit)?,
+            n: reg(vn, n_bit)?,
+            m: reg(vm, m_bit)?,
+        });
+    }
+    if qr != 3 || !s_bit {
+        // VMOV immediate (VFPv3) and other reserved forms.
+        return Err(unsupported(w, "VFPv3 or reserved data-processing encoding"));
+    }
+    let single_d = single_reg(vd, d_bit);
+    let single_m = single_reg(vm, m_bit);
+    let unary = |op: VfpOp| -> Result<Inst> {
+        Ok(Inst::Vfp {
+            op,
+            double,
+            d: reg(vd, d_bit)?,
+            n: 0,
+            m: reg(vm, m_bit)?,
+        })
+    };
+    match (vn, n_bit != 0) {
+        (0, false) => unary(VfpOp::Mov),
+        (0, true) => unary(VfpOp::Abs),
+        (1, false) => unary(VfpOp::Neg),
+        (1, true) => unary(VfpOp::Sqrt),
+        (4, e) => unary(VfpOp::Cmp {
+            signal_nan: e,
+            zero: false,
+        }),
+        (5, e) => {
+            if vm != 0 || m_bit != 0 {
+                return Err(unsupported(w, "VCMP #0 with nonzero Vm"));
+            }
+            unary(VfpOp::Cmp {
+                signal_nan: e,
+                zero: true,
+            })
+        }
+        (7, true) => {
+            if double {
+                Ok(Inst::Vfp {
+                    op: VfpOp::CvtDoubleToSingle,
+                    double: true,
+                    d: single_d,
+                    n: 0,
+                    m: double_reg(w, vm, m_bit)?,
+                })
+            } else {
+                Ok(Inst::Vfp {
+                    op: VfpOp::CvtSingleToDouble,
+                    double: false,
+                    d: double_reg(w, vd, d_bit)?,
+                    n: 0,
+                    m: single_m,
+                })
+            }
+        }
+        (8, signed) => Ok(Inst::Vfp {
+            op: VfpOp::CvtFromInt { signed },
+            double,
+            d: reg(vd, d_bit)?,
+            n: 0,
+            m: single_m,
+        }),
+        (12 | 13, round_zero) => Ok(Inst::Vfp {
+            op: VfpOp::CvtToInt {
+                signed: vn == 13,
+                round_zero,
+            },
+            double,
+            d: single_d,
+            n: 0,
+            m: reg(vm, m_bit)?,
+        }),
+        _ => Err(unsupported(w, "unsupported VFP extension encoding")),
+    }
 }

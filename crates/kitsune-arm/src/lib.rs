@@ -1,13 +1,14 @@
 //! ARM11 (ARMv6K) instruction decoding and a reference interpreter.
 //!
 //! Scope of this first slice: ARM-mode data processing, multiplies, `CLZ`, single and halfword
-//! loads/stores, block transfers, branches, `BX`/`BLX` and `SWI`. Not yet implemented: Thumb,
-//! VFP, exclusive accesses, ARMv6 media instructions, coprocessor access, `MRS`/`MSR`, and CPU
-//! exceptions. Unsupported words decode to `UnsupportedInstruction`, never to a guess.
+//! loads/stores, block transfers, branches, `BX`/`BLX`, `SWI`, ARMv6 media and DSP instructions,
+//! exclusive accesses, VFPv2, CP15 thread ID and user-mode status registers. Not yet implemented:
+//! Thumb, parallel add/subtract, VFP scalar moves, CPU exceptions and timing. Unsupported words decode to `UnsupportedInstruction`, never to a guess.
 
 pub mod cpu;
 pub mod decode;
 pub mod memory;
+pub mod vfp;
 
 #[cfg(test)]
 mod testprograms;
@@ -17,3 +18,4 @@ mod tests;
 pub use cpu::{Cpu, StepEvent};
 pub use decode::{Condition, Decoded, Inst, decode};
 pub use memory::{FlatMemory, Memory};
+pub use vfp::Vfp;

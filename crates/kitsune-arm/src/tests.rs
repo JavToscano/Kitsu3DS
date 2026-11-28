@@ -117,7 +117,7 @@ fn clz() {
 #[test]
 fn undecodable_words_are_reported_not_guessed() {
     use kitsune_errors::ErrorKind;
-    for w in [0xEE00_0A10u32, 0xF57F_F05F, 0xE7F0_00F0 | 0x10] {
+    for w in [0xEE00_0000u32, 0xF57F_F05F, 0xE7F0_00F0 | 0x10] {
         assert_eq!(
             decode(w).unwrap_err().kind(),
             ErrorKind::UnsupportedInstruction,
@@ -259,5 +259,137 @@ fn unaligned_exclusive_and_privileged_msr_are_errors() {
     assert_eq!(
         cpu.step(&mut mem).unwrap_err().kind(),
         ErrorKind::UnsupportedInstruction
+    );
+}
+
+fn f(c: &Cpu, i: usize) -> f32 {
+    f32::from_bits(c.vfp.s[i])
+}
+
+fn d(c: &Cpu, i: usize) -> f64 {
+    f64::from_bits((u64::from(c.vfp.s[2 * i + 1]) << 32) | u64::from(c.vfp.s[2 * i]))
+}
+
+#[test]
+fn vfp_single_arithmetic() {
+    let (c, _, _) = run(VFP_ARITH);
+    assert_eq!((f(&c, 0), f(&c, 1)), (2.0, 3.0));
+    assert_eq!(f(&c, 2), 5.0, "vadd");
+    assert_eq!(f(&c, 3), 1.0, "vsub");
+    assert_eq!(f(&c, 4), 6.0, "vmul");
+    assert_eq!(f(&c, 5), 1.5, "vdiv");
+    assert_eq!(f(&c, 6), -2.0, "vneg");
+    assert_eq!(f(&c, 7), 2.0, "vabs");
+    assert_eq!(f(&c, 8), 6.0f32.sqrt(), "vsqrt");
+    assert_eq!(f(&c, 9), 8.0, "vmla: 2 + 2*3");
+    assert_eq!(f(&c, 10), -5.0, "vmls: 1 - 2*3");
+    assert_eq!(f(&c, 11), -6.0, "vnmul");
+    assert_eq!(f(&c, 12), -8.0, "vnmla: -(2 + 2*3)");
+    assert_eq!(f(&c, 13), 4.0, "vnmls: -2 + 2*3");
+}
+
+#[test]
+fn vfp_memory_and_block_transfers() {
+    let (c, m, _) = run(VFP_MEMORY);
+    assert_eq!(f(&c, 1), 2.0, "vstr/vldr round trip");
+    assert_eq!(m.read_u32(0x108).unwrap(), 2.0f32.to_bits());
+    assert_eq!(d(&c, 2), 1.5, "vpush/vpop moves a double through the stack");
+    assert_eq!(c.regs[13], 0x200, "sp restored");
+    assert_eq!((f(&c, 8), f(&c, 9)), (2.0, 2.0), "vstmia then vldmia");
+    assert_eq!(c.regs[0], 0x108, "vldmia r0! writes back");
+    assert_eq!(
+        u64::from(c.regs[7]) << 32 | u64::from(c.regs[6]),
+        1.5f64.to_bits(),
+        "vmov r6, r7, d2"
+    );
+}
+
+#[test]
+fn vfp_double_precision_and_conversions() {
+    let (c, _, _) = run(VFP_DOUBLE);
+    assert_eq!(d(&c, 0), 1.5);
+    assert_eq!(d(&c, 2), 3.0);
+    assert_eq!(d(&c, 3), 9.0);
+    assert_eq!(f(&c, 8), 9.0, "vcvt.f32.f64");
+    assert_eq!(d(&c, 7), 9.0, "vcvt.f64.f32");
+    assert_eq!(
+        u64::from(c.regs[5]) << 32 | u64::from(c.regs[4]),
+        9.0f64.to_bits()
+    );
+    assert_eq!(d(&c, 5), 3.0, "vsqrt.f64");
+    assert_eq!(d(&c, 6), 6.0, "vdiv.f64");
+}
+
+#[test]
+fn vfp_compare_convert_and_flags() {
+    let (c, _, _) = run(VFP_COMPARE_CONVERT);
+    assert_eq!(f(&c, 1), 3.0);
+    assert_eq!(f(&c, 3), -5.0);
+    assert_eq!(c.regs[5] as i32, -5, "vcvt.s32.f32");
+    assert_eq!(c.regs[6], 0, "vcvt.u32.f32 saturates negatives to 0");
+    let nzcv = |r: u32| (r >> 28) & 0xF;
+    assert_eq!(nzcv(c.regs[7]), 0b0010, "3.0 > -5.0: C");
+    assert_eq!(nzcv(c.regs[8]), 0b1000, "-5.0 < 3.0: N");
+    assert_eq!(nzcv(c.regs[9]), 0b0110, "equal: Z and C");
+    assert_eq!(c.vfp.s[7], 0x7FC0_0000, "0/0 gives the default NaN");
+    assert_eq!(nzcv(c.regs[10]), 0b0011, "unordered: C and V");
+    assert_ne!(c.regs[11] & 1, 0, "0/0 sets IOC in FPSCR");
+    assert_eq!(
+        c.regs[11] >> 28,
+        0b0011,
+        "FPSCR flags reflect the last compare"
+    );
+}
+
+#[test]
+fn vfp_nan_propagation_flush_to_zero_and_modes() {
+    let mut mem = FlatMemory::new(0x1000);
+    // vadd.f32 s2, s0, s1
+    mem.load_words(0, &[0xEE30_1A20]).unwrap();
+    let step = |setup: &dyn Fn(&mut Cpu)| {
+        let mut cpu = Cpu::new(0);
+        setup(&mut cpu);
+        let mut m = mem.clone();
+        let r = cpu.step(&mut m);
+        (cpu, r)
+    };
+    // A signalling NaN operand is quieted, propagated and raises IOC.
+    let (cpu, r) = step(&|c| {
+        c.vfp.s[0] = 0x7F80_0001;
+        c.vfp.s[1] = 1.0f32.to_bits();
+    });
+    r.unwrap();
+    assert_eq!(cpu.vfp.s[2], 0x7FC0_0001);
+    assert_eq!(cpu.vfp.fpscr & 1, 1);
+    // Default-NaN mode replaces the payload.
+    let (cpu, _) = step(&|c| {
+        c.vfp.fpscr = 1 << 25;
+        c.vfp.s[0] = 0x7FC0_1234;
+    });
+    assert_eq!(cpu.vfp.s[2], 0x7FC0_0000);
+    // Flush-to-zero turns a denormal result into zero.
+    let (cpu, _) = step(&|c| {
+        c.vfp.fpscr = 1 << 24;
+        c.vfp.s[0] = 0x0000_0001;
+        c.vfp.s[1] = 0x0000_0001;
+    });
+    assert_eq!(cpu.vfp.s[2], 0);
+    assert_ne!(cpu.vfp.fpscr & 0x80, 0, "denormal input sets IDC");
+    // Without FZ the denormal sum is kept.
+    let (cpu, _) = step(&|c| {
+        c.vfp.s[0] = 0x0000_0001;
+        c.vfp.s[1] = 0x0000_0001;
+    });
+    assert_eq!(cpu.vfp.s[2], 2);
+    // Unsupported modes are errors, not silent approximations.
+    let (_, r) = step(&|c| c.vfp.fpscr = 1 << 22);
+    assert_eq!(
+        r.unwrap_err().kind(),
+        kitsune_errors::ErrorKind::UnsupportedInstruction
+    );
+    let (_, r) = step(&|c| c.vfp.fpexc = 0);
+    assert_eq!(
+        r.unwrap_err().kind(),
+        kitsune_errors::ErrorKind::UnsupportedInstruction
     );
 }

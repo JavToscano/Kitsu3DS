@@ -206,6 +206,100 @@ pub const SYSTEM: &[u32] = &[
     0xef000000, // svc	#0x0
 ];
 
+/// VFP_ARITH
+pub const VFP_ARITH: &[u32] = &[
+    0xe3a00101, // mov	r0, #1073741824
+    0xee000a10, // vmov	s0, r0
+    0xe3a01101, // mov	r1, #1073741824
+    0xe3811501, // orr	r1, r1, #4194304
+    0xee001a90, // vmov	s1, r1
+    0xee301a20, // vadd.f32	s2, s0, s1
+    0xee701ac0, // vsub.f32	s3, s1, s0
+    0xee202a20, // vmul.f32	s4, s0, s1
+    0xeec02a80, // vdiv.f32	s5, s1, s0
+    0xeeb13a40, // vneg.f32	s6, s0
+    0xeef03ac3, // vabs.f32	s7, s6
+    0xeeb14ac2, // vsqrt.f32	s8, s4
+    0xeef04a40, // vmov.f32	s9, s0
+    0xee404a20, // vmla.f32	s9, s0, s1
+    0xeeb05a61, // vmov.f32	s10, s3
+    0xee005a60, // vmls.f32	s10, s0, s1
+    0xee605a60, // vnmul.f32	s11, s0, s1
+    0xeeb06a40, // vmov.f32	s12, s0
+    0xee106a60, // vnmla.f32	s12, s0, s1
+    0xeef06a40, // vmov.f32	s13, s0
+    0xee506a20, // vnmls.f32	s13, s0, s1
+    0xef000000, // svc	#0x0
+];
+
+/// VFP_MEMORY
+pub const VFP_MEMORY: &[u32] = &[
+    0xe3a00c01, // mov	r0, #256
+    0xe3a01101, // mov	r1, #1073741824
+    0xee001a10, // vmov	s0, r1
+    0xed800a02, // vstr	s0, [r0, #8]
+    0xedd00a02, // vldr	s1, [r0, #8]
+    0xe3a02000, // mov	r2, #0
+    0xe3a0343f, // mov	r3, #1056964608
+    0xe383373e, // orr	r3, r3, #16252928
+    0xec432b11, // vmov	d1, r2, r3
+    0xe3a0dc02, // mov	sp, #512
+    0xed2d1b02, // vpush	{d1}
+    0xecbd2b02, // vpop	{d2}
+    0xec800a02, // vstmia	r0, {s0, s1}
+    0xecb04a02, // vldmia	r0!, {s8, s9}
+    0xec576b12, // vmov	r6, r7, d2
+    0xef000000, // svc	#0x0
+];
+
+/// VFP_DOUBLE
+pub const VFP_DOUBLE: &[u32] = &[
+    0xe3a02000, // mov	r2, #0
+    0xe3a0343f, // mov	r3, #1056964608
+    0xe383373e, // orr	r3, r3, #16252928
+    0xec432b10, // vmov	d0, r2, r3
+    0xeeb01b40, // vmov.f64	d1, d0
+    0xee302b01, // vadd.f64	d2, d0, d1
+    0xee223b02, // vmul.f64	d3, d2, d2
+    0xeeb74bc3, // vcvt.f32.f64	s8, d3
+    0xeeb77ac4, // vcvt.f64.f32	d7, s8
+    0xec554b13, // vmov	r4, r5, d3
+    0xeeb15bc3, // vsqrt.f64	d5, d3
+    0xee836b00, // vdiv.f64	d6, d3, d0
+    0xef000000, // svc	#0x0
+];
+
+/// VFP_COMPARE_CONVERT
+pub const VFP_COMPARE_CONVERT: &[u32] = &[
+    0xe3a00003, // mov	r0, #3
+    0xee000a10, // vmov	s0, r0
+    0xeef80ac0, // vcvt.f32.s32	s1, s0
+    0xe3e02004, // mvn	r2, #4
+    0xee012a10, // vmov	s2, r2
+    0xeef81ac1, // vcvt.f32.s32	s3, s2
+    0xeebd2ae1, // vcvt.s32.f32	s4, s3
+    0xee125a10, // vmov	r5, s4
+    0xeefc2ae1, // vcvt.u32.f32	s5, s3
+    0xee126a90, // vmov	r6, s5
+    0xeef40a61, // vcmp.f32	s1, s3
+    0xeef1fa10, // vmrs	APSR_nzcv, fpscr
+    0xe10f7000, // mrs	r7, apsr
+    0xeef41a60, // vcmp.f32	s3, s1
+    0xeef1fa10, // vmrs	APSR_nzcv, fpscr
+    0xe10f8000, // mrs	r8, apsr
+    0xeef40a60, // vcmp.f32	s1, s1
+    0xeef1fa10, // vmrs	APSR_nzcv, fpscr
+    0xe10f9000, // mrs	r9, apsr
+    0xe3a01000, // mov	r1, #0
+    0xee031a10, // vmov	s6, r1
+    0xeec33a03, // vdiv.f32	s7, s6, s6
+    0xeef43a63, // vcmp.f32	s7, s7
+    0xeef1fa10, // vmrs	APSR_nzcv, fpscr
+    0xe10fa000, // mrs	r10, apsr
+    0xeef1ba10, // vmrs	r11, fpscr
+    0xef000000, // svc	#0x0
+];
+
 /// CLZ
 pub const CLZ: &[u32] = &[
     0xe3a00010, // mov	r0, #16

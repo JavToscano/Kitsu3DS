@@ -43,6 +43,8 @@ pub struct Cpu {
     pub tls: u32,
     /// Local exclusive monitor: address and size in bytes of the last `LDREX*`.
     pub exclusive: Option<(u32, u8)>,
+    /// VFP register file and control registers.
+    pub vfp: crate::vfp::Vfp,
 }
 
 fn unsupported(why: &str, pc: u32) -> KitsuneError {
@@ -598,6 +600,13 @@ impl Cpu {
         match inst {
             Inst::Hint { .. } | Inst::Pld => {}
             Inst::Clrex => self.exclusive = None,
+            Inst::Vfp { .. }
+            | Inst::VfpMem { .. }
+            | Inst::VfpBlock { .. }
+            | Inst::VfpMovCore { .. }
+            | Inst::VfpMov64 { .. }
+            | Inst::VfpMrs { .. }
+            | Inst::VfpMsr { .. } => self.exec_vfp(mem, inst)?,
             Inst::Extend {
                 signed,
                 kind,
