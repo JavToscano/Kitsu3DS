@@ -300,6 +300,99 @@ pub const VFP_COMPARE_CONVERT: &[u32] = &[
     0xef000000, // svc	#0x0
 ];
 
+/// PAR16
+pub const PAR16: &[u32] = &[
+    0xe3a000fe, // mov	r0, #254
+    0xe3800cff, // orr	r0, r0, #65280
+    0xe3800803, // orr	r0, r0, #196608
+    0xe3a01007, // mov	r1, #7
+    0xe3811805, // orr	r1, r1, #327680
+    0xe6102f11, // sadd16	r2, r0, r1
+    0xe10f8000, // mrs	r8, apsr
+    0xe6503f11, // uadd16	r3, r0, r1
+    0xe10f9000, // mrs	r9, apsr
+    0xe6204f11, // qadd16	r4, r0, r1
+    0xe6305f11, // shadd16	r5, r0, r1
+    0xe6506f71, // usub16	r6, r0, r1
+    0xe10fa000, // mrs	r10, apsr
+    0xe6607f71, // uqsub16	r7, r0, r1
+    0xef000000, // svc	#0x0
+];
+
+/// PAR_CROSS
+pub const PAR_CROSS: &[u32] = &[
+    0xe3a000fe, // mov	r0, #254
+    0xe3800cff, // orr	r0, r0, #65280
+    0xe3800803, // orr	r0, r0, #196608
+    0xe3a01007, // mov	r1, #7
+    0xe3811805, // orr	r1, r1, #327680
+    0xe6102f31, // sasx	r2, r0, r1
+    0xe10f8000, // mrs	r8, apsr
+    0xe6103f51, // ssax	r3, r0, r1
+    0xe10f9000, // mrs	r9, apsr
+    0xe6505f31, // uasx	r5, r0, r1
+    0xe10fa000, // mrs	r10, apsr
+    0xe6506f51, // usax	r6, r0, r1
+    0xe10fb000, // mrs	r11, apsr
+    0xef000000, // svc	#0x0
+];
+
+/// PAR8
+pub const PAR8: &[u32] = &[
+    0xe3a000ff, // mov	r0, #255
+    0xe3800c01, // orr	r0, r0, #256
+    0xe380087f, // orr	r0, r0, #8323072
+    0xe3800102, // orr	r0, r0, #-2147483648
+    0xe3a01001, // mov	r1, #1
+    0xe3811c01, // orr	r1, r1, #256
+    0xe3811801, // orr	r1, r1, #65536
+    0xe3811401, // orr	r1, r1, #16777216
+    0xe6102f91, // sadd8	r2, r0, r1
+    0xe10f8000, // mrs	r8, apsr
+    0xe6803fb1, // sel	r3, r0, r1
+    0xe6204f91, // qadd8	r4, r0, r1
+    0xe6605f91, // uqadd8	r5, r0, r1
+    0xe786f110, // usad8	r6, r0, r1
+    0xe6507f91, // uadd8	r7, r0, r1
+    0xe10f9000, // mrs	r9, apsr
+    0xe650aff1, // usub8	r10, r0, r1
+    0xe10fb000, // mrs	r11, apsr
+    0xef000000, // svc	#0x0
+];
+
+/// MULHIGH
+pub const MULHIGH: &[u32] = &[
+    0xe3a00101, // mov	r0, #1073741824
+    0xe3a01004, // mov	r1, #4
+    0xe3a0200a, // mov	r2, #10
+    0xe753f110, // smmul	r3, r0, r1
+    0xe754f130, // smmulr	r4, r0, r1
+    0xe7552110, // smmla	r5, r0, r1, r2
+    0xe75621d0, // smmls	r6, r0, r1, r2
+    0xe3a07103, // mov	r7, #-1073741824
+    0xe758f117, // smmul	r8, r7, r1
+    0xef000000, // svc	#0x0
+];
+
+/// DUALLONG
+pub const DUALLONG: &[u32] = &[
+    0xe3a000fe, // mov	r0, #254
+    0xe3800cff, // orr	r0, r0, #65280
+    0xe3800803, // orr	r0, r0, #196608
+    0xe3a01007, // mov	r1, #7
+    0xe3811805, // orr	r1, r1, #327680
+    0xe3a06064, // mov	r6, #100
+    0xe3a07000, // mov	r7, #0
+    0xe7476110, // smlald	r6, r7, r0, r1
+    0xe3a08064, // mov	r8, #100
+    0xe3a09000, // mov	r9, #0
+    0xe7498150, // smlsld	r8, r9, r0, r1
+    0xe3a0a000, // mov	r10, #0
+    0xe3e0b000, // mvn	r11, #0
+    0xe74ba110, // smlald	r10, r11, r0, r1
+    0xef000000, // svc	#0x0
+];
+
 /// CLZ
 pub const CLZ: &[u32] = &[
     0xe3a00010, // mov	r0, #16

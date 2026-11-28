@@ -6,7 +6,7 @@
 
 use crate::decode::{
     Condition, DpOp, DualMulOp, ExSize, ExtKind, HalfMulOp, Inst, MemKind, MemOffset, Operand2,
-    RevOp, SatArithOp, Shift, decode,
+    ParKind, ParOp, RevOp, SatArithOp, Shift, decode,
 };
 use crate::memory::Memory;
 use kitsune_errors::{ErrorKind, KitsuneError, Result};
@@ -631,6 +631,97 @@ impl Cpu {
         let pc = self.regs[15];
         match inst {
             Inst::Hint { .. } | Inst::Pld => {}
+            Inst::Parallel {
+                kind,
+                op,
+                rd,
+                rn,
+                rm,
+            } => {
+                let (a, b) = (self.operand(rn)?, self.operand(rm)?);
+                let (value, ge) = parallel(kind, op, a, b);
+                let d = self.dest(rd)?;
+                self.regs[d] = value;
+                if let Some(ge) = ge {
+                    self.ge = ge;
+                }
+            }
+            Inst::Sel { rd, rn, rm } => {
+                let (a, b) = (self.operand(rn)?, self.operand(rm)?);
+                let mut v = 0u32;
+                for lane in 0..4 {
+                    let src = if self.ge >> lane & 1 != 0 { a } else { b };
+                    v |= src & (0xFF << (lane * 8));
+                }
+                let d = self.dest(rd)?;
+                self.regs[d] = v;
+            }
+            Inst::Usad8 { rd, ra, rm, rn } => {
+                let (a, b) = (self.operand(rn)?, self.operand(rm)?);
+                let mut sum = 0u32;
+                for lane in 0..4 {
+                    let (x, y) = ((a >> (lane * 8)) & 0xFF, (b >> (lane * 8)) & 0xFF);
+                    sum += x.abs_diff(y);
+                }
+                if ra != 15 {
+                    sum = sum.wrapping_add(self.operand(ra)?);
+                }
+                let d = self.dest(rd)?;
+                self.regs[d] = sum;
+            }
+            Inst::MulHigh {
+                sub,
+                round,
+                rd,
+                ra,
+                rm,
+                rn,
+            } => {
+                let product =
+                    i64::from(self.operand(rn)? as i32) * i64::from(self.operand(rm)? as i32);
+                let acc = if ra == 15 {
+                    0
+                } else {
+                    i64::from(self.operand(ra)? as i32) << 32
+                };
+                let mut total = if sub {
+                    acc.wrapping_sub(product)
+                } else {
+                    acc.wrapping_add(product)
+                };
+                if round {
+                    total = total.wrapping_add(0x8000_0000);
+                }
+                let d = self.dest(rd)?;
+                self.regs[d] = (total >> 32) as u32;
+            }
+            Inst::DualMulLong {
+                sub,
+                swap,
+                rd_hi,
+                rd_lo,
+                rm,
+                rn,
+            } => {
+                if rd_hi == rd_lo {
+                    return Err(unsupported(
+                        "SMLALD/SMLSLD with RdHi == RdLo is unpredictable",
+                        pc,
+                    ));
+                }
+                let a = self.operand(rn)?;
+                let mut b = self.operand(rm)?;
+                if swap {
+                    b = b.rotate_right(16);
+                }
+                let p1 = i64::from(half(a, false)) * i64::from(half(b, false));
+                let p2 = i64::from(half(a, true)) * i64::from(half(b, true));
+                let (hi, lo) = (self.dest(rd_hi)?, self.dest(rd_lo)?);
+                let acc = ((u64::from(self.regs[hi]) << 32) | u64::from(self.regs[lo])) as i64;
+                let r = acc.wrapping_add(if sub { p1 - p2 } else { p1 + p2 }) as u64;
+                self.regs[lo] = r as u32;
+                self.regs[hi] = (r >> 32) as u32;
+            }
             Inst::AddPcSp { rd, sp, imm } => {
                 let base = if sp {
                     self.regs[13]
@@ -1002,4 +1093,59 @@ impl Cpu {
 fn sat_free_add(a: i64, b: i64) -> (u32, bool) {
     let sum = a + b;
     (sum as u32, sum != i64::from(sum as i32))
+}
+
+/// Computes a parallel add/subtract. Returns the result and, for the modular signed and unsigned
+/// forms only, the new GE flags.
+pub(crate) fn parallel(kind: ParKind, op: ParOp, a: u32, b: u32) -> (u32, Option<u8>) {
+    let signed = matches!(
+        kind,
+        ParKind::Signed | ParKind::SignedSat | ParKind::SignedHalf
+    );
+    let (width, lanes) = match op {
+        ParOp::Add8 | ParOp::Sub8 => (8u32, 4usize),
+        _ => (16, 2),
+    };
+    let mask = (1u64 << width) - 1;
+    let lane = |v: u32, i: usize| -> i64 {
+        let raw = (u64::from(v) >> (i as u32 * width)) & mask;
+        if signed {
+            let shift = 64 - width;
+            ((raw << shift) as i64) >> shift
+        } else {
+            raw as i64
+        }
+    };
+    let (mut out, mut ge) = (0u32, 0u8);
+    for i in 0..lanes {
+        // (source lane of b, add or subtract)
+        let (j, add) = match op {
+            ParOp::Add16 | ParOp::Add8 => (i, true),
+            ParOp::Sub16 | ParOp::Sub8 => (i, false),
+            ParOp::Asx => (1 - i, i == 1),
+            ParOp::Sax => (1 - i, i == 0),
+        };
+        let (x, y) = (lane(a, i), lane(b, j));
+        let raw = if add { x + y } else { x - y };
+        let flag = match kind {
+            _ if signed => raw >= 0,
+            _ if add => raw >= 1 << width,
+            _ => raw >= 0,
+        };
+        let bits_per_lane = if width == 16 { 2 } else { 1 };
+        if flag {
+            ge |= (((1u16 << bits_per_lane) - 1) << (i as u32 * bits_per_lane)) as u8;
+        }
+        let result = match kind {
+            ParKind::Signed | ParKind::Unsigned => raw,
+            ParKind::SignedSat => raw.clamp(-(1i64 << (width - 1)), (1i64 << (width - 1)) - 1),
+            ParKind::UnsignedSat => raw.clamp(0, (1i64 << width) - 1),
+            ParKind::SignedHalf | ParKind::UnsignedHalf => raw >> 1,
+        };
+        out |= ((result as u64 & mask) as u32) << (i as u32 * width);
+    }
+    (
+        out,
+        matches!(kind, ParKind::Signed | ParKind::Unsigned).then_some(ge),
+    )
 }

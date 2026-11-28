@@ -380,6 +380,45 @@ pub enum Inst {
         reg: u8,
         rt: u8,
     },
+    /// ARMv6 parallel add/subtract (`SADD16`, `UQSUB8`, ...). Signed/unsigned modular forms set GE.
+    Parallel {
+        kind: ParKind,
+        op: ParOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// `SEL`: per-byte select by the GE flags.
+    Sel {
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// `USAD8`/`USADA8` (`ra == 15` means the non-accumulating form).
+    Usad8 {
+        rd: u8,
+        ra: u8,
+        rm: u8,
+        rn: u8,
+    },
+    /// `SMMUL/SMMLA/SMMLS` (+`R` rounding forms); `ra == 15` means the non-accumulating form.
+    MulHigh {
+        sub: bool,
+        round: bool,
+        rd: u8,
+        ra: u8,
+        rm: u8,
+        rn: u8,
+    },
+    /// `SMLALD`/`SMLSLD`.
+    DualMulLong {
+        sub: bool,
+        swap: bool,
+        rd_hi: u8,
+        rd_lo: u8,
+        rm: u8,
+        rn: u8,
+    },
     CoprocReg {
         load: bool,
         cp: u8,
@@ -521,6 +560,29 @@ impl Inst {
                 (DualMulOp::Smlsd, true, true) => "smusdx",
             },
             Inst::Umaal { .. } => "umaal",
+            Inst::Parallel { kind, op, .. } => PARALLEL_NAMES[*kind as usize][*op as usize],
+            Inst::Sel { .. } => "sel",
+            Inst::Usad8 { ra, .. } => {
+                if *ra == 15 {
+                    "usad8"
+                } else {
+                    "usada8"
+                }
+            }
+            Inst::MulHigh { sub, round, ra, .. } => match (sub, *ra == 15, round) {
+                (false, true, false) => "smmul",
+                (false, true, true) => "smmulr",
+                (false, false, false) => "smmla",
+                (false, false, true) => "smmlar",
+                (true, _, false) => "smmls",
+                (true, _, true) => "smmlsr",
+            },
+            Inst::DualMulLong { sub, swap, .. } => match (sub, swap) {
+                (false, false) => "smlald",
+                (false, true) => "smlaldx",
+                (true, false) => "smlsld",
+                (true, true) => "smlsldx",
+            },
             Inst::Exclusive { load, size, .. } => match (load, size) {
                 (true, ExSize::Word) => "ldrex",
                 (true, ExSize::Double) => "ldrexd",
@@ -653,6 +715,38 @@ pub enum VfpOp {
         signed: bool,
         round_zero: bool,
     },
+}
+
+/// Flavour of a parallel add/subtract (the prefix of its mnemonic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum ParKind {
+    /// `S`: signed, modular, sets GE.
+    Signed,
+    /// `Q`: signed saturating.
+    SignedSat,
+    /// `SH`: signed halving.
+    SignedHalf,
+    /// `U`: unsigned, modular, sets GE.
+    Unsigned,
+    /// `UQ`: unsigned saturating.
+    UnsignedSat,
+    /// `UH`: unsigned halving.
+    UnsignedHalf,
+}
+
+/// Lane operation of a parallel add/subtract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum ParOp {
+    Add16,
+    /// Subtract in the low halfword, add in the high one.
+    Asx,
+    /// Add in the low halfword, subtract in the high one.
+    Sax,
+    Sub16,
+    Add8,
+    Sub8,
 }
 
 /// A decoded word with its condition.
@@ -1072,6 +1166,71 @@ fn decode_media(w: u32) -> Result<Inst> {
         bits(w, 19, 16) as u8,
         (w & 0xF) as u8,
     );
+    // Parallel add/subtract: 0110 0 prefix Rn Rd 1111 op 1 Rm.
+    if w & 0x0F80_0F10 == 0x0600_0F10 {
+        let kind = match bits(w, 22, 20) {
+            0b001 => Some(ParKind::Signed),
+            0b010 => Some(ParKind::SignedSat),
+            0b011 => Some(ParKind::SignedHalf),
+            0b101 => Some(ParKind::Unsigned),
+            0b110 => Some(ParKind::UnsignedSat),
+            0b111 => Some(ParKind::UnsignedHalf),
+            _ => None,
+        };
+        let op = match bits(w, 7, 5) {
+            0b000 => Some(ParOp::Add16),
+            0b001 => Some(ParOp::Asx),
+            0b010 => Some(ParOp::Sax),
+            0b011 => Some(ParOp::Sub16),
+            0b100 => Some(ParOp::Add8),
+            0b111 => Some(ParOp::Sub8),
+            _ => None,
+        };
+        return match (kind, op) {
+            (Some(kind), Some(op)) => Ok(Inst::Parallel {
+                kind,
+                op,
+                rd,
+                rn,
+                rm,
+            }),
+            _ => Err(unsupported(w, "reserved parallel add/subtract encoding")),
+        };
+    }
+    if w & 0x0FF0_0FF0 == 0x0680_0FB0 {
+        return Ok(Inst::Sel { rd, rn, rm });
+    }
+    if w & 0x0FF0_00F0 == 0x0780_0010 {
+        // USAD8/USADA8: 0111 1000 Rd Ra Rm 0001 Rn
+        return Ok(Inst::Usad8 {
+            rd: rn,
+            ra: rd,
+            rm: bits(w, 11, 8) as u8,
+            rn: rm,
+        });
+    }
+    if w & 0x0FF0_00D0 == 0x0750_0010 || w & 0x0FF0_00D0 == 0x0750_00D0 {
+        // SMMLA/SMMUL/SMMLS: 0111 0101 Rd Ra Rm 00R1 / 11R1 Rn
+        return Ok(Inst::MulHigh {
+            sub: w & 0x40 != 0,
+            round: w & 0x20 != 0,
+            rd: rn,
+            ra: rd,
+            rm: bits(w, 11, 8) as u8,
+            rn: rm,
+        });
+    }
+    if w & 0x0FF0_00D0 == 0x0740_0010 || w & 0x0FF0_00D0 == 0x0740_0050 {
+        // SMLALD/SMLSLD: 0111 0100 RdHi RdLo Rm 0o X 1 Rn
+        return Ok(Inst::DualMulLong {
+            sub: w & 0x40 != 0,
+            swap: w & 0x20 != 0,
+            rd_hi: rn,
+            rd_lo: rd,
+            rm: bits(w, 11, 8) as u8,
+            rn: rm,
+        });
+    }
     match w & 0x0FFF_0FF0 {
         0x06BF_0F30 => {
             return Ok(Inst::Rev {
@@ -1475,3 +1634,12 @@ fn decode_vfp_data(w: u32, double: bool) -> Result<Inst> {
         _ => Err(unsupported(w, "unsupported VFP extension encoding")),
     }
 }
+
+const PARALLEL_NAMES: [[&str; 6]; 6] = [
+    ["sadd16", "sasx", "ssax", "ssub16", "sadd8", "ssub8"],
+    ["qadd16", "qasx", "qsax", "qsub16", "qadd8", "qsub8"],
+    ["shadd16", "shasx", "shsax", "shsub16", "shadd8", "shsub8"],
+    ["uadd16", "uasx", "usax", "usub16", "uadd8", "usub8"],
+    ["uqadd16", "uqasx", "uqsax", "uqsub16", "uqadd8", "uqsub8"],
+    ["uhadd16", "uhasx", "uhsax", "uhsub16", "uhadd8", "uhsub8"],
+];

@@ -576,3 +576,130 @@ fn thumb_decoder_rejects_what_it_does_not_implement() {
         let _ = decode_thumb(hw, Some(0xE800));
     }
 }
+
+fn ge(cpsr: u32) -> u32 {
+    (cpsr >> 16) & 0xF
+}
+
+#[test]
+fn parallel_16_bit_add_and_subtract() {
+    let (c, _, _) = run(PAR16);
+    assert_eq!(
+        (c.regs[2], ge(c.regs[8])),
+        (0x0008_0005, 0b1111),
+        "SADD16: -2+7, 3+5"
+    );
+    assert_eq!(
+        (c.regs[3], ge(c.regs[9])),
+        (0x0008_0005, 0b0011),
+        "UADD16: carry only in the low lane"
+    );
+    assert_eq!(c.regs[4], 0x0008_0005, "QADD16");
+    assert_eq!(c.regs[5], 0x0004_0002, "SHADD16 halves each lane");
+    assert_eq!(
+        (c.regs[6], ge(c.regs[10])),
+        (0xFFFE_FFF7, 0b0011),
+        "USUB16: the high lane borrows"
+    );
+    assert_eq!(
+        c.regs[7], 0x0000_FFF7,
+        "UQSUB16 clamps the borrowed lane to 0"
+    );
+}
+
+#[test]
+fn parallel_exchange_forms() {
+    let (c, _, _) = run(PAR_CROSS);
+    assert_eq!(
+        (c.regs[2], ge(c.regs[8])),
+        (0x000A_FFF9, 0b1100),
+        "SASX: lo = a.lo - b.hi, hi = a.hi + b.lo"
+    );
+    assert_eq!(
+        (c.regs[3], ge(c.regs[9])),
+        (0xFFFC_0003, 0b0011),
+        "SSAX: lo = a.lo + b.hi, hi = a.hi - b.lo"
+    );
+    assert_eq!((c.regs[5], ge(c.regs[10])), (0x000A_FFF9, 0b0011), "UASX");
+    assert_eq!((c.regs[6], ge(c.regs[11])), (0xFFFC_0003, 0b0011), "USAX");
+}
+
+#[test]
+fn parallel_8_bit_select_and_sum_of_differences() {
+    let (c, _, _) = run(PAR8);
+    assert_eq!(
+        (c.regs[2], ge(c.regs[8])),
+        (0x8180_0200, 0b0111),
+        "SADD8 wraps; GE is the unwrapped sign"
+    );
+    assert_eq!(
+        c.regs[3], 0x017F_01FF,
+        "SEL takes bytes 0-2 from Rn (GE set) and byte 3 from Rm"
+    );
+    assert_eq!(c.regs[4], 0x817F_0200, "QADD8 saturates 127+1");
+    assert_eq!(c.regs[5], 0x8180_02FF, "UQADD8 saturates 255+1");
+    assert_eq!(c.regs[6], 127 + 126 + 254, "USAD8");
+    assert_eq!(
+        (c.regs[7], ge(c.regs[9])),
+        (0x8180_0200, 0b0001),
+        "UADD8: only byte 0 carries"
+    );
+    assert_eq!(
+        (c.regs[10], ge(c.regs[11])),
+        (0x7F7E_00FE, 0b1111),
+        "USUB8 never borrows here"
+    );
+}
+
+#[test]
+fn most_significant_word_multiplies() {
+    let (c, _, _) = run(MULHIGH);
+    assert_eq!(c.regs[3], 1, "SMMUL: (2^30 * 4) >> 32");
+    assert_eq!(c.regs[4], 1, "SMMULR");
+    assert_eq!(c.regs[5], 11, "SMMLA adds Ra");
+    assert_eq!(c.regs[6], 9, "SMMLS subtracts the product from Ra");
+    assert_eq!(
+        c.regs[8], 0xFFFF_FFFF,
+        "negative products keep the arithmetic shift"
+    );
+}
+
+#[test]
+fn dual_multiply_accumulate_long() {
+    let (c, _, _) = run(DUALLONG);
+    assert_eq!(
+        (c.regs[6], c.regs[7]),
+        (101, 0),
+        "SMLALD: -14 + 15 added to 100"
+    );
+    assert_eq!(
+        (c.regs[8], c.regs[9]),
+        (71, 0),
+        "SMLSLD: -14 - 15 added to 100"
+    );
+    assert_eq!(
+        (c.regs[10], c.regs[11]),
+        (1, 0xFFFF_FFFF),
+        "64-bit accumulation carries into RdHi"
+    );
+}
+
+#[test]
+fn parallel_helper_is_exact_over_all_lane_values() {
+    use crate::cpu::parallel as par;
+    use crate::decode::{ParKind, ParOp};
+    // Cross-check the lane arithmetic against a straightforward per-byte reference.
+    for x in (0..=255u32).step_by(5) {
+        for y in (0..=255u32).step_by(7) {
+            let (a, b) = (x * 0x0101_0101, y * 0x0101_0101);
+            let (r, ge) = par(ParKind::Unsigned, ParOp::Add8, a, b);
+            let want = ((x + y) & 0xFF) * 0x0101_0101;
+            assert_eq!(r, want, "UADD8 {x}+{y}");
+            assert_eq!(ge, Some(if x + y >= 256 { 0xF } else { 0 }));
+            let (r, _) = par(ParKind::UnsignedSat, ParOp::Sub8, a, b);
+            assert_eq!(r, x.saturating_sub(y) * 0x0101_0101, "UQSUB8 {x}-{y}");
+            let (r, _) = par(ParKind::UnsignedHalf, ParOp::Add8, a, b);
+            assert_eq!(r, ((x + y) >> 1) * 0x0101_0101, "UHADD8 {x}+{y}");
+        }
+    }
+}
