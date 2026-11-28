@@ -236,6 +236,100 @@ pub enum Inst {
     Hint {
         hint: u8,
     },
+    /// `SXTB/SXTH/UXTB/UXTH` and their accumulate forms (`rn` is `Some` for `SXTAB` etc.).
+    Extend {
+        signed: bool,
+        kind: ExtKind,
+        rd: u8,
+        rn: Option<u8>,
+        rm: u8,
+        /// Rotation of `rm` in bits: 0, 8, 16 or 24.
+        rotate: u8,
+    },
+    Rev {
+        op: RevOp,
+        rd: u8,
+        rm: u8,
+    },
+    /// `PKHBT` (`top_bottom == false`) or `PKHTB`.
+    Pkh {
+        top_bottom: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        shift: u8,
+    },
+    /// `SSAT/USAT` (and `16` forms). `sat_imm` is the raw field.
+    Sat {
+        signed: bool,
+        sixteen: bool,
+        sat_imm: u8,
+        rd: u8,
+        rn: u8,
+        asr: bool,
+        shift: u8,
+    },
+    SatArith {
+        op: SatArithOp,
+        rd: u8,
+        rm: u8,
+        rn: u8,
+    },
+    /// Half-word multiplies. `rd`/`rn` are `RdHi`/`RdLo` for `Smlal`, and `Rd`/`Ra` otherwise.
+    HalfMul {
+        op: HalfMulOp,
+        rd: u8,
+        rn: u8,
+        rs: u8,
+        rm: u8,
+        x: bool,
+        y: bool,
+    },
+    /// `SMLAD/SMUAD/SMLSD/SMUSD`; `ra == 15` means the non-accumulating form.
+    DualMul {
+        op: DualMulOp,
+        rd: u8,
+        ra: u8,
+        rm: u8,
+        rn: u8,
+        swap: bool,
+    },
+    Umaal {
+        rd_hi: u8,
+        rd_lo: u8,
+        rs: u8,
+        rm: u8,
+    },
+    Exclusive {
+        load: bool,
+        size: ExSize,
+        rn: u8,
+        /// `Rt` for loads and the status register for stores.
+        rd: u8,
+        /// The register stored by `STREX*`.
+        rt: u8,
+    },
+    Clrex,
+    Pld,
+    /// `MRS Rd, CPSR`.
+    Mrs {
+        rd: u8,
+    },
+    /// `MSR CPSR_<fields>, Rm` (`mask` is the 4-bit field mask: c, x, s, f).
+    Msr {
+        mask: u8,
+        rm: u8,
+    },
+    /// `MRC` (`load`) or `MCR`.
+    CoprocReg {
+        load: bool,
+        cp: u8,
+        opc1: u8,
+        crn: u8,
+        rt: u8,
+        crm: u8,
+        opc2: u8,
+    },
 }
 
 impl Inst {
@@ -306,8 +400,142 @@ impl Inst {
             Inst::BranchExchange { .. } | Inst::BlxImm { .. } => "blx",
             Inst::Swi { .. } => "svc",
             Inst::Hint { hint } => ["nop", "yield", "wfe", "wfi", "sev"][usize::from(*hint)],
+            Inst::Extend {
+                signed, kind, rn, ..
+            } => match (signed, kind, rn.is_some()) {
+                (true, ExtKind::Byte, false) => "sxtb",
+                (true, ExtKind::Byte, true) => "sxtab",
+                (true, ExtKind::Half, false) => "sxth",
+                (true, ExtKind::Half, true) => "sxtah",
+                (true, ExtKind::Byte16, false) => "sxtb16",
+                (true, ExtKind::Byte16, true) => "sxtab16",
+                (false, ExtKind::Byte, false) => "uxtb",
+                (false, ExtKind::Byte, true) => "uxtab",
+                (false, ExtKind::Half, false) => "uxth",
+                (false, ExtKind::Half, true) => "uxtah",
+                (false, ExtKind::Byte16, false) => "uxtb16",
+                (false, ExtKind::Byte16, true) => "uxtab16",
+            },
+            Inst::Rev { op, .. } => match op {
+                RevOp::Rev => "rev",
+                RevOp::Rev16 => "rev16",
+                RevOp::Revsh => "revsh",
+            },
+            Inst::Pkh {
+                top_bottom: false, ..
+            } => "pkhbt",
+            Inst::Pkh { .. } => "pkhtb",
+            Inst::Sat {
+                signed, sixteen, ..
+            } => match (signed, sixteen) {
+                (true, false) => "ssat",
+                (true, true) => "ssat16",
+                (false, false) => "usat",
+                (false, true) => "usat16",
+            },
+            Inst::SatArith { op, .. } => match op {
+                SatArithOp::Qadd => "qadd",
+                SatArithOp::Qsub => "qsub",
+                SatArithOp::Qdadd => "qdadd",
+                SatArithOp::Qdsub => "qdsub",
+            },
+            Inst::HalfMul { op, x, y, .. } => {
+                let i = usize::from(*x) * 2 + usize::from(*y);
+                match op {
+                    HalfMulOp::Smla => ["smlabb", "smlabt", "smlatb", "smlatt"][i],
+                    HalfMulOp::Smul => ["smulbb", "smulbt", "smultb", "smultt"][i],
+                    HalfMulOp::Smlal => ["smlalbb", "smlalbt", "smlaltb", "smlaltt"][i],
+                    HalfMulOp::Smlaw => ["smlawb", "smlawt"][usize::from(*y)],
+                    HalfMulOp::Smulw => ["smulwb", "smulwt"][usize::from(*y)],
+                }
+            }
+            Inst::DualMul { op, ra, swap, .. } => match (op, *ra == 15, swap) {
+                (DualMulOp::Smlad, false, false) => "smlad",
+                (DualMulOp::Smlad, false, true) => "smladx",
+                (DualMulOp::Smlad, true, false) => "smuad",
+                (DualMulOp::Smlad, true, true) => "smuadx",
+                (DualMulOp::Smlsd, false, false) => "smlsd",
+                (DualMulOp::Smlsd, false, true) => "smlsdx",
+                (DualMulOp::Smlsd, true, false) => "smusd",
+                (DualMulOp::Smlsd, true, true) => "smusdx",
+            },
+            Inst::Umaal { .. } => "umaal",
+            Inst::Exclusive { load, size, .. } => match (load, size) {
+                (true, ExSize::Word) => "ldrex",
+                (true, ExSize::Double) => "ldrexd",
+                (true, ExSize::Byte) => "ldrexb",
+                (true, ExSize::Half) => "ldrexh",
+                (false, ExSize::Word) => "strex",
+                (false, ExSize::Double) => "strexd",
+                (false, ExSize::Byte) => "strexb",
+                (false, ExSize::Half) => "strexh",
+            },
+            Inst::Clrex => "clrex",
+            Inst::Pld => "pld",
+            Inst::Mrs { .. } => "mrs",
+            Inst::Msr { .. } => "msr",
+            Inst::CoprocReg { load: true, .. } => "mrc",
+            Inst::CoprocReg { .. } => "mcr",
         }
     }
+}
+
+/// Width of a sign/zero extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum ExtKind {
+    Byte,
+    Half,
+    /// Two bytes extended into two halfwords (`SXTB16`/`UXTB16`).
+    Byte16,
+}
+
+/// Byte-reversal flavour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum RevOp {
+    Rev,
+    Rev16,
+    Revsh,
+}
+
+/// Half-word multiply flavour (ARMv5TE DSP extensions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum HalfMulOp {
+    Smla,
+    Smul,
+    Smlal,
+    Smlaw,
+    Smulw,
+}
+
+/// Dual 16-bit multiply flavour (ARMv6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum DualMulOp {
+    Smlad,
+    Smlsd,
+}
+
+/// Saturating add/subtract flavour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum SatArithOp {
+    Qadd,
+    Qsub,
+    Qdadd,
+    Qdsub,
+}
+
+/// Exclusive access width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum ExSize {
+    Word,
+    Double,
+    Byte,
+    Half,
 }
 
 /// A decoded word with its condition.
@@ -358,6 +586,18 @@ pub fn decode(w: u32) -> Result<Decoded> {
                 },
             });
         }
+        if w == 0xF57F_F01F {
+            return Ok(Decoded {
+                cond: Condition::Al,
+                inst: Inst::Clrex,
+            });
+        }
+        if w & 0xFF70_F000 == 0xF550_F000 || w & 0xFF70_F010 == 0xF750_F000 {
+            return Ok(Decoded {
+                cond: Condition::Al,
+                inst: Inst::Pld,
+            });
+        }
         return Err(unsupported(w, "unconditional-space instruction"));
     }
     let cond = Condition::from_bits(cond_bits).ok_or_else(|| unsupported(w, "bad condition"))?;
@@ -367,7 +607,7 @@ pub fn decode(w: u32) -> Result<Decoded> {
         0b010 => decode_single(w, false)?,
         0b011 => {
             if w & 0x10 != 0 {
-                return Err(unsupported(w, "media instruction"));
+                return decode_media(w).map(|inst| Decoded { cond, inst });
             }
             decode_single(w, true)?
         }
@@ -397,7 +637,7 @@ pub fn decode(w: u32) -> Result<Decoded> {
                     imm: w & 0x00FF_FFFF,
                 }
             } else {
-                return Err(unsupported(w, "coprocessor data/register transfer"));
+                decode_coproc_reg(w)?
             }
         }
     };
@@ -490,10 +730,75 @@ fn decode_misc(w: u32) -> Result<Inst> {
             rm,
         });
     }
-    Err(unsupported(
-        w,
-        "miscellaneous instruction (MRS/MSR/BKPT/saturating/DSP)",
-    ))
+    let (rd, rn, rs) = (
+        bits(w, 15, 12) as u8,
+        bits(w, 19, 16) as u8,
+        bits(w, 11, 8) as u8,
+    );
+    if w & 0x0FBF_0FFF == 0x010F_0000 {
+        return Ok(Inst::Mrs { rd });
+    }
+    if w & 0x0FB0_FFF0 == 0x0120_F000 {
+        return Ok(Inst::Msr {
+            mask: bits(w, 19, 16) as u8,
+            rm,
+        });
+    }
+    // Saturating add/subtract: 0001 0oo0 Rn Rd 0000 0101 Rm.
+    if w & 0x0F90_0FF0 == 0x0100_0050 {
+        let op = [
+            SatArithOp::Qadd,
+            SatArithOp::Qsub,
+            SatArithOp::Qdadd,
+            SatArithOp::Qdsub,
+        ][bits(w, 22, 21) as usize];
+        return Ok(Inst::SatArith { op, rd, rm, rn });
+    }
+    // DSP multiplies: bit 7 set, bit 4 clear.
+    if w & 0x90 == 0x80 {
+        let (x, y) = (w & 0x20 != 0, w & 0x40 != 0);
+        let hm = |op| Inst::HalfMul {
+            op,
+            rd: bits(w, 19, 16) as u8,
+            rn: rd,
+            rs,
+            rm,
+            x,
+            y,
+        };
+        return match bits(w, 22, 21) {
+            0b00 => Ok(hm(HalfMulOp::Smla)),
+            0b01 if x => Ok(Inst::HalfMul {
+                op: HalfMulOp::Smulw,
+                rd: bits(w, 19, 16) as u8,
+                rn: rd,
+                rs,
+                rm,
+                x,
+                y,
+            }),
+            0b01 => Ok(hm(HalfMulOp::Smlaw)),
+            0b10 => Ok(Inst::HalfMul {
+                op: HalfMulOp::Smlal,
+                rd: bits(w, 19, 16) as u8,
+                rn: rd,
+                rs,
+                rm,
+                x,
+                y,
+            }),
+            _ => Ok(Inst::HalfMul {
+                op: HalfMulOp::Smul,
+                rd: bits(w, 19, 16) as u8,
+                rn: rd,
+                rs,
+                rm,
+                x,
+                y,
+            }),
+        };
+    }
+    Err(unsupported(w, "miscellaneous instruction (BKPT/other)"))
 }
 
 fn decode_extra(w: u32) -> Result<Inst> {
@@ -507,7 +812,30 @@ fn decode_extra(w: u32) -> Result<Inst> {
         );
         let set_flags = w & (1 << 20) != 0;
         if w & (1 << 24) != 0 {
-            return Err(unsupported(w, "SWP or exclusive access"));
+            if w & (1 << 23) == 0 {
+                return Err(unsupported(w, "SWP"));
+            }
+            // LDREX*/STREX*: 0001 1sstl Rn Rd 1111 1001 Rt.
+            let load = w & (1 << 20) != 0;
+            if bits(w, 11, 8) != 0xF || (load && rm != 0xF) {
+                return Err(unsupported(w, "malformed exclusive access"));
+            }
+            let size = [ExSize::Word, ExSize::Double, ExSize::Byte, ExSize::Half]
+                [bits(w, 22, 21) as usize];
+            let rt = if load { rn } else { rm };
+            if size == ExSize::Double && (!rt.is_multiple_of(2) || rt >= 14) {
+                return Err(unsupported(
+                    w,
+                    "LDREXD/STREXD need an even register below r14",
+                ));
+            }
+            return Ok(Inst::Exclusive {
+                load,
+                size,
+                rn: rd,
+                rd: rn,
+                rt,
+            });
         }
         return match bits(w, 23, 21) {
             0b000 => Ok(Inst::Mul {
@@ -526,6 +854,12 @@ fn decode_extra(w: u32) -> Result<Inst> {
                 rs,
                 rm,
             }),
+            0b010 if !set_flags => Ok(Inst::Umaal {
+                rd_hi: rd,
+                rd_lo: rn,
+                rs,
+                rm,
+            }),
             0b100..=0b111 => Ok(Inst::MulLong {
                 signed: w & (1 << 22) != 0,
                 accumulate: w & (1 << 21) != 0,
@@ -535,7 +869,7 @@ fn decode_extra(w: u32) -> Result<Inst> {
                 rs,
                 rm,
             }),
-            _ => Err(unsupported(w, "UMAAL")),
+            _ => Err(unsupported(w, "reserved multiply encoding")),
         };
     }
     let load = w & (1 << 20) != 0;
@@ -611,5 +945,124 @@ fn decode_single(w: u32, register_offset: bool) -> Result<Inst> {
         rn: bits(w, 19, 16) as u8,
         rd: bits(w, 15, 12) as u8,
         offset,
+    })
+}
+
+/// ARMv6 media instructions (class `011` with bit 4 set).
+fn decode_media(w: u32) -> Result<Inst> {
+    let (rd, rn, rm) = (
+        bits(w, 15, 12) as u8,
+        bits(w, 19, 16) as u8,
+        (w & 0xF) as u8,
+    );
+    match w & 0x0FFF_0FF0 {
+        0x06BF_0F30 => {
+            return Ok(Inst::Rev {
+                op: RevOp::Rev,
+                rd,
+                rm,
+            });
+        }
+        0x06BF_0FB0 => {
+            return Ok(Inst::Rev {
+                op: RevOp::Rev16,
+                rd,
+                rm,
+            });
+        }
+        0x06FF_0FB0 => {
+            return Ok(Inst::Rev {
+                op: RevOp::Revsh,
+                rd,
+                rm,
+            });
+        }
+        _ => {}
+    }
+    if w & 0x0FF0_0030 == 0x0680_0010 {
+        return Ok(Inst::Pkh {
+            top_bottom: w & 0x40 != 0,
+            rd: bits(w, 15, 12) as u8,
+            rn,
+            rm,
+            shift: bits(w, 11, 7) as u8,
+        });
+    }
+    // USAT/SSAT: 0110 11s1/0110 101s sat Rd imm5 sh 01 Rn.
+    if w & 0x0FA0_0030 == 0x06A0_0010 {
+        return Ok(Inst::Sat {
+            signed: w & 0x0040_0000 == 0,
+            sixteen: false,
+            sat_imm: bits(w, 20, 16) as u8,
+            rd,
+            rn: rm,
+            asr: w & 0x40 != 0,
+            shift: bits(w, 11, 7) as u8,
+        });
+    }
+    if w & 0x0FB0_0FF0 == 0x06A0_0F30 {
+        return Ok(Inst::Sat {
+            signed: w & 0x0040_0000 == 0,
+            sixteen: true,
+            sat_imm: bits(w, 19, 16) as u8,
+            rd,
+            rn: rm,
+            asr: false,
+            shift: 0,
+        });
+    }
+    // Extend: 0110 1ooo Rn Rd rot 00 0111 Rm.
+    if w & 0x0F80_03F0 == 0x0680_0070 {
+        let (signed, kind) = match bits(w, 22, 20) {
+            0b000 => (true, ExtKind::Byte16),
+            0b010 => (true, ExtKind::Byte),
+            0b011 => (true, ExtKind::Half),
+            0b100 => (false, ExtKind::Byte16),
+            0b110 => (false, ExtKind::Byte),
+            0b111 => (false, ExtKind::Half),
+            _ => return Err(unsupported(w, "reserved extend encoding")),
+        };
+        return Ok(Inst::Extend {
+            signed,
+            kind,
+            rd,
+            rn: (rn != 15).then_some(rn),
+            rm,
+            rotate: (bits(w, 11, 10) * 8) as u8,
+        });
+    }
+    // Dual multiplies: 0111 0000 Rd Ra Rm 0o X 1 Rn.
+    if w & 0x0FF0_0090 == 0x0700_0010 {
+        let op = if w & 0x40 == 0 {
+            DualMulOp::Smlad
+        } else {
+            DualMulOp::Smlsd
+        };
+        return Ok(Inst::DualMul {
+            op,
+            rd: rn,
+            ra: rd,
+            rm: bits(w, 11, 8) as u8,
+            rn: rm,
+            swap: w & 0x20 != 0,
+        });
+    }
+    Err(unsupported(w, "media instruction"))
+}
+
+/// `MRC`/`MCR` (VFP transfers on coprocessors 10 and 11 are not decoded yet).
+fn decode_coproc_reg(w: u32) -> Result<Inst> {
+    let cp = bits(w, 11, 8) as u8;
+    if cp == 10 || cp == 11 || w & 0x10 == 0 {
+        return Err(unsupported(w, "VFP or coprocessor data operation"));
+    }
+    Ok(Inst::CoprocReg {
+        load: w & (1 << 20) != 0,
+        cp,
+        opc1: bits(w, 23, 21) as u8,
+        crn: bits(w, 19, 16) as u8,
+        rt: bits(w, 15, 12) as u8,
+        crm: (w & 0xF) as u8,
+        opc2: bits(w, 7, 5) as u8,
     })
 }

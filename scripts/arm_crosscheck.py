@@ -3,7 +3,7 @@
 import re,collections,sys
 mine=[l.strip() for l in open('mine.txt')]
 conds=['eq','ne','cs','hs','cc','lo','mi','pl','vs','vc','hi','ls','ge','lt','gt','le','al','']
-mybases={'and','eor','sub','rsb','add','adc','sbc','rsc','tst','teq','cmp','cmn','orr','mov','bic','mvn','mul','mla','umull','umlal','smull','smlal','clz','ldr','ldrb','ldrh','ldrsb','ldrsh','ldrd','str','strb','strh','strd','ldm','stm','b','bl','bx','blx','svc','nop','yield','wfe','wfi','sev','ldrt','ldrbt','strt','strbt'}
+mybases={'and','eor','sub','rsb','add','adc','sbc','rsc','tst','teq','cmp','cmn','orr','mov','bic','mvn','mul','mla','umull','umlal','smull','smlal','clz','ldr','ldrb','ldrh','ldrsb','ldrsh','ldrd','str','strb','strh','strd','ldm','stm','b','bl','bx','blx','svc','sxtb','sxtab','sxth','sxtah','sxtb16','sxtab16','uxtb','uxtab','uxth','uxtah','uxtb16','uxtab16','rev','rev16','revsh','pkhbt','pkhtb','ssat','ssat16','usat','usat16','qadd','qsub','qdadd','qdsub','smlabb','smlabt','smlatb','smlatt','smulbb','smulbt','smultb','smultt','smlalbb','smlalbt','smlaltb','smlaltt','smlawb','smlawt','smulwb','smulwt','smlad','smladx','smuad','smuadx','smlsd','smlsdx','smusd','smusdx','umaal','ldrex','ldrexd','ldrexb','ldrexh','strex','strexd','strexb','strexh','clrex','pld','mrs','msr','mrc','mcr','nop','yield','wfe','wfi','sev','ldrt','ldrbt','strt','strbt'}
 alias={'lsl':'mov','lsr':'mov','asr':'mov','ror':'mov','rrx':'mov','push':'stm','pop':'ldm'}
 for p in ('stm','ldm'):
     for s in ('ia','ib','da','db','fd','fa','ed','ea'): alias[p+s]=p

@@ -153,3 +153,111 @@ fn decoder_never_panics_on_any_word_sample() {
         let _ = decode(x as u32);
     }
 }
+
+#[test]
+fn extend_instructions() {
+    let (c, _, _) = run(EXTEND);
+    assert_eq!(c.regs[0], 0x8081_FF7F);
+    assert_eq!(c.regs[1], 0x7F, "SXTB of 0x7f");
+    assert_eq!(c.regs[2], 0xFF, "UXTB ror 8");
+    assert_eq!(c.regs[3], 0xFFFF_FFFF, "SXTB ror 8 sign-extends 0xff");
+    assert_eq!(c.regs[4], 0xFFFF_FF7F, "SXTH of 0xff7f");
+    assert_eq!(c.regs[5], 0x8081, "UXTH ror 16");
+    assert_eq!(c.regs[7], 0x10 + 0x7F, "SXTAB adds");
+    assert_eq!(c.regs[8], 0x10 + 0x8081, "UXTAH adds");
+    assert_eq!(c.regs[9], 0x0081_007F, "UXTB16");
+    assert_eq!(
+        c.regs[10], 0xFF81_007F,
+        "SXTB16 sign-extends each byte into a halfword"
+    );
+}
+
+#[test]
+fn byte_reversal() {
+    let (c, _, _) = run(REV);
+    assert_eq!(c.regs[1], 0x1234_5678);
+    assert_eq!(c.regs[2], 0x5678_1234, "REV16 swaps within halfwords");
+    assert_eq!(c.regs[4], 0xFFFF_8000, "REVSH sign-extends");
+}
+
+#[test]
+fn pack_halfwords() {
+    let (c, _, _) = run(PKH);
+    assert_eq!(c.regs[2], 0x4444_2222, "PKHBT");
+    assert_eq!(c.regs[3], 0x1111_3333, "PKHTB");
+}
+
+#[test]
+fn saturation_sets_q() {
+    let (c, _, _) = run(SATURATE);
+    assert_eq!(c.regs[1], 255, "USAT clamps 300 to 8 bits");
+    assert_ne!(c.regs[9] & (1 << 27), 0, "Q flag visible through MRS");
+    assert!(c.q);
+    assert_eq!(c.regs[4], 0xFFFF_FF9C, "SSAT keeps -100");
+    assert_eq!(c.regs[6], 127, "SSAT clamps 200");
+    assert_eq!(c.regs[7], 0, "USAT clamps negatives to 0");
+}
+
+#[test]
+fn dsp_multiplies() {
+    let (c, _, _) = run(DSP);
+    assert_eq!(c.regs[2] as i32, -14, "SMULBB");
+    assert_eq!(c.regs[3], 15, "SMULTT");
+    assert_eq!(c.regs[4] as i32, -10, "SMULBT");
+    assert_eq!(c.regs[6], 86, "SMLABB");
+    assert_eq!(c.regs[7], 101, "SMLAD");
+    assert_eq!(c.regs[8] as i32, -29, "SMUSD");
+    assert_eq!(
+        (c.regs[12], c.regs[9]),
+        (0, 2),
+        "UMAAL: 0xffffffff*2 + 1 + 1 = 0x2_0000_0000"
+    );
+    assert!(!c.q);
+}
+
+#[test]
+fn exclusive_monitor() {
+    let (c, m, _) = run(EXCLUSIVE);
+    assert_eq!(c.regs[2], 0);
+    assert_eq!(c.regs[3], 0, "first STREX succeeds");
+    assert_eq!(c.regs[4], 1, "second STREX fails: monitor was cleared");
+    assert_eq!(c.regs[5], 42);
+    assert_eq!(c.regs[6], 1, "STREX after CLREX fails");
+    assert_eq!(c.regs[7], 42);
+    assert_eq!(c.regs[8], 0, "STREXB succeeds after LDREXB");
+    assert_eq!(m.read_u32(0x100).unwrap(), 42);
+}
+
+#[test]
+fn cp15_and_status_registers() {
+    let mut mem = FlatMemory::new(0x1000);
+    mem.load_words(0x400, SYSTEM).unwrap();
+    let mut cpu = Cpu::new(0x400);
+    cpu.tls = 0x1234_5000;
+    while !matches!(cpu.step(&mut mem).unwrap(), StepEvent::Svc(_)) {}
+    assert_eq!(cpu.regs[0], 0x1234_5000, "thread id register");
+    assert_eq!(
+        cpu.regs[3], 0xF000_0010,
+        "NZCV written by MSR, user mode bits in MRS"
+    );
+    assert!(cpu.n && cpu.z && cpu.c && cpu.v);
+}
+
+#[test]
+fn unaligned_exclusive_and_privileged_msr_are_errors() {
+    use kitsune_errors::ErrorKind;
+    let mut mem = FlatMemory::new(0x1000);
+    // ldrex r2, [r0] with r0 = 2; msr cpsr_c, r0.
+    mem.load_words(0, &[0xE190_2F9F, 0xE121_F000]).unwrap();
+    let mut cpu = Cpu::new(0);
+    cpu.regs[0] = 2;
+    assert_eq!(
+        cpu.step(&mut mem).unwrap_err().kind(),
+        ErrorKind::InvalidMemoryAccess
+    );
+    cpu.regs[15] = 4;
+    assert_eq!(
+        cpu.step(&mut mem).unwrap_err().kind(),
+        ErrorKind::UnsupportedInstruction
+    );
+}

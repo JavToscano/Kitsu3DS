@@ -4,7 +4,10 @@
 //! `rd == rn` on loads, PC as a multiply operand, ...) return `UnsupportedInstruction` instead of
 //! picking an arbitrary result.
 
-use crate::decode::{Condition, DpOp, Inst, MemKind, MemOffset, Operand2, Shift, decode};
+use crate::decode::{
+    Condition, DpOp, DualMulOp, ExSize, ExtKind, HalfMulOp, Inst, MemKind, MemOffset, Operand2,
+    RevOp, SatArithOp, Shift, decode,
+};
 use crate::memory::Memory;
 use kitsune_errors::{ErrorKind, KitsuneError, Result};
 
@@ -32,6 +35,14 @@ pub struct Cpu {
     pub v: bool,
     /// Thumb state (the interpreter does not execute Thumb yet).
     pub thumb: bool,
+    /// Sticky saturation flag (Q).
+    pub q: bool,
+    /// Greater-than-or-equal flags GE[3:0] (set by parallel arithmetic, not yet implemented).
+    pub ge: u8,
+    /// Value read by `MRC p15, 0, Rt, c13, c0, 3` (the kernel sets it per thread).
+    pub tls: u32,
+    /// Local exclusive monitor: address and size in bytes of the last `LDREX*`.
+    pub exclusive: Option<(u32, u8)>,
 }
 
 fn unsupported(why: &str, pc: u32) -> KitsuneError {
@@ -295,7 +306,7 @@ impl Cpu {
                 next_pc = target & !1;
             }
             Inst::Swi { imm } => event = StepEvent::Svc(imm),
-            Inst::Hint { .. } => {}
+            other => self.exec_extra(mem, other)?,
         }
         self.regs[15] = next_pc;
         Ok(event)
@@ -521,4 +532,425 @@ impl Cpu {
 fn arith(a: u32, b: u32, carry_in: bool) -> (u32, Option<(bool, bool)>) {
     let (r, c, v) = add_with_carry(a, b, carry_in);
     (r, Some((c, v)))
+}
+
+fn sat32(v: i64) -> (u32, bool) {
+    let c = v.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    (c as i32 as u32, c != v)
+}
+
+/// Saturates `value` to `bits` bits, signed or unsigned. Returns the result and whether it clipped.
+fn saturate(value: i64, signed: bool, bits: u32) -> (i64, bool) {
+    let (min, max) = if signed {
+        (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+    } else {
+        (0, (1i64 << bits) - 1)
+    };
+    let c = value.clamp(min, max);
+    (c, c != value)
+}
+
+fn half(v: u32, top: bool) -> i32 {
+    if top {
+        (v >> 16) as i16 as i32
+    } else {
+        v as i16 as i32
+    }
+}
+
+impl Cpu {
+    /// The CPSR as user code sees it (user mode, no privileged bits other than T).
+    pub fn cpsr(&self) -> u32 {
+        (u32::from(self.n) << 31)
+            | (u32::from(self.z) << 30)
+            | (u32::from(self.c) << 29)
+            | (u32::from(self.v) << 28)
+            | (u32::from(self.q) << 27)
+            | (u32::from(self.ge & 0xF) << 16)
+            | (u32::from(self.thumb) << 5)
+            | 0x10
+    }
+
+    fn operand(&self, r: u8) -> Result<u32> {
+        if r == 15 {
+            Err(unsupported(
+                "PC used as an operand of a media/DSP instruction",
+                self.regs[15],
+            ))
+        } else {
+            Ok(self.regs[usize::from(r)])
+        }
+    }
+
+    fn dest(&self, r: u8) -> Result<usize> {
+        if r == 15 {
+            Err(unsupported(
+                "PC used as the destination of a media/DSP instruction",
+                self.regs[15],
+            ))
+        } else {
+            Ok(usize::from(r))
+        }
+    }
+
+    fn exec_extra(&mut self, mem: &mut dyn Memory, inst: Inst) -> Result<()> {
+        let pc = self.regs[15];
+        match inst {
+            Inst::Hint { .. } | Inst::Pld => {}
+            Inst::Clrex => self.exclusive = None,
+            Inst::Extend {
+                signed,
+                kind,
+                rd,
+                rn,
+                rm,
+                rotate,
+            } => {
+                let rot = self.operand(rm)?.rotate_right(u32::from(rotate));
+                let add = match rn {
+                    Some(r) => self.operand(r)?,
+                    None => 0,
+                };
+                let value = match kind {
+                    ExtKind::Byte => {
+                        let e = if signed {
+                            rot as u8 as i8 as i32 as u32
+                        } else {
+                            rot & 0xFF
+                        };
+                        e.wrapping_add(add)
+                    }
+                    ExtKind::Half => {
+                        let e = if signed {
+                            rot as u16 as i16 as i32 as u32
+                        } else {
+                            rot & 0xFFFF
+                        };
+                        e.wrapping_add(add)
+                    }
+                    ExtKind::Byte16 => {
+                        let ext = |b: u8| {
+                            if signed {
+                                b as i8 as i16 as u16
+                            } else {
+                                u16::from(b)
+                            }
+                        };
+                        let lo = ext(rot as u8).wrapping_add(add as u16);
+                        let hi = ext((rot >> 16) as u8).wrapping_add((add >> 16) as u16);
+                        (u32::from(hi) << 16) | u32::from(lo)
+                    }
+                };
+                let d = self.dest(rd)?;
+                self.regs[d] = value;
+            }
+            Inst::Rev { op, rd, rm } => {
+                let v = self.operand(rm)?;
+                let d = self.dest(rd)?;
+                self.regs[d] = match op {
+                    RevOp::Rev => v.swap_bytes(),
+                    RevOp::Rev16 => ((v & 0x00FF_00FF) << 8) | ((v >> 8) & 0x00FF_00FF),
+                    RevOp::Revsh => (v as u16).swap_bytes() as i16 as i32 as u32,
+                };
+            }
+            Inst::Pkh {
+                top_bottom,
+                rd,
+                rn,
+                rm,
+                shift,
+            } => {
+                let (a, b) = (self.operand(rn)?, self.operand(rm)?);
+                let d = self.dest(rd)?;
+                self.regs[d] = if top_bottom {
+                    let sh = if shift == 0 { 31 } else { u32::from(shift) };
+                    (a & 0xFFFF_0000) | ((((b as i32) >> sh) as u32) & 0xFFFF)
+                } else {
+                    (a & 0xFFFF) | ((b << shift) & 0xFFFF_0000)
+                };
+            }
+            Inst::Sat {
+                signed,
+                sixteen,
+                sat_imm,
+                rd,
+                rn,
+                asr,
+                shift,
+            } => {
+                let v = self.operand(rn)?;
+                let d = self.dest(rd)?;
+                let n = u32::from(sat_imm) + u32::from(signed);
+                if sixteen {
+                    let (lo, s1) = saturate(i64::from(v as i16), signed, n);
+                    let (hi, s2) = saturate(i64::from((v >> 16) as i16), signed, n);
+                    self.regs[d] = (u32::from(hi as u16) << 16) | u32::from(lo as u16);
+                    self.q |= s1 | s2;
+                } else {
+                    let operand = if asr {
+                        let sh = if shift == 0 { 31 } else { u32::from(shift) };
+                        i64::from((v as i32) >> sh)
+                    } else {
+                        i64::from((v << shift) as i32)
+                    };
+                    let (r, s) = saturate(operand, signed, n);
+                    self.regs[d] = r as i32 as u32;
+                    self.q |= s;
+                }
+            }
+            Inst::SatArith { op, rd, rm, rn } => {
+                let (m, n) = (
+                    i64::from(self.operand(rm)? as i32),
+                    i64::from(self.operand(rn)? as i32),
+                );
+                let d = self.dest(rd)?;
+                let (n, doubled_sat) = match op {
+                    SatArithOp::Qdadd | SatArithOp::Qdsub => {
+                        let (r, s) = sat32(n * 2);
+                        (i64::from(r as i32), s)
+                    }
+                    _ => (n, false),
+                };
+                let sum = match op {
+                    SatArithOp::Qadd | SatArithOp::Qdadd => m + n,
+                    SatArithOp::Qsub | SatArithOp::Qdsub => m - n,
+                };
+                let (r, s) = sat32(sum);
+                self.regs[d] = r;
+                self.q |= s | doubled_sat;
+            }
+            Inst::HalfMul {
+                op,
+                rd,
+                rn,
+                rs,
+                rm,
+                x,
+                y,
+            } => {
+                let (vm, vs) = (self.operand(rm)?, self.operand(rs)?);
+                match op {
+                    HalfMulOp::Smla | HalfMulOp::Smul => {
+                        let prod = half(vm, x) * half(vs, y);
+                        let acc = if op == HalfMulOp::Smla {
+                            i64::from(self.operand(rn)? as i32)
+                        } else {
+                            0
+                        };
+                        let (r, s) = sat_free_add(i64::from(prod), acc);
+                        let d = self.dest(rd)?;
+                        self.regs[d] = r;
+                        self.q |= s && op == HalfMulOp::Smla;
+                    }
+                    HalfMulOp::Smlaw | HalfMulOp::Smulw => {
+                        let prod = (i64::from(vm as i32) * i64::from(half(vs, y))) >> 16;
+                        let acc = if op == HalfMulOp::Smlaw {
+                            i64::from(self.operand(rn)? as i32)
+                        } else {
+                            0
+                        };
+                        let (r, s) = sat_free_add(prod, acc);
+                        let d = self.dest(rd)?;
+                        self.regs[d] = r;
+                        self.q |= s && op == HalfMulOp::Smlaw;
+                    }
+                    HalfMulOp::Smlal => {
+                        if rd == rn {
+                            return Err(unsupported(
+                                "SMLALxy with RdHi == RdLo is unpredictable",
+                                pc,
+                            ));
+                        }
+                        let (hi, lo) = (self.dest(rd)?, self.dest(rn)?);
+                        let prod = i64::from(half(vm, x) * half(vs, y));
+                        let acc =
+                            ((u64::from(self.regs[hi]) << 32) | u64::from(self.regs[lo])) as i64;
+                        let r = acc.wrapping_add(prod) as u64;
+                        self.regs[lo] = r as u32;
+                        self.regs[hi] = (r >> 32) as u32;
+                    }
+                }
+            }
+            Inst::DualMul {
+                op,
+                rd,
+                ra,
+                rm,
+                rn,
+                swap,
+            } => {
+                let a = self.operand(rn)?;
+                let mut b = self.operand(rm)?;
+                if swap {
+                    b = b.rotate_right(16);
+                }
+                let p1 = i64::from(half(a, false)) * i64::from(half(b, false));
+                let p2 = i64::from(half(a, true)) * i64::from(half(b, true));
+                let combined = if op == DualMulOp::Smlad {
+                    p1 + p2
+                } else {
+                    p1 - p2
+                };
+                let mut sat = combined != i64::from(combined as i32);
+                let mut total = i64::from(combined as i32);
+                if ra != 15 {
+                    let acc = i64::from(self.operand(ra)? as i32);
+                    let sum = total + acc;
+                    sat |= sum != i64::from(sum as i32);
+                    total = sum;
+                }
+                let d = self.dest(rd)?;
+                self.regs[d] = total as u32;
+                self.q |= sat;
+            }
+            Inst::Umaal {
+                rd_hi,
+                rd_lo,
+                rs,
+                rm,
+            } => {
+                if rd_hi == rd_lo {
+                    return Err(unsupported("UMAAL with RdHi == RdLo is unpredictable", pc));
+                }
+                let (hi, lo) = (self.dest(rd_hi)?, self.dest(rd_lo)?);
+                let r = u64::from(self.operand(rm)?) * u64::from(self.operand(rs)?)
+                    + u64::from(self.regs[lo])
+                    + u64::from(self.regs[hi]);
+                self.regs[lo] = r as u32;
+                self.regs[hi] = (r >> 32) as u32;
+            }
+            Inst::Exclusive {
+                load,
+                size,
+                rn,
+                rd,
+                rt,
+            } => self.exec_exclusive(mem, load, size, rn, rd, rt)?,
+            Inst::Mrs { rd } => {
+                let d = self.dest(rd)?;
+                self.regs[d] = self.cpsr();
+            }
+            Inst::Msr { mask, rm } => {
+                if mask & 0b0011 != 0 {
+                    return Err(unsupported(
+                        "MSR to privileged CPSR fields in user mode",
+                        pc,
+                    ));
+                }
+                let v = self.operand(rm)?;
+                if mask & 0b1000 != 0 {
+                    self.n = v >> 31 != 0;
+                    self.z = v >> 30 & 1 != 0;
+                    self.c = v >> 29 & 1 != 0;
+                    self.v = v >> 28 & 1 != 0;
+                    self.q = v >> 27 & 1 != 0;
+                }
+                if mask & 0b0100 != 0 {
+                    self.ge = ((v >> 16) & 0xF) as u8;
+                }
+            }
+            Inst::CoprocReg {
+                load,
+                cp,
+                opc1,
+                crn,
+                rt,
+                crm,
+                opc2,
+            } => {
+                if cp != 15 {
+                    return Err(unsupported(
+                        "coprocessor register access other than CP15",
+                        pc,
+                    ));
+                }
+                match (load, opc1, crn, crm, opc2) {
+                    // Thread ID register (user read-only).
+                    (true, 0, 13, 0, 3) => {
+                        let d = self.dest(rt)?;
+                        self.regs[d] = self.tls;
+                    }
+                    // Data/instruction barriers and prefetch flush: no effect on this interpreter.
+                    (false, 0, 7, 10, 4 | 5) | (false, 0, 7, 5, 4) => {}
+                    _ => return Err(unsupported("unsupported CP15 register access", pc)),
+                }
+            }
+            _ => return Err(unsupported("instruction not routed to the interpreter", pc)),
+        }
+        Ok(())
+    }
+
+    fn exec_exclusive(
+        &mut self,
+        mem: &mut dyn Memory,
+        load: bool,
+        size: ExSize,
+        rn: u8,
+        rd: u8,
+        rt: u8,
+    ) -> Result<()> {
+        let pc = self.regs[15];
+        let addr = self.operand(rn)?;
+        let bytes: u8 = match size {
+            ExSize::Byte => 1,
+            ExSize::Half => 2,
+            ExSize::Word => 4,
+            ExSize::Double => 8,
+        };
+        if !addr.is_multiple_of(u32::from(bytes)) {
+            return Err(KitsuneError::new(
+                ErrorKind::InvalidMemoryAccess,
+                "unaligned exclusive access",
+            )
+            .with_context("address", format!("{addr:#010x}")));
+        }
+        if load {
+            let d = self.dest(rd)?;
+            match size {
+                ExSize::Byte => self.regs[d] = u32::from(mem.read_u8(addr)?),
+                ExSize::Half => self.regs[d] = u32::from(mem.read_u16(addr)?),
+                ExSize::Word => self.regs[d] = mem.read_u32(addr)?,
+                ExSize::Double => {
+                    let (lo, hi) = (mem.read_u32(addr)?, mem.read_u32(addr + 4)?);
+                    self.regs[d] = lo;
+                    self.regs[d + 1] = hi;
+                }
+            }
+            self.exclusive = Some((addr, bytes));
+        } else {
+            if rd == rn
+                || rd == rt
+                || (size == ExSize::Double && usize::from(rd) == usize::from(rt) + 1)
+            {
+                return Err(unsupported(
+                    "STREX status register overlaps its operands",
+                    pc,
+                ));
+            }
+            let status = self.dest(rd)?;
+            let value = self.operand(rt)?;
+            if self.exclusive == Some((addr, bytes)) {
+                match size {
+                    ExSize::Byte => mem.write_u8(addr, value as u8)?,
+                    ExSize::Half => mem.write_u16(addr, value as u16)?,
+                    ExSize::Word => mem.write_u32(addr, value)?,
+                    ExSize::Double => {
+                        mem.write_u32(addr, value)?;
+                        mem.write_u32(addr + 4, self.operand(rt + 1)?)?;
+                    }
+                }
+                self.regs[status] = 0;
+            } else {
+                self.regs[status] = 1;
+            }
+            self.exclusive = None;
+        }
+        Ok(())
+    }
+}
+
+/// Adds `a + b` as 32-bit signed values, returning the wrapped result and whether it overflowed.
+fn sat_free_add(a: i64, b: i64) -> (u32, bool) {
+    let sum = a + b;
+    (sum as u32, sum != i64::from(sum as i32))
 }
