@@ -13,6 +13,7 @@ mod cmd {
     pub const GET_CONFIG_INFO_BLK2: u16 = 0x0001;
     pub const GET_REGION: u16 = 0x0002;
     pub const GEN_HASH_CONSOLE_UNIQUE: u16 = 0x0003;
+    pub const IS_COPPACS_SUPPORTED: u16 = 0x0004;
     pub const GET_SYSTEM_MODEL: u16 = 0x0005;
 }
 
@@ -44,6 +45,19 @@ pub mod blk {
     pub const STEREO_DISPLAY: u32 = 0x0005_0005;
     /// User time offset (u64, displayed timestamp minus RTC timestamp).
     pub const USER_TIME_OFFSET: u32 = 0x0003_0001;
+    /// CountryInfo (4 bytes; byte 2 is the state/province code, byte 3 the country code).
+    pub const COUNTRY_INFO: u32 = 0x000B_0000;
+    /// Parental controls main data (0xC0 bytes) and COPPACS restriction data (0x14 bytes).
+    pub const PARENTAL_CONTROLS: u32 = 0x000C_0000;
+    /// See [`PARENTAL_CONTROLS`].
+    pub const COPPACS_RESTRICTION: u32 = 0x000C_0001;
+    /// Country names (0x800 bytes: UTF-16, 0x80 per language), state names (same layout) and
+    /// coordinates (two s16).
+    pub const COUNTRY_NAME: u32 = 0x000B_0001;
+    /// See [`COUNTRY_NAME`].
+    pub const STATE_NAME: u32 = 0x000B_0002;
+    /// See [`COUNTRY_NAME`].
+    pub const COORDINATES: u32 = 0x000B_0003;
     /// Sound output mode (u8: mono 0, stereo 1, surround 2).
     pub const SOUND_OUTPUT_MODE: u32 = 0x0007_0001;
 }
@@ -102,6 +116,23 @@ impl Cfg {
         cfg.set_block(blk::STEREO_DISPLAY, bytes);
         cfg.set_block(blk::SOUND_OUTPUT_MODE, vec![1]);
         cfg.set_block(blk::USER_TIME_OFFSET, vec![0; 8]);
+        // United States (country code 49 in the Wii/DSi numbering), no state.
+        cfg.set_block(blk::COUNTRY_INFO, vec![0, 0, 0, 49]);
+        // The country name is "United States" in every language slot (not localised); the state
+        // name is empty; the coordinates are 0, 0.
+        let mut names = vec![0u8; 0x800];
+        for slot in 0..16 {
+            for (i, u) in "United States".encode_utf16().enumerate() {
+                let at = slot * 0x80 + i * 2;
+                names[at..at + 2].copy_from_slice(&u.to_le_bytes());
+            }
+        }
+        cfg.set_block(blk::COUNTRY_NAME, names);
+        cfg.set_block(blk::STATE_NAME, vec![0; 0x800]);
+        cfg.set_block(blk::COORDINATES, vec![0; 4]);
+        // Parental controls: all zero (global restriction bit clear, so nothing is restricted).
+        cfg.set_block(blk::PARENTAL_CONTROLS, vec![0; 0xC0]);
+        cfg.set_block(blk::COPPACS_RESTRICTION, vec![0; 0x14]);
         cfg
     }
 
@@ -161,6 +192,13 @@ impl HleService for Cfg {
                     &[],
                 )
             }
+            // IsCoppacsSupported() -> whether the region is Canada or the USA (the page calls the
+            // command "GetRegionCanadaUSA" in some versions).
+            cmd::IS_COPPACS_SUPPORTED if request.normal.is_empty() => IpcResponse::new(
+                cmd::IS_COPPACS_SUPPORTED,
+                &[0, u32::from(self.region == region::USA)],
+                &[],
+            ),
             // GetSystemModel() -> model byte; 0 is the original Nintendo 3DS (the id table is
             // from memory, unverified).
             cmd::GET_SYSTEM_MODEL if request.normal.is_empty() => {
@@ -261,7 +299,7 @@ mod tests {
         let (mut cfg, mut bed) = (Cfg::new(), bed());
         // A block that is not populated.
         assert_eq!(
-            get(&mut cfg, &mut bed, 4, 0x000B_0000).words()[1],
+            get(&mut cfg, &mut bed, 4, 0x000F_0000).words()[1],
             ResultCode::INVALID_COMMAND_HEADER.0
         );
         // The right block with the wrong size.

@@ -5,9 +5,11 @@
 //! (archive `0x3`, "SelfNCCH") and the file commands `GetSize`, `Read`, `Close`, `SetPriority`.
 //! Other archives, `OpenArchive`/`OpenFile`, directories and writes are not implemented.
 
+use crate::savedata::{self, FormatInfo, SharedSave};
 use kitsune_errors::Result;
 use kitsune_formats::ReadAt;
 use kitsune_kernel::{HleService, IpcRequest, IpcResponse, ResultCode, ServiceContext};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 mod cmd {
@@ -15,6 +17,18 @@ mod cmd {
     pub const INITIALIZE_WITH_SDK_VERSION: u16 = 0x0861;
     pub const SET_PRIORITY: u16 = 0x0862;
     pub const GET_PRIORITY: u16 = 0x0863;
+    pub const OPEN_FILE: u16 = 0x0802;
+    pub const DELETE_FILE: u16 = 0x0804;
+    pub const DELETE_DIRECTORY: u16 = 0x0806;
+    pub const DELETE_DIRECTORY_RECURSIVELY: u16 = 0x0807;
+    pub const CREATE_FILE: u16 = 0x0808;
+    pub const CREATE_DIRECTORY: u16 = 0x0809;
+    pub const OPEN_ARCHIVE: u16 = 0x080C;
+    pub const CONTROL_ARCHIVE: u16 = 0x080D;
+    pub const CLOSE_ARCHIVE: u16 = 0x080E;
+    pub const GET_FREE_BYTES: u16 = 0x0812;
+    pub const GET_FORMAT_INFO: u16 = 0x0845;
+    pub const FORMAT_SAVE_DATA: u16 = 0x084C;
 }
 
 /// Command IDs of file sessions.
@@ -37,9 +51,11 @@ const OPEN_READ: u32 = 1;
 const SELF_NCCH_ACCESS_ERROR: ResultCode = ResultCode(0xE0E0_46BE);
 /// Archive id of "Title access": NCCH contents of any installed title (by program id).
 pub const ARCHIVE_TITLE_ACCESS: u32 = 0x2345_678A;
-/// Returned when a requested title, file or archive does not exist. The pages list no value for
-/// this, so the number is an **assumed placeholder**.
+/// Returned when a requested title, file or archive does not exist ("Object doesn't exist",
+/// documented on 3dbrew; also used for titles missing from the database).
 pub const NOT_FOUND: ResultCode = ResultCode(0xC880_4478);
+/// Archive id of the running title's save data.
+pub const ARCHIVE_SAVE_DATA: u32 = 0x0000_0004;
 /// Largest read served in one request.
 const MAX_READ: u32 = 64 << 20;
 
@@ -72,6 +88,11 @@ pub struct Fs {
     pub process_id: Option<u32>,
     /// Priority given to `SetPriority`.
     pub priority: Option<u32>,
+    /// The title's save data.
+    save: SharedSave,
+    /// Open archives: handle -> archive id.
+    archives: HashMap<u64, u32>,
+    next_archive: u64,
 }
 
 impl Fs {
@@ -168,6 +189,339 @@ impl Fs {
     }
 }
 
+/// Free bytes reported for the save archive (the real value depends on its format; this is a
+/// fixed, generous figure).
+const SAVE_FREE_BYTES: u64 = 0x0100_0000;
+
+/// Reads the path described by an (`type`, `size`, static descriptor, pointer) group.
+fn read_path(
+    ctx: &ServiceContext<'_>,
+    kind: u32,
+    size: u32,
+    desc: u32,
+    ptr: u32,
+) -> Option<String> {
+    if desc != (size << 14) | 2 || size > 0x1000 {
+        return None;
+    }
+    let bytes = ctx.mem.read_bytes(ptr, size as usize).ok()?;
+    match kind {
+        // ASCII
+        3 => Some(
+            bytes
+                .iter()
+                .take_while(|&&b| b != 0)
+                .map(|&b| b as char)
+                .collect(),
+        ),
+        // UTF-16
+        4 => {
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .take_while(|&u| u != 0)
+                .collect();
+            Some(String::from_utf16_lossy(&units))
+        }
+        // EMPTY
+        1 => Some(String::new()),
+        _ => None,
+    }
+}
+
+impl Fs {
+    fn archive_handle(&self, request: &IpcRequest, at: usize) -> Option<u64> {
+        let h =
+            u64::from(*request.normal.get(at)?) | (u64::from(*request.normal.get(at + 1)?) << 32);
+        self.archives.contains_key(&h).then_some(h)
+    }
+
+    /// The save-data commands. Returns `Ok(None)` when the command is not one of them or its
+    /// shape is unexpected (the caller reports it).
+    fn save_command(
+        &mut self,
+        request: &IpcRequest,
+        ctx: &mut ServiceContext<'_>,
+    ) -> Result<Option<IpcResponse>> {
+        let id = request.command_id;
+        let (n, t) = (&request.normal, &request.translate);
+        let result = |code: ResultCode| Some(IpcResponse::result(id, code));
+        let r2c = |r: std::result::Result<(), ResultCode>| match r {
+            Ok(()) => ResultCode::SUCCESS,
+            Err(c) => c,
+        };
+        Ok(match id {
+            // GetFormatInfo(archive id, path type, path size) -> total size, directories, files, duplicate
+            cmd::GET_FORMAT_INFO if n.len() == 3 && t.len() == 2 => {
+                if n[0] != ARCHIVE_SAVE_DATA {
+                    return Ok(result(savedata::INVALID_PATH));
+                }
+                let info = self.save.lock().map_err(poisoned)?.format_info();
+                match info {
+                    Some(f) => Some(IpcResponse::new(
+                        id,
+                        &[
+                            ResultCode::SUCCESS.0,
+                            0,
+                            f.directories,
+                            f.files,
+                            u32::from(f.duplicate),
+                        ],
+                        &[],
+                    )),
+                    None => result(savedata::NOT_FORMATTED),
+                }
+            }
+            // FormatSaveData(archive id, path type/size, block size, directories, files,
+            // directory buckets, file buckets, duplicate)
+            cmd::FORMAT_SAVE_DATA if n.len() == 9 && t.len() == 2 => {
+                if n[0] != ARCHIVE_SAVE_DATA || !matches!(n[3], 0x200 | 0x1000) {
+                    return Ok(result(savedata::INVALID_PATH));
+                }
+                ctx.log(
+                    Self::NAME,
+                    format!(
+                        "FormatSaveData block {:#x} dirs {} files {} buckets {}/{} duplicate {}",
+                        n[3],
+                        n[4],
+                        n[5],
+                        n[6],
+                        n[7],
+                        n[8] & 0xFF
+                    ),
+                );
+                self.save.lock().map_err(poisoned)?.format(FormatInfo {
+                    block_size: n[3],
+                    directories: n[4],
+                    files: n[5],
+                    duplicate: n[8] & 0xFF != 0,
+                });
+                result(ResultCode::SUCCESS)
+            }
+            // OpenArchive(archive id, path type, path size) -> archive handle (u64)
+            cmd::OPEN_ARCHIVE if n.len() == 3 && t.len() == 2 && n[0] == ARCHIVE_SAVE_DATA => {
+                if self.save.lock().map_err(poisoned)?.format_info().is_none() {
+                    return Ok(result(savedata::NOT_FORMATTED));
+                }
+                self.next_archive += 1;
+                let handle = self.next_archive;
+                self.archives.insert(handle, ARCHIVE_SAVE_DATA);
+                Some(IpcResponse::new(
+                    id,
+                    &[ResultCode::SUCCESS.0, handle as u32, (handle >> 32) as u32],
+                    &[],
+                ))
+            }
+            // OpenArchive of an archive that is not provided here: ExtSaveData (6), shared
+            // ExtSaveData (7), SystemSaveData (8), SDMC (9) and the BOSS ExtSaveData (0x12345678)
+            // do not exist in this environment.
+            cmd::OPEN_ARCHIVE
+                if n.len() == 3 && t.len() == 2 && matches!(n[0], 6 | 7 | 8 | 9 | 0x1234_5678) =>
+            {
+                ctx.log(
+                    Self::NAME,
+                    format!("OpenArchive {:#x}: not available", n[0]),
+                );
+                result(NOT_FOUND)
+            }
+            // CloseArchive(handle)
+            cmd::CLOSE_ARCHIVE if n.len() == 2 && t.is_empty() => {
+                match self.archive_handle(request, 0) {
+                    Some(h) => {
+                        self.archives.remove(&h);
+                        result(ResultCode::SUCCESS)
+                    }
+                    None => return Ok(None),
+                }
+            }
+            // ControlArchive(handle, action, in size, out size, buffers): commit and friends are
+            // accepted; there is no storage to flush.
+            cmd::CONTROL_ARCHIVE if n.len() == 5 && t.len() == 4 => {
+                match self.archive_handle(request, 0) {
+                    Some(_) => result(ResultCode::SUCCESS),
+                    None => return Ok(None),
+                }
+            }
+            // GetFreeBytes(handle) -> u64
+            cmd::GET_FREE_BYTES if n.len() == 2 => match self.archive_handle(request, 0) {
+                Some(_) => Some(IpcResponse::new(
+                    id,
+                    &[
+                        ResultCode::SUCCESS.0,
+                        SAVE_FREE_BYTES as u32,
+                        (SAVE_FREE_BYTES >> 32) as u32,
+                    ],
+                    &[],
+                )),
+                None => return Ok(None),
+            },
+            // CreateFile(transaction, handle, path type/size, attributes, file size u64)
+            cmd::CREATE_FILE if n.len() == 8 && t.len() == 2 => {
+                let (Some(_), Some(path)) = (
+                    self.archive_handle(request, 1),
+                    read_path(ctx, n[3], n[4], t[0], t[1]),
+                ) else {
+                    return Ok(None);
+                };
+                let size = u64::from(n[6]) | (u64::from(n[7]) << 32);
+                result(r2c(self
+                    .save
+                    .lock()
+                    .map_err(poisoned)?
+                    .create_file(&path, size)))
+            }
+            // CreateDirectory(transaction, handle, path type/size, attributes)
+            cmd::CREATE_DIRECTORY if n.len() == 6 && t.len() == 2 => {
+                let (Some(_), Some(path)) = (
+                    self.archive_handle(request, 1),
+                    read_path(ctx, n[3], n[4], t[0], t[1]),
+                ) else {
+                    return Ok(None);
+                };
+                result(r2c(self
+                    .save
+                    .lock()
+                    .map_err(poisoned)?
+                    .create_directory(&path)))
+            }
+            // DeleteFile / DeleteDirectory[Recursively](transaction, handle, path type/size)
+            cmd::DELETE_FILE | cmd::DELETE_DIRECTORY | cmd::DELETE_DIRECTORY_RECURSIVELY
+                if n.len() == 5 && t.len() == 2 =>
+            {
+                let (Some(_), Some(path)) = (
+                    self.archive_handle(request, 1),
+                    read_path(ctx, n[3], n[4], t[0], t[1]),
+                ) else {
+                    return Ok(None);
+                };
+                let mut save = self.save.lock().map_err(poisoned)?;
+                result(r2c(match id {
+                    cmd::DELETE_FILE => save.delete_file(&path),
+                    cmd::DELETE_DIRECTORY => save.delete_directory(&path, false),
+                    _ => save.delete_directory(&path, true),
+                }))
+            }
+            // OpenFile(transaction, handle, path type/size, flags, attributes) -> file session
+            cmd::OPEN_FILE if n.len() == 7 && t.len() == 2 => {
+                let (Some(_), Some(path)) = (
+                    self.archive_handle(request, 1),
+                    read_path(ctx, n[3], n[4], t[0], t[1]),
+                ) else {
+                    return Ok(None);
+                };
+                let flags = n[5];
+                let mut save = self.save.lock().map_err(poisoned)?;
+                if !save.has_file(&path) {
+                    // Bit 2 is "create": the file is created empty.
+                    if flags & 4 == 0 {
+                        return Ok(result(savedata::NOT_FOUND));
+                    }
+                    if let Err(c) = save.create_file(&path, 0) {
+                        return Ok(result(c));
+                    }
+                }
+                drop(save);
+                let handle = ctx.open_session(Box::new(SaveFile {
+                    storage: self.save.clone(),
+                    path,
+                }));
+                Some(IpcResponse::new(
+                    id,
+                    &[ResultCode::SUCCESS.0],
+                    &[0x10, handle],
+                ))
+            }
+            _ => None,
+        })
+    }
+}
+
+fn poisoned<T>(_: std::sync::PoisonError<T>) -> kitsune_errors::KitsuneError {
+    kitsune_errors::KitsuneError::new(
+        kitsune_errors::ErrorKind::InvalidMemoryAccess,
+        "save storage lock poisoned",
+    )
+}
+
+/// An open file in the save archive.
+struct SaveFile {
+    storage: SharedSave,
+    path: String,
+}
+
+impl HleService for SaveFile {
+    fn name(&self) -> &str {
+        "fs:file"
+    }
+
+    fn dispatch(
+        &mut self,
+        request: &IpcRequest,
+        ctx: &mut ServiceContext<'_>,
+    ) -> Result<IpcResponse> {
+        let (n, t) = (&request.normal, &request.translate);
+        let id = request.command_id;
+        let mut save = self.storage.lock().map_err(poisoned)?;
+        let code = |r: std::result::Result<(), ResultCode>| match r {
+            Ok(()) => ResultCode::SUCCESS,
+            Err(c) => c,
+        };
+        Ok(match id {
+            // GetSize() -> u64
+            file_cmd::GET_SIZE if n.is_empty() => match save.size(&self.path) {
+                Some(s) => IpcResponse::new(id, &[0, s as u32, (s >> 32) as u32], &[]),
+                None => IpcResponse::result(id, savedata::NOT_FOUND),
+            },
+            // SetSize(size u64)
+            0x0805 if n.len() == 2 => IpcResponse::result(
+                id,
+                code(save.set_size(&self.path, u64::from(n[0]) | (u64::from(n[1]) << 32))),
+            ),
+            // Read(offset u64, size) with a write-only mapped buffer -> bytes read
+            file_cmd::READ if n.len() == 3 && t.len() == 2 => {
+                let offset = u64::from(n[0]) | (u64::from(n[1]) << 32);
+                let want = n[2];
+                if t[0] != (want << 4) | 0xC || want > MAX_READ {
+                    drop(save);
+                    return Ok(ctx.unsupported_command("fs:file", request));
+                }
+                match save.read(&self.path, offset, want as usize) {
+                    Ok(data) => {
+                        ctx.mem.write_bytes(t[1], &data)?;
+                        IpcResponse::new(id, &[0, data.len() as u32], &[t[0], t[1]])
+                    }
+                    Err(c) => IpcResponse::result(id, c),
+                }
+            }
+            // Write(offset u64, size, write option) with a read-only mapped buffer -> bytes written
+            0x0803 if n.len() == 4 && t.len() == 2 => {
+                let offset = u64::from(n[0]) | (u64::from(n[1]) << 32);
+                let size = n[2];
+                if t[0] != (size << 4) | 0xA || size > MAX_READ {
+                    drop(save);
+                    return Ok(ctx.unsupported_command("fs:file", request));
+                }
+                let data = ctx.mem.read_bytes(t[1], size as usize)?;
+                match save.write(&self.path, offset, &data) {
+                    Ok(()) => IpcResponse::new(id, &[0, size], &[t[0], t[1]]),
+                    Err(c) => IpcResponse::result(id, c),
+                }
+            }
+            // Close(), Flush(), SetPriority(priority)
+            file_cmd::CLOSE | 0x0809 if n.is_empty() => {
+                IpcResponse::result(id, ResultCode::SUCCESS)
+            }
+            file_cmd::SET_PRIORITY if n.len() == 1 => IpcResponse::result(id, ResultCode::SUCCESS),
+            _ => {
+                drop(save);
+                ctx.unsupported_command("fs:file", request)
+            }
+        })
+    }
+}
+
 impl HleService for Fs {
     fn name(&self) -> &str {
         Self::NAME
@@ -205,7 +559,10 @@ impl HleService for Fs {
             {
                 self.open_file_directly(request, ctx)?
             }
-            _ => ctx.unsupported_command(Self::NAME, request),
+            _ => match self.save_command(request, ctx)? {
+                Some(reply) => reply,
+                None => ctx.unsupported_command(Self::NAME, request),
+            },
         })
     }
 }

@@ -14,6 +14,8 @@ pub mod gsp;
 pub mod hid;
 pub mod ndm;
 pub mod ptm;
+pub mod ro;
+pub mod savedata;
 
 pub use apt::Apt;
 pub use cfg::Cfg;
@@ -23,6 +25,7 @@ pub use gsp::Gsp;
 pub use hid::Hid;
 pub use ndm::Ndm;
 pub use ptm::Ptm;
+pub use ro::Ro;
 
 use kitsune_kernel::Kernel;
 
@@ -42,6 +45,7 @@ pub fn register_all(kernel: &mut Kernel, rom: Option<RomImage>, shared_font: Opt
     kernel.register_service(Box::new(Hid::new()));
     kernel.register_service(Box::new(Gsp::new()));
     kernel.register_service(Box::new(Dsp::new()));
+    kernel.register_service(Box::new(Ro::new()));
 }
 
 /// Shared harness for service unit tests: a handle table, diagnostics, and an address space with
