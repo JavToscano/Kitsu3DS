@@ -865,7 +865,7 @@ impl Pica {
         if self.trace {
             let r = &self.regs;
             let msg = format!(
-                "draw #{} {} verts mode {} gs {} indexed {} target {}x{} fmt {} regs {:#x} {:#x} {:#x} {:#x} {:#x} vp {:#x}/{:#x} off {:#x} scissor {:#x} {:#x} {:#x} cull {} depth {:#x} units {:?} blend {:#x}/{:#x}",
+                "draw #{} {} verts mode {} gs {} indexed {} target {}x{} fmt {} regs {:#x} {:#x} {:#x} {:#x} {:#x} vp {:#x}/{:#x} off {:#x} scissor {:#x} {:#x} {:#x} cull {} depth {:#x} units {:?} blend {:#x}/{:#x} tex {:#x} {:#x} {:#x}",
                 self.stats.draws,
                 indices.len(),
                 mode,
@@ -892,7 +892,10 @@ impl Pica {
                     .map(|u| u.as_ref().map(|u| (u.0.width, u.0.height, u.0.format)))
                     .collect::<Vec<_>>(),
                 r[0x100],
-                r[0x101]
+                r[0x101],
+                r[0x85] << 3,
+                r[0x91] << 3,
+                r[0x99] << 3
             );
             self.note(msg);
         }

@@ -184,6 +184,9 @@ impl Gsp {
         {
             ctx.log(Self::NAME, format!("render target write-back failed: {e}"));
         }
+        if std::env::var_os("KITSUNE_GX_TRACE").is_some() {
+            eprintln!("gx {:x?}", w);
+        }
         let result = match w[0] as u8 {
             0 => transfer::dma(ctx.mem, w[1], w[2], w[3]),
             2 => {
