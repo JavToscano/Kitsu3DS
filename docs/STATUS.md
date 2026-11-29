@@ -85,16 +85,30 @@ Lo observado:
   (que llama a `0x39b818`); es decir, la escena de la intro la monta `DllSequence`, no el código
   propio de `DllSangoIntro`.
 - `DllSangoIntro` no tiene ningún `str` directo a `[objeto+0x144]`/`[objeto+0x148]`; el registro
-  debe hacerse llamando a una API del módulo principal o de `DllSequence`. En `DllSequence` hay
-  un candidato claro: la función `0x6f45ac` guarda `[r4+0x2c]` en `[r1+0x144]` y pone el byte
-  `[r1+0x148]` a `1` (`0x6f45ec` y `0x6f4604`), que es justo la forma de "registrar callback".
-  Hay además dos rutas de reinicio que ponen `+0x144 = -1` y `+0x148 = 0` (`0x6f8e4c`/`0x706f1c`).
+  debe hacerse llamando a una API del módulo principal o de `DllSequence`. En `DllSequence` la
+  función `0x6f45ac` guarda `[r4+0x2c]` en `[r1+0x144]` y pone el byte `[r1+0x148]` a `1`
+  (`0x6f45ec` y `0x6f4604`), con la particularidad de que solo lo hace si `[r1+0x144]` es
+  negativo (sentinela `-1`). Hay dos rutas de reinicio que ponen `-1`/`0` (`0x6f8e4c`/`0x706f1c`).
+  Pero `0x6f45ac` aparece como puntero en una tabla de `DllSequence` (`0x70a920`), es decir, es un
+  método virtual de una clase interna de `DllSequence`, no el setter de la clase de los dos
+  objetos globales. Queda como candidato débil, no confirmado.
+- La clase de los dos objetos globales es del módulo principal: vtable `0x005e0f9c` (64 métodos en
+  la ventana volcada). Sus slots `+0x44`/`+0x4c` son `0x4ccb58`/`0x4cde60`, como ya constaba.
+  Ninguno de sus métodos virtuales escribe `+0x144`/`+0x148`; el `str` a esos campos lo hacen
+  funciones de escena no virtuales del módulo principal (p. ej. `0x10b444`, `0x10be6c`,
+  `0x114fa8`, `0x11c564` en `.text`), así que el adjunto del callback se hace desde el montaje de
+  la escena, no desde un método del objeto.
+- `DllSequence` y `DllSangoIntro` exportan **la misma interfaz** (`nnroControlObject_` y
+  `SetIsCallDraw`): son módulos pares, no padre/hijo. Las llamadas entre CROs pasan por
+  trampolines `ldr pc,[pc,#4]` (confirmado: el `bl` de `0x6f9b8c` salta al trampolín `0x6f3470`,
+  que carga `0x0048225c`), por eso escanear `bl` sobre el `.cro` en bruto no sirve.
 - Con `--cover` (granularidad normal) sobre los fotogramas 3150–3350, que incluyen la
   construcción de la escena: el código de `DllSangoIntro` se ejecuta mucho (2791 direcciones,
   ~10 700 instrucciones) y su `nnroControlObject_` (`0x71ef74`) se ejecuta; `SetIsCallDraw`
   (`0x71ee5c`) no. En esa ventana la ruta de reinicio `0x6f8e4c` sí se ejecuta (2 veces) y el
-  candidato de registro `0x6f45ac` **no**. Con `--watch`/`--trace-pc` tampoco se vio ninguna
-  escritura a los campos tras el fotograma 3244.
+  candidato `0x6f45ac` **no**. Una ventana tardía (4700–5000, ya con el diálogo) tampoco lo
+  ejecuta. Con `--watch`/`--trace-pc` tampoco se vio ninguna escritura a los campos tras el
+  fotograma 3244.
 - Aviso de herramienta: `--watch` y `--trace-pc` hacen que el kernel ejecute de una en una
   instrucción (`sched.rs`: `chunk = 1`), lo que puede cambiar el orden de conmutación de hilos y
   por tanto qué código se ejecuta. `--cover` corre a granularidad normal y es el modo fiable para
@@ -108,12 +122,14 @@ Lo observado:
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: identificar quién llama a `0x6f45ac` (y a la ruta de reinicio
-`0x6f8e4c`/`0x706f1c`) y por qué la primera no se invoca en el montaje de la intro. Como las
-ramas internas de un CRO se recolocan, el escaneo estático de `bl` sobre el `.cro` no es fiable;
-conviene usar `--cover` a granularidad normal sobre ventanas más tardías (p. ej. 4700–4900, cuando
-ya se ve el diálogo) para localizar el punto exacto en que debería registrarse el callback, y
-comparar con una escena que sí dibuje.
+Siguiente paso propuesto: el registro tiene que hacerlo una función de escena del módulo
+principal que escriba `[objeto+0x144]`/`[objeto+0x148]` (varias en `.text`: `0x10b444`, `0x10be6c`,
+`0x114fa8`, `0x11c564`, ...). Hay que averiguar cuál corresponde a esta clase y por qué no se
+invoca al montar la intro. Seguir con `--cover` a granularidad normal (no `--watch`/`--trace-pc`)
+no basta para ver ramas ni llamadores: el siguiente salto práctico es añadir al emulador una
+traza de llamadas/reinicios de bajo coste (pc, `lr` y pila de retorno) a granularidad normal, o un
+punto de ruptura sobre un `pc` con registro de llamadores, para localizar el punto exacto en que
+debería adjuntarse el callback y compararlo con una escena que sí dibuje.
 
 ## Otros problemas conocidos
 
