@@ -211,14 +211,20 @@ Lo observado:
   `0x1F300000` y `--watch-read` no ve **ninguna** lectura de las texturas del bosque
   (`0x1F17E000`, `0x1F22F000`, `0x1F255000`), aunque esos bytes existen en VRAM. Es decir, la
   composición que produce el buffer final y que muestrea el bosque no ocurre en nuestro emulador.
+- **Pista GSP/PICA (2026-11-29).** Nuestro GSP trata los comandos GX `0x01` (lista), `0x02`
+  (fill), `0x03` (transferencia) y `0x04` (texture copy); el `0x05`, que aparece 149 veces y va
+  emparejado 1:1 con un `0x01` de la misma dirección/tamaño, se **ignora** (`_ => Ok(())`). No hay
+  fallos de GX ni de PICA en la ejecución. La lista grande de escena (`0x1651abf0`) se ejecuta sin
+  error pero no referencia las texturas del bosque, que siguen sin muestrearse.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: comparar la **descripción de framebuffer** que el juego pasa al GSP
-(`SetBufferSwap`; `left`/stride/formato leídos por `capture_screen` en `gsp.rs`) entre Azahar y
-nosotros en la escena, y averiguar qué escribe `0x1F300000` en Azahar (dibujo de GPU o
-display-transfer). Si la descripción coincide, el fallo está en la composición que muestrea las
-texturas del bosque y escribe ese buffer; si no, en la ruta GSP/SetBufferSwap.
+Siguiente paso propuesto: comparar una **lista de comandos concreta** entre Azahar y nosotros en el
+mismo fotograma (leer la misma dirección de invitado con el RPC de Azahar y con `--dump-bytes` o
+`KITSUNE_LIST_DUMP`) para decidir si el juego construye el dibujo del bosque y es la GPU la que no
+lo interpreta, o si el juego no lo construye. En paralelo, verificar en documentación pública qué es
+el comando GX `0x05` que ignoramos (va emparejado con el `0x01` de la misma lista) y si su omisión
+cambia la cola de dibujo.
 
 ## Otros problemas conocidos
 
