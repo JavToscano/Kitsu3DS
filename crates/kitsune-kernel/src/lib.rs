@@ -116,6 +116,8 @@ pub enum KernelEvent {
     },
     /// A guest write to a watched address (see `AddressSpace::watch`).
     Watch {
+        /// Virtual tick after the watched access.
+        tick: u64,
         /// Thread that wrote.
         thread: u32,
         /// Program counter of the writing instruction.

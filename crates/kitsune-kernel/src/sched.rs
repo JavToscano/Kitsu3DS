@@ -514,6 +514,7 @@ impl Kernel {
                             })
                             .collect();
                         self.record(KernelEvent::Watch {
+                            tick: self.ticks,
                             thread,
                             pc: pc_before,
                             lr: cpu.regs[14],

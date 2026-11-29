@@ -46,16 +46,24 @@ Lo observado:
   `[objeto+0xe4]`; el slot `+0x4c` llama a `0x4cde60` y devuelve el bit 0 del mismo campo. Solo
   dos objetos persistentes (`0x082859f8` y `0x0828708c`) tienen ambos bits activados. La máscara
   por bucket que sigue solo los admite en el bucket 0; el bucket 2 se llena por una ruta
-  independiente. Por tanto, los seis buckets vacíos son coherentes con los flags actuales de
-  los objetos: falta averiguar por qué los objetos de la escena no activan el bit 0 o 1 que les
-  corresponde. Esto es deducción a partir de desensamblado y trazas, sin símbolos;
-  **no confirmado**.
+  independiente. Los objetos dinámicos que parecían candidatos se crean entre los fotogramas
+  2580 y 2640 desde `DllLangSelect` y se desactivan deliberadamente; no pertenecen a Birch.
+- `DllSangoIntro` sí se carga y ejecuta su actualización cada dos fotogramas. Activa los dos
+  objetos persistentes anteriores en el fotograma 2650 y estos producen las cinco entradas del
+  bucket 0. Sin embargo, sus dos cabezas de callbacks (`objeto+0x144` y `objeto+0x148`) se
+  inicializan a cero en los fotogramas 2542/2544 y nunca reciben otra escritura. En
+  `0x39b338`, las cinco entradas encuentran ambas listas vacías, así que configuran estado pero
+  no tienen ningún callback de escena que emita dibujos. Forzar el bit de activación de todos
+  los demás render paths no cambia la imagen. La primera acción ausente confirmada es, por
+  tanto, el registro de callbacks internos de la escena, no la activación de sus render paths.
+  Esto es deducción a partir de desensamblado y trazas, sin símbolos; **no confirmado**.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: vigilar las escrituras a `[objeto+0xe4]` durante la creación y
-activación de la escena, empezando por los objetos dinámicos que mantienen el valor `2`, para
-encontrar qué inicialización debería activar el bit 0 y qué dependencia HLE impide que ocurra.
+Siguiente paso propuesto: seguir la inicialización única de `DllSangoIntro` hasta las llamadas
+que deberían insertar nodos en `0x08285b3c/0x08285b40` y `0x082871d0/0x082871d4`, y localizar
+el primer retorno nulo o branch omitido que impide ese registro. Después se podrá asociar esa
+condición con una carga de recurso, servicio HLE o semántica de CPU concreta.
 
 ## Otros problemas conocidos
 
@@ -71,9 +79,10 @@ encontrar qué inicialización debería activar el bit 0 y qué dependencia HLE 
 
 `boot` (en `crates/kitsune-hle/examples/boot.rs`): `--frames`, `--screens`, `--snap`,
 `--press`, `--touch`, `--trace-svcs`, `--profile`, `--cover desde:fotogramas:archivo`,
-`--watch` (con `lr` y pila), `--watch-from`, `--trace-pc`, `--trace-pc-from`,
+`--watch` (con fotograma, tick, `lr` y pila), `--watch-from`, `--trace-pc`, `--trace-pc-from`,
+`--or-u32-at fotograma:dirección:máscara`,
 `--dump-bytes dirección longitud archivo`, `--find`, `--peek`. El ejemplo `disasm` de
-`kitsune-arm` decodifica un intervalo de `.text` con operandos.
+`kitsune-arm` decodifica un intervalo de `.text` o una imagen raw relocada con operandos.
 Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRACE`,
 `KITSUNE_LIST_TRACE`, `KITSUNE_LIST_DUMP=<dirección>`, `KITSUNE_NO_GPU`, `KITSUNE_FS_TRACE`,
 `KITSUNE_RO_IMPORTS`.

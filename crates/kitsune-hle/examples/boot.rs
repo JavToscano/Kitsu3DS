@@ -67,6 +67,23 @@ fn main() {
         .position(|arg| arg == "--watch-from")
         .and_then(|i| args.get(i + 1))
         .and_then(|value| value.parse::<u64>().ok());
+    // `--or-u32-at <frame>:<hex address>:<hex mask>` changes guest state at a precise frame.
+    let mut timed_ors: Vec<(u64, u32, u32)> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| *arg == "--or-u32-at")
+        .filter_map(|(i, _)| args.get(i + 1))
+        .map(|spec| {
+            let parts: Vec<&str> = spec.split(':').collect();
+            assert_eq!(parts.len(), 3, "expected frame:address:mask");
+            (
+                parts[0].parse().expect("frame"),
+                u32::from_str_radix(parts[1].trim_start_matches("0x"), 16).expect("address"),
+                u32::from_str_radix(parts[2].trim_start_matches("0x"), 16).expect("mask"),
+            )
+        })
+        .collect();
+    timed_ors.sort_unstable();
     if watch_from.is_none() {
         for &address in &watched_addresses {
             memory.watch(address);
@@ -197,6 +214,30 @@ fn main() {
             }
             outcome => preliminary_outcome = Some(outcome),
         }
+    }
+    if preliminary_outcome.is_none() && !timed_ors.is_empty() {
+        assert!(
+            watch_from.is_none(),
+            "timed writes cannot follow --watch-from"
+        );
+        let final_limit = kernel.tick_limit;
+        for (frame, address, mask) in timed_ors {
+            kernel.tick_limit = Some(frame * kitsune_hle::gsp::TICKS_PER_FRAME);
+            match kernel.run(&mut memory, max_steps) {
+                Ok(RunOutcome::TickLimit) => {
+                    let old = Memory::read_u32(&memory, address).expect("timed OR read");
+                    Memory::write_u32(&mut memory, address, old | mask).expect("timed OR write");
+                    println!(
+                        "timed OR: frame {frame} address {address:#010x} {old:#010x} | {mask:#010x}"
+                    );
+                }
+                outcome => {
+                    preliminary_outcome = Some(outcome);
+                    break;
+                }
+            }
+        }
+        kernel.tick_limit = final_limit;
     }
     // `--profile` runs in short slices and prints where thread 1 was found (a sampling profiler).
     let mut profile: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
@@ -494,6 +535,7 @@ fn main() {
             KernelEvent::DebugString(s) => println!("  debug: {s}"),
             KernelEvent::Svc { number, args } => println!("  svc {number:#04x} {args:x?}"),
             KernelEvent::Watch {
+                tick,
                 thread,
                 pc,
                 lr,
@@ -501,11 +543,14 @@ fn main() {
                 watched,
                 bytes,
             } => {
+                let frame = tick / kitsune_hle::gsp::TICKS_PER_FRAME;
                 if bytes.is_empty() {
-                    println!("  watch {watched:#010x}: thread {thread} pc={pc:#010x} read");
+                    println!(
+                        "  watch {watched:#010x}: frame {frame} tick {tick} thread {thread} pc={pc:#010x} read"
+                    );
                 } else {
                     println!(
-                        "  watch {watched:#010x}: thread {thread} pc={pc:#010x} wrote {bytes:02x?} lr={lr:#x} stack={:x?}",
+                        "  watch {watched:#010x}: frame {frame} tick {tick} thread {thread} pc={pc:#010x} wrote {bytes:02x?} lr={lr:#x} stack={:x?}",
                         stack
                     )
                 }
