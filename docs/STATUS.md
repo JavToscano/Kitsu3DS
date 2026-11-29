@@ -154,18 +154,27 @@ Lo observado:
   contiene un array de 12 punteros (`0x08225e1c`, `0x08225ecc`, …) que parecen los nodos de dibujo
   reales. La lista **no está vacía en general**: existe y se adjunta a esos cuatro nodos.
 - Forzar `+0x144 = 0x08226d20` y `+0x148 = 0x08226d68` en los dos globales con
-  `--or-u32-at 3400` **no** hace aparecer a Birch: la pantalla sigue negra con el diálogo. Así que
-  la hipótesis de que "a los globales les falta el callback" no explica el síntoma por sí sola; los
-  globales probablemente no son los nodos de contenido de Birch.
+  `--or-u32-at 3400` **hace que el pase sí se ejecute**: con `--cover` sobre 3500–3600, `0x4f1ba4`
+  y `0x4f20e4` corren 250 veces cada uno (cada fotograma). Pero la pantalla sigue negra: ese pase,
+  por tanto, es composición (lee el buffer fuera de pantalla vacío), no el contenido de Birch. El
+  `+0x144` de los globales está vacío porque nadie les registra el pase de *contenido*, y la lista
+  compartida de los cuatro nodos es la de composición.
+- Los cuatro nodos con `+0x38 = 1` **no** son los que se dibujan cada fotograma: `--watch-read`
+  sobre sus `+0x144` da **una sola lectura** (en el montaje, fotogramas 3262/3268) y ninguna más
+  hasta el 5100. En cambio el `+0x144` de los globales se lee 3500 veces (cada fotograma) y el pase
+  `0x39b338` los despacha; los métodos de pase de los cuatro (`0x4f1ba4`, `0x4f20e4`) no se
+  ejecutan en 4700–5000. Es decir, los globales **sí** son los nodos de escena por fotograma, y
+  siguen sin callbacks, pero la lista compartida de los cuatro no es el contenido de Birch.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: dejar de asumir que los dos globales son el contenido de Birch e
-identificar qué nodos escriben en el buffer fuera de pantalla `0x180fd000`. La lista de 12 punteros
-en `0x08225e1c` y los cuatro nodos con `+0x38 = 1` son los candidatos; hay que ver cuál de sus
-callbacks emite dibujos hacia `0x180fd000` (`--watch`/`--watch-read` sobre el buffer y sobre
-`GX`/`KITSUNE_GX_TRACE`) y si alguno queda sin ejecutar. Después se podrá volver a la pregunta de
-por qué ese nodo no dibuja.
+Siguiente paso propuesto: identificar el pase de **contenido** que debe escribir en el buffer fuera
+de pantalla `0x180fd000` y quién debería registrarlo en los globales. Para acotar, volcar los 12
+punteros de `0x08225e1c` y sus métodos de dibujo (`[elemento+0x10c]`) para ver si son contenido de
+escena o las pasadas de composición; y con `KITSUNE_GX_TRACE`/un contador por destino comprobar si
+algún pase llega a dibujar en `0x180fd000` en ejecución normal. El registro del pase de contenido
+debería salir del montaje del módulo (`DllSangoIntro`), cuya actualización ya sabemos que corre
+cada 2 fotogramas.
 
 ## Otros problemas conocidos
 
