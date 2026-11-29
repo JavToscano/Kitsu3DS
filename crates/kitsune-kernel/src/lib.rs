@@ -159,6 +159,8 @@ pub struct Kernel {
     pub events: Vec<KernelEvent>,
     /// Record every SVC as a [`KernelEvent::Svc`].
     pub trace_svcs: bool,
+    /// Only trace supervisor calls once virtual time has reached this tick.
+    pub trace_from_tick: u64,
     /// Instructions a thread may run before equal-priority threads get a turn.
     pub quantum: u64,
     /// Stop [`Kernel::run`] once virtual time reaches this tick (useful because idle time is
@@ -190,6 +192,7 @@ impl Kernel {
             config,
             events: Vec::new(),
             trace_svcs: false,
+            trace_from_tick: 0,
             quantum: 100_000,
             tick_limit: None,
             decode_cache: None,

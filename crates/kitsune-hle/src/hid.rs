@@ -99,9 +99,19 @@ pub mod button {
 pub struct InputScript {
     /// The presses.
     pub presses: Vec<(u64, u64, u32)>,
+    /// Touch-screen taps.
+    pub touches: Vec<TouchPress>,
 }
 
 impl InputScript {
+    /// The touch held during `frame`, if any.
+    pub fn touch(&self, frame: u64) -> Option<(u16, u16)> {
+        self.touches
+            .iter()
+            .find(|(start, len, _, _)| frame >= *start && frame < start + len)
+            .map(|&(_, _, x, y)| (x, y))
+    }
+
     /// Buttons held during `frame`.
     pub fn held(&self, frame: u64) -> u32 {
         self.presses
@@ -110,6 +120,9 @@ impl InputScript {
             .fold(0, |m, (_, _, b)| m | b)
     }
 }
+
+/// A scripted touch: `(first frame, number of frames, x, y)` in bottom-screen pixels.
+pub type TouchPress = (u64, u64, u16, u16);
 
 /// Shared handle to an [`InputScript`].
 pub type SharedInput = Arc<Mutex<InputScript>>;
@@ -121,6 +134,7 @@ pub struct Hid {
     next_update: u64,
     last_pad: u32,
     index: u32,
+    touch_index: u32,
     started: bool,
     handles: Option<IpcHandles>,
     /// Whether the accelerometer is enabled.
@@ -202,6 +216,22 @@ impl HleService for Hid {
                 .kernel_write(entry + i as u32 * 4, &v.to_le_bytes())?;
         }
         self.last_pad = pad;
+        // Touch section (0xA8): header like the pad's, then the raw entry and eight entries.
+        let touch = self
+            .input
+            .as_ref()
+            .and_then(|i| i.lock().ok().and_then(|s| s.touch(frame)));
+        let t = base + 0xA8;
+        self.touch_index = (self.touch_index + 1) % 8;
+        ctx.mem
+            .kernel_write(t + 0x10, &self.touch_index.to_le_bytes())?;
+        let (x, y, valid) = touch.map_or((0, 0, 0u32), |(x, y)| (x, y, 1));
+        let mut entry = [0u8; 8];
+        entry[0..2].copy_from_slice(&x.to_le_bytes());
+        entry[2..4].copy_from_slice(&y.to_le_bytes());
+        entry[4..8].copy_from_slice(&valid.to_le_bytes());
+        ctx.mem
+            .kernel_write(t + 0x20 + self.touch_index * 8, &entry)?;
         ctx.signal_event(h.events[0]);
         ctx.signal_event(h.events[1]);
         Ok(())

@@ -67,6 +67,14 @@ fn main() {
     }
     kernel.tick_limit = Some(frames * kitsune_hle::gsp::TICKS_PER_FRAME);
     kernel.trace_svcs = args.iter().any(|a| a == "--trace-svcs");
+    // `--trace-from <frame>` limits `--trace-svcs` to the time after that frame.
+    kernel.trace_from_tick = args
+        .iter()
+        .position(|a| a == "--trace-from")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        * kitsune_hle::gsp::TICKS_PER_FRAME;
     // Optional: the system shared font image from your own console, `--shared-font <file>`.
     let mut shared_font = args
         .iter()
@@ -108,6 +116,25 @@ fn main() {
             kitsune_hle::hid::button::from_name(name).expect("button name"),
         ));
     }
+    // `--touch <x>,<y>@<first frame>[:<frames>]` taps the bottom screen.
+    for spec in args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--touch")
+        .filter_map(|(i, _)| args.get(i + 1))
+    {
+        let (xy, when) = spec
+            .split_once('@')
+            .expect("--touch <x>,<y>@<frame>[:<frames>]");
+        let (x, y) = xy.split_once(',').expect("x,y");
+        let (start, len) = when.split_once(':').unwrap_or((when, "6"));
+        script.touches.push((
+            start.parse().expect("frame number"),
+            len.parse().expect("frame count"),
+            x.parse().expect("x"),
+            y.parse().expect("y"),
+        ));
+    }
     let input = std::sync::Arc::new(std::sync::Mutex::new(script));
     kitsune_hle::register_all_with_io(
         &mut kernel,
@@ -131,7 +158,12 @@ fn main() {
         loop {
             let slice = left.min(1009);
             let r = kernel.run(&mut memory, slice);
-            if let Some(t) = kernel.threads.first() {
+            // Sample every runnable thread (a blocked thread's pc says nothing about what runs).
+            for t in kernel
+                .threads
+                .iter()
+                .filter(|t| t.state == ThreadState::Ready)
+            {
                 *profile.entry(t.cpu.regs[15] & !0x3F).or_default() += 1;
             }
             left -= slice;
@@ -199,7 +231,7 @@ fn main() {
     {
         println!("screens captured {} time(s)", sink.captures);
         println!("gpu: {:?}", sink.gpu);
-        for n in sink.gpu_notes.iter().rev().take(30).rev() {
+        for n in sink.gpu_notes.iter().rev().take(80).rev() {
             println!("  gpu note: {n}");
         }
         for (name, img) in [("top", &sink.top), ("bottom", &sink.bottom)] {

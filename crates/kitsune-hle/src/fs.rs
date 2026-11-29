@@ -759,6 +759,15 @@ impl HleService for RomFsFile {
         ctx: &mut ServiceContext<'_>,
     ) -> Result<IpcResponse> {
         let size = self.image.size;
+        if std::env::var_os("KITSUNE_FS_TRACE").is_some() {
+            ctx.log(
+                "fs:file",
+                format!(
+                    "romfs cmd {:#06x} normal {:x?} translate {:x?}",
+                    request.command_id, request.normal, request.translate
+                ),
+            );
+        }
         Ok(match request.command_id {
             // GetSize() -> u64
             file_cmd::GET_SIZE if request.normal.is_empty() => IpcResponse::new(

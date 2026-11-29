@@ -60,7 +60,7 @@ impl Kernel {
         mem: &mut AddressSpace,
     ) -> Result<SvcOutcome> {
         self.ticks += 1_000; // fixed SVC cost on the virtual clock
-        if self.trace_svcs {
+        if self.trace_svcs && self.ticks >= self.trace_from_tick {
             let args = [cpu.regs[0], cpu.regs[1], cpu.regs[2], cpu.regs[3]];
             self.record(KernelEvent::Svc { number, args });
         }
