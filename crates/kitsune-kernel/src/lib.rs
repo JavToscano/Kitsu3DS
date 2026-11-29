@@ -142,6 +142,8 @@ pub enum KernelEvent {
         pc: u32,
         /// General-purpose registers on entry to the instruction.
         regs: [u32; 16],
+        /// The first words at the stack pointer, to read return addresses from.
+        stack: Vec<u32>,
     },
     /// The scheduler switched threads.
     ThreadSwitch {

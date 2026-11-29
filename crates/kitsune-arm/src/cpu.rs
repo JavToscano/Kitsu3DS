@@ -81,7 +81,7 @@ pub struct DecodeCache {
 }
 
 /// A traced program counter that executed, with the CPU state on entry.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TraceHit {
     /// The traced program counter.
     pub pc: u32,
@@ -91,6 +91,8 @@ pub struct TraceHit {
     pub sp: u32,
     /// General-purpose registers on entry.
     pub regs: [u32; 16],
+    /// The first words at the stack pointer, to read return addresses from.
+    pub stack: Vec<u32>,
 }
 
 const DECODE_CACHE: usize = 1 << 14;
@@ -279,11 +281,16 @@ impl Cpu {
     ) -> Result<StepEvent> {
         let pc = self.regs[15];
         if !cache.trace_pcs.is_empty() && cache.trace_pcs.contains(&pc) {
+            let sp = self.regs[13];
+            let stack = (0..96u32)
+                .map(|i| mem.read_u32(sp.wrapping_add(i * 4)).unwrap_or(0))
+                .collect();
             cache.trace_hits.push(TraceHit {
                 pc,
                 lr: self.regs[14],
-                sp: self.regs[13],
+                sp,
                 regs: self.regs,
+                stack,
             });
         }
         mem.note_cpu_state(pc, self.regs[14], self.regs[13]);

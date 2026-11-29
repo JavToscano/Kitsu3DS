@@ -556,8 +556,15 @@ fn main() {
                     )
                 }
             }
-            KernelEvent::TracePc { thread, pc, regs } => {
-                println!("  trace-pc: thread {thread} pc={pc:#010x} regs={regs:x?}")
+            KernelEvent::TracePc {
+                thread,
+                pc,
+                regs,
+                stack,
+            } => {
+                println!(
+                    "  trace-pc: thread {thread} pc={pc:#010x} regs={regs:x?} stack={stack:x?}"
+                )
             }
             KernelEvent::ServiceLog { service, message } => println!("  [{service}] {message}"),
             KernelEvent::ThreadSwitch { from, to } => println!("  switch {from} -> {to}"),

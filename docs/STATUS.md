@@ -143,16 +143,29 @@ Lo observado:
   diálogo ya visible: `0x082859f8+0x144` y `0x0828708c+0x144` valen `0`, igual que `+0x148`. Los
   dos objetos comparten vtable `0x005e0f9c` y `+0x140 = 0x082258a4` (dos instancias de la misma
   clase) pero difieren en `+0x13c`. Confirma que en el momento de dibujar el registro sigue vacío.
+- **Corrección importante (2026-11-29)**: el registro de callbacks sí existe; lo que ocurre es
+  que los descriptores de los dos globales no lo piden. `DllSequence` construye cada nodo desde un
+  descriptor y en `0x6f9c2c` solo llama al "attach" (`0x38c6f4`, que escribe `+0x144`/`+0x148`) si
+  `[descriptor+0x38] != 0`. Los descriptores de los globales (`0x08265470` y `0x08265694`) tienen
+  `+0x38 = 0`; cuatro nodos de la misma clase (`0x08291cf4`, `0x08297b8c`, `0x08299be0`,
+  `0x082c6f60`, con descriptores `0x0827a714`, `0x0827b4e4`, `0x0827ba38`, `0x0827f764`) tienen
+  `+0x38 = 1` y reciben `+0x144 = 0x08226d20` y `+0x148 = 0x08226d68`.
+- Esas dos direcciones son estructuras estáticas con vtable `0x005ddb28`/`0x005ddb74`; la primera
+  contiene un array de 12 punteros (`0x08225e1c`, `0x08225ecc`, …) que parecen los nodos de dibujo
+  reales. La lista **no está vacía en general**: existe y se adjunta a esos cuatro nodos.
+- Forzar `+0x144 = 0x08226d20` y `+0x148 = 0x08226d68` en los dos globales con
+  `--or-u32-at 3400` **no** hace aparecer a Birch: la pantalla sigue negra con el diálogo. Así que
+  la hipótesis de que "a los globales les falta el callback" no explica el síntoma por sí sola; los
+  globales probablemente no son los nodos de contenido de Birch.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: el registro tiene que hacerlo una función de escena del módulo
-principal que escriba un puntero en `[objeto+0x144]`/`[objeto+0x148]` (varias en `.text`:
-`0x10b444`, `0x10be6c`, `0x114fa8`, `0x11c564`, ...). Ya se puede usar `--watch`/`--watch-read`
-sin miedo a perturbar la ejecución, así que el siguiente paso es localizar, entre los objetos del
-heap que sí reciben nodos (`0x08c8xxxx`), cuál es el padre de los dos globales
-(`+0x13c`/`+0x140`) y con qué lista de recursos debería llenarse `+0x144`; después comparar con
-la ruta que sí crea los nodos del heap en el mismo montaje.
+Siguiente paso propuesto: dejar de asumir que los dos globales son el contenido de Birch e
+identificar qué nodos escriben en el buffer fuera de pantalla `0x180fd000`. La lista de 12 punteros
+en `0x08225e1c` y los cuatro nodos con `+0x38 = 1` son los candidatos; hay que ver cuál de sus
+callbacks emite dibujos hacia `0x180fd000` (`--watch`/`--watch-read` sobre el buffer y sobre
+`GX`/`KITSUNE_GX_TRACE`) y si alguno queda sin ejecutar. Después se podrá volver a la pregunta de
+por qué ese nodo no dibuja.
 
 ## Otros problemas conocidos
 
@@ -170,7 +183,8 @@ la ruta que sí crea los nodos del heap en el mismo montaje.
 `--press`, `--touch`, `--trace-svcs`, `--profile`, `--cover desde:fotogramas:archivo`,
 `--watch` (`pc`/`lr`/`sp` exactos del acceso, fotograma, tick, pila, bytes y dirección de inicio
 de la escritura, sin single-stepping), `--watch-from`, `--watch-read`, `--trace-pc`,
-`--trace-pc-from` (registrado por el intérprete, sin cambiar la granularidad),
+`--trace-pc-from` (registrado por el intérprete con `lr`, `sp` y 96 palabras de pila, sin cambiar la
+granularidad),
 `--or-u32-at fotograma:dirección:máscara`,
 `--dump-bytes dirección longitud archivo`, `--find`, `--peek`. El ejemplo `disasm` de
 `kitsune-arm` decodifica un intervalo de `.text` o una imagen raw relocada con operandos.

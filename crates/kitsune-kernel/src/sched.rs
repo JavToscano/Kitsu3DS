@@ -501,6 +501,7 @@ impl Kernel {
                             thread,
                             pc: hit.pc,
                             regs: hit.regs,
+                            stack: hit.stack,
                         });
                     }
                 }
