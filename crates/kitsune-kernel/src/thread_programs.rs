@@ -266,3 +266,40 @@ pub const SPIN: &[u32] = &[
     0xe5841000, // str	r1, [r4]
     0xef000009, // svc	#0x9
 ];
+
+/// ATOMICS
+pub const ATOMICS: &[u32] = &[
+    0xe3a00030, // mov	r0, #48
+    0xe28f1050, // add	r1, pc, #80
+    0xe3a02000, // mov	r2, #0
+    0xe3a03603, // mov	r3, #3145728
+    0xe3a04000, // mov	r4, #0
+    0xef000008, // svc	#0x8
+    0xe1a06001, // mov	r6, r1
+    0xe3a04602, // mov	r4, #2097152
+    0xe3a05ffa, // mov	r5, #1000
+    0xe1941f9f, // ldrex	r1, [r4]
+    0xe2811001, // add	r1, r1, #1
+    0xe1842f91, // strex	r2, r1, [r4]
+    0xe3520000, // cmp	r2, #0
+    0x1afffffa, // bne	0x24 <m>
+    0xe2555001, // subs	r5, r5, #1
+    0x1afffff8, // bne	0x24 <m>
+    0xe3e02000, // mvn	r2, #0
+    0xe3e03000, // mvn	r3, #0
+    0xe1a00006, // mov	r0, r6
+    0xef000024, // svc	#0x24
+    0xe3a04602, // mov	r4, #2097152
+    0xe5948000, // ldr	r8, [r4]
+    0xef000003, // svc	#0x3
+    0xe3a04602, // mov	r4, #2097152
+    0xe3a05ffa, // mov	r5, #1000
+    0xe1941f9f, // ldrex	r1, [r4]
+    0xe2811001, // add	r1, r1, #1
+    0xe1842f91, // strex	r2, r1, [r4]
+    0xe3520000, // cmp	r2, #0
+    0x1afffffa, // bne	0x64 <c>
+    0xe2555001, // subs	r5, r5, #1
+    0x1afffff8, // bne	0x64 <c>
+    0xef000009, // svc	#0x9
+];

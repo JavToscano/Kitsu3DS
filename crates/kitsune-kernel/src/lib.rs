@@ -114,6 +114,17 @@ pub enum KernelEvent {
         /// Message.
         message: String,
     },
+    /// A guest write to a watched address (see `AddressSpace::watch`).
+    Watch {
+        /// Thread that wrote.
+        thread: u32,
+        /// Program counter of the writing instruction.
+        pc: u32,
+        /// The watched address.
+        watched: u32,
+        /// Bytes written.
+        bytes: Vec<u8>,
+    },
     /// The scheduler switched threads.
     ThreadSwitch {
         /// Previous thread id.

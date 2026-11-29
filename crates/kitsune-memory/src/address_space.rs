@@ -68,6 +68,19 @@ struct Page {
 /// A 32-bit paged address space with per-page permissions.
 pub struct AddressSpace {
     pages: Vec<Option<Page>>,
+    watched: Vec<u32>,
+    watch_log: Vec<WatchHit>,
+}
+
+/// A write that touched a watched address (a debugging aid).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchHit {
+    /// The watched address that was written.
+    pub watched: u32,
+    /// Address of the write.
+    pub address: u32,
+    /// The bytes written.
+    pub bytes: Vec<u8>,
 }
 
 impl Default for AddressSpace {
@@ -90,7 +103,40 @@ impl AddressSpace {
     pub fn new() -> Self {
         let mut pages = Vec::new();
         pages.resize_with(PAGE_COUNT, || None);
-        Self { pages }
+        Self {
+            pages,
+            watched: Vec::new(),
+            watch_log: Vec::new(),
+        }
+    }
+
+    /// Starts recording guest writes that overlap `address` (a debugging aid; see
+    /// [`take_watch_hits`](Self::take_watch_hits)).
+    pub fn watch(&mut self, address: u32) {
+        self.watched.push(address);
+    }
+
+    /// Whether any write to a watched address is waiting to be collected.
+    pub fn has_watch_hits(&self) -> bool {
+        !self.watch_log.is_empty()
+    }
+
+    /// Takes the recorded writes to watched addresses.
+    pub fn take_watch_hits(&mut self) -> Vec<WatchHit> {
+        std::mem::take(&mut self.watch_log)
+    }
+
+    fn note_write(&mut self, address: u32, bytes: &[u8]) {
+        let end = address.wrapping_add(bytes.len() as u32);
+        for &w in &self.watched {
+            if w >= address && w < end {
+                self.watch_log.push(WatchHit {
+                    watched: w,
+                    address,
+                    bytes: bytes.to_vec(),
+                });
+            }
+        }
     }
 
     fn check_range(address: u32, size: u32) -> Result<(usize, usize)> {
@@ -285,6 +331,9 @@ impl AddressSpace {
     }
 
     fn write_n<const N: usize>(&mut self, address: u32, value: [u8; N]) -> Result<()> {
+        if !self.watched.is_empty() {
+            self.note_write(address, &value);
+        }
         let off = (address % PAGE_SIZE) as usize;
         if off + N <= PAGE {
             self.page_mut(address)?.data[off..off + N].copy_from_slice(&value);
@@ -473,6 +522,26 @@ mod tests {
         assert_eq!(m.query(0x3000), (0x2000, 0x2000, Some(Perm::RW)));
         assert_eq!(m.query(0x1000), (0, 0x2000, None));
         assert_eq!(m.query(0x4000).2, None);
+    }
+
+    #[test]
+    fn watched_addresses_record_overlapping_writes_only() {
+        let mut m = AddressSpace::new();
+        m.map_zeroed(0x1000, 0x1000, Perm::RW).unwrap();
+        m.watch(0x1010);
+        m.write_u32(0x1000, 1).unwrap(); // does not reach 0x1010
+        m.write_u8(0x1011, 2).unwrap(); // does not include 0x1010
+        assert!(!m.has_watch_hits());
+        m.write_u32(0x100E, 0xAABB_CCDD).unwrap(); // covers 0x100E..0x1012
+        m.write_u8(0x1010, 7).unwrap();
+        let hits = m.take_watch_hits();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            (hits[0].watched, hits[0].address, hits[0].bytes.clone()),
+            (0x1010, 0x100E, vec![0xDD, 0xCC, 0xBB, 0xAA])
+        );
+        assert_eq!(hits[1].bytes, vec![7]);
+        assert!(!m.has_watch_hits(), "taking the hits clears the log");
     }
 
     #[test]

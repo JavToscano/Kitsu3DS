@@ -81,7 +81,6 @@ impl GxCommand {
 #[derive(Debug, Clone)]
 struct Client {
     event: u32,
-    flags: u32,
 }
 
 /// The graphics service.
@@ -136,8 +135,10 @@ impl Gsp {
         let base = shared + client as u32 * 0x40;
         let (offset, count) = (ctx.mem.read_u8(base)?, ctx.mem.read_u8(base + 1)?);
         let max = if interrupt.is_pdc() { 0x20 } else { 0x34 };
-        // Bit 0 of the flags given at registration: the client does not want PDC interrupts.
-        if interrupt.is_pdc() && self.clients[client].flags & 1 != 0 {
+        // Bit 0 of the queue header's flags byte (written by the client) skips PDC interrupts. The
+        // `flags` argument of RegisterInterruptRelayQueue is a different thing: software normally
+        // passes 1 there and still expects V-blank interrupts.
+        if interrupt.is_pdc() && ctx.mem.read_u8(base + 3)? & 1 != 0 {
             return Ok(true); // the client asked to skip PDC interrupts
         }
         if count >= max {
@@ -285,9 +286,12 @@ impl HleService for Gsp {
                     ctx.mem.map_zeroed(VRAM_BASE, VRAM_SIZE, Perm::RW)?;
                 }
                 let index = self.clients.len();
+                ctx.log(
+                    Self::NAME,
+                    format!("client {index} registered, flags {:#x}", request.normal[0]),
+                );
                 self.clients.push(Client {
                     event: request.translate[1],
-                    flags: request.normal[0],
                 });
                 if index == 0 {
                     self.next_vblank = 0;
@@ -438,6 +442,7 @@ mod tests {
     fn clients_can_opt_out_of_pdc_interrupts() {
         let (mut gsp, mut bed) = (Gsp::new(), TestBed::new());
         register(&mut gsp, &mut bed, 1);
+        bed.mem.kernel_write(SHARED + 3, &[1]).unwrap();
         bed.poll(&mut gsp, 0);
         assert_eq!(bed.mem.read_u8(SHARED + 1).unwrap(), 0);
     }
@@ -541,6 +546,7 @@ mod tests {
             ResultCode::INVALID_COMMAND_HEADER.0,
             "WriteHWRegs is not implemented"
         );
-        assert_eq!(bed.events.len(), 1);
+        // The registration log line plus the unsupported-command report.
+        assert_eq!(bed.events.len(), 2);
     }
 }

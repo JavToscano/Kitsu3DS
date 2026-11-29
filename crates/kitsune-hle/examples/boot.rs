@@ -6,6 +6,7 @@
 #[path = "../../kitsune-arm/tests/common/mod.rs"]
 mod common;
 
+use kitsune_memory::Memory;
 use std::sync::Arc;
 
 use common::{Process, STACK_TOP, load_process};
@@ -53,6 +54,17 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse().ok())
         .unwrap_or(120);
+    // `--watch <hex address>` records every guest write to that address (debugging aid).
+    for w in args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--watch")
+        .filter_map(|(i, _)| args.get(i + 1))
+    {
+        if let Ok(addr) = u32::from_str_radix(w.trim_start_matches("0x"), 16) {
+            memory.watch(addr);
+        }
+    }
     kernel.tick_limit = Some(frames * kitsune_hle::gsp::TICKS_PER_FRAME);
     kernel.trace_svcs = args.iter().any(|a| a == "--trace-svcs");
     // Optional: the system shared font image from your own console, `--shared-font <file>`.
@@ -102,6 +114,24 @@ fn main() {
             t.cpu.regs[15],
             if t.cpu.thumb { "thumb" } else { "arm" }
         );
+        if args.iter().any(|a| a == "--regs") {
+            println!("    regs {:x?}", t.cpu.regs);
+        }
+    }
+    // `--peek <hex address>` prints eight words of guest memory (for debugging).
+    if let Some(addr) = args
+        .iter()
+        .position(|a| a == "--peek")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+    {
+        let words: Vec<String> = (0..8)
+            .map(|i| match memory.read_u32(addr + i * 4) {
+                Ok(w) => format!("{w:08x}"),
+                Err(_) => "--------".to_string(),
+            })
+            .collect();
+        println!("  memory at {addr:#010x}: {}", words.join(" "));
     }
     for e in &kernel.events {
         match e {
@@ -117,6 +147,16 @@ fn main() {
             }
             KernelEvent::DebugString(s) => println!("  debug: {s}"),
             KernelEvent::Svc { number, args } => println!("  svc {number:#04x} {args:x?}"),
+            KernelEvent::Watch {
+                thread,
+                pc,
+                watched,
+                bytes,
+            } => {
+                println!(
+                    "  watch {watched:#010x}: thread {thread} pc={pc:#010x} wrote {bytes:02x?}"
+                )
+            }
             KernelEvent::ServiceLog { service, message } => println!("  [{service}] {message}"),
             KernelEvent::ThreadSwitch { from, to } => println!("  switch {from} -> {to}"),
         }

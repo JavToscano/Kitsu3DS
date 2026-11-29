@@ -481,8 +481,20 @@ impl Kernel {
                 if steps >= max_steps {
                     break Ok(Some(RunOutcome::StepLimit));
                 }
+                let pc_before = cpu.regs[15];
                 match cpu.step(mem) {
                     Ok(StepEvent::Executed) => {
+                        if mem.has_watch_hits() {
+                            let thread = self.threads[t].id;
+                            for hit in mem.take_watch_hits() {
+                                self.record(KernelEvent::Watch {
+                                    thread,
+                                    pc: pc_before,
+                                    watched: hit.watched,
+                                    bytes: hit.bytes,
+                                });
+                            }
+                        }
                         steps += 1;
                         self.ticks += 1;
                         quantum -= 1;
@@ -503,6 +515,9 @@ impl Kernel {
                     Err(e) => break Err(e),
                 }
             };
+            // A context switch ends any LDREX reservation, as the local monitor does on hardware;
+            // otherwise a STREX in this thread could succeed after another thread wrote the word.
+            cpu.exclusive = None;
             self.threads[t].cpu = cpu;
             self.threads[t].last_ran = self.next_stamp();
             match result {

@@ -755,3 +755,25 @@ fn a_service_event_wakes_threads_even_when_everything_is_blocked() {
         k.ticks
     );
 }
+
+#[test]
+fn exclusive_accesses_stay_atomic_across_preemption() {
+    // Two equal-priority threads each add 1 to a shared word 1000 times with LDREX/STREX. A small
+    // quantum preempts them between the load and the store; the reservation must not survive a
+    // context switch or updates are lost. (Quanta of a few instructions would livelock the loop,
+    // since every STREX would follow a switch; these still preempt mid-sequence.)
+    for quantum in [8, 9, 10, 11, 13, 17, 23] {
+        let (mut k, mut mem) = boot(ATOMICS);
+        k.quantum = quantum;
+        assert_eq!(
+            k.run(&mut mem, 50_000_000).unwrap(),
+            RunOutcome::ProcessExit,
+            "quantum {quantum}"
+        );
+        assert_eq!(
+            reg(&k, 8),
+            2000,
+            "quantum {quantum}: no increment may be lost"
+        );
+    }
+}
