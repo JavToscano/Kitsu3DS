@@ -74,6 +74,11 @@ pub struct AddressSpace {
     /// Addresses whose reads are logged (debugging aid), and the log.
     read_watched: Vec<u32>,
     read_log: std::cell::RefCell<Vec<WatchHit>>,
+    /// Guest program counter, link register and stack pointer of the instruction that is about to
+    /// execute, so a watch hit can be attributed to it without single-stepping.
+    current_pc: u32,
+    current_lr: u32,
+    current_sp: u32,
 }
 
 /// A write that touched a watched address (a debugging aid).
@@ -85,6 +90,12 @@ pub struct WatchHit {
     pub address: u32,
     /// The bytes written.
     pub bytes: Vec<u8>,
+    /// Program counter of the instruction that made the access.
+    pub pc: u32,
+    /// Link register when it made the access.
+    pub lr: u32,
+    /// Stack pointer when it made the access.
+    pub sp: u32,
 }
 
 impl Default for AddressSpace {
@@ -126,6 +137,9 @@ impl AddressSpace {
             code_epoch: 0,
             read_watched: Vec::new(),
             read_log: std::cell::RefCell::new(Vec::new()),
+            current_pc: 0,
+            current_lr: 0,
+            current_sp: 0,
         }
     }
 
@@ -166,6 +180,9 @@ impl AddressSpace {
                     watched: w,
                     address,
                     bytes: bytes.to_vec(),
+                    pc: self.current_pc,
+                    lr: self.current_lr,
+                    sp: self.current_sp,
                 });
             }
         }
@@ -374,6 +391,9 @@ impl AddressSpace {
                         watched: w,
                         address,
                         bytes: Vec::new(),
+                        pc: self.current_pc,
+                        lr: self.current_lr,
+                        sp: self.current_sp,
                     });
                 }
             }
@@ -424,6 +444,14 @@ impl Memory for AddressSpace {
     #[inline]
     fn code_epoch(&self) -> Option<u64> {
         Some(self.code_epoch)
+    }
+    #[inline]
+    fn note_cpu_state(&mut self, pc: u32, lr: u32, sp: u32) {
+        if !self.watched.is_empty() || !self.read_watched.is_empty() {
+            self.current_pc = pc;
+            self.current_lr = lr;
+            self.current_sp = sp;
+        }
     }
     #[inline]
     fn read_u8(&self, a: u32) -> Result<u8> {
@@ -622,6 +650,21 @@ mod tests {
         );
         assert_eq!(hits[1].bytes, vec![7]);
         assert!(!m.has_watch_hits(), "taking the hits clears the log");
+    }
+
+    #[test]
+    fn watch_hits_carry_the_cpu_state_of_the_access() {
+        let mut m = AddressSpace::new();
+        m.map_zeroed(0x1000, 0x1000, Perm::RW).unwrap();
+        m.watch(0x1000);
+        m.note_cpu_state(0x0012_3456, 0x0078_9ABC, 0x00DE_F000);
+        m.write_u32(0x1000, 1).unwrap();
+        let hits = m.take_watch_hits();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            (hits[0].pc, hits[0].lr, hits[0].sp),
+            (0x0012_3456, 0x0078_9ABC, 0x00DE_F000)
+        );
     }
 
     #[test]

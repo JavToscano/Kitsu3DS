@@ -41,6 +41,10 @@ pub trait Memory {
     fn code_epoch(&self) -> Option<u64> {
         None
     }
+    /// Records the guest CPU state at the instruction that is about to execute, so that a
+    /// read/write watch hit can be attributed to it without single-stepping. Implementations that
+    /// do not support watching may ignore it.
+    fn note_cpu_state(&mut self, _pc: u32, _lr: u32, _sp: u32) {}
     /// Fetches a Thumb instruction halfword. Implementations with permissions require execute access.
     fn fetch_u16(&self, address: u32) -> Result<u16> {
         self.read_u16(address)

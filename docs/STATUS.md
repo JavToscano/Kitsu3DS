@@ -109,27 +109,33 @@ Lo observado:
   candidato `0x6f45ac` **no**. Una ventana tardía (4700–5000, ya con el diálogo) tampoco lo
   ejecuta. Con `--watch`/`--trace-pc` tampoco se vio ninguna escritura a los campos tras el
   fotograma 3244.
-- Aviso de herramienta: `--watch` y `--trace-pc` hacen que el kernel ejecute de una en una
-  instrucción (`sched.rs`: `chunk = 1`), lo que puede cambiar el orden de conmutación de hilos y
-  por tanto qué código se ejecuta. `--cover` corre a granularidad normal y es el modo fiable para
-  "qué se ejecuta"; `--watch`/`--trace-pc` sirven para "quién escribe" pero con esa cautela. La
-  discrepancia observada (`0x6f8e4c` sale en `--cover` y no en `--trace-pc`) apunta a ese efecto.
-- Comprobación en modo normal (sin `--watch`/`--trace-pc`), volcado en el fotograma 5100 con el
+- Herramienta mejorada (2026-11-29): `--watch`/`--watch-read` ya no fuerzan ejecución de una en
+  una instrucción. El intérprete publica `pc`/`lr`/`sp` en el momento del acceso
+  (`Memory::note_cpu_state`) y el hit de memoria los lleva, así que el aviso se atribuye a la
+  instrucción exacta sin perturbar el scheduling. Con esta versión las 22 escrituras salen en los
+  mismos fotogramas y desde los mismos `pc`/`lr` que antes. `--trace-pc` sigue ejecutando de una en
+  una (y puede perturbar); `--cover` corre a granularidad normal.
+- Con `--watch-read` en los cuatro campos, desde el fotograma 3351 (cada 2 fotogramas) el pase de
+  escena lee `+0x144` desde `0x39b38c` y `0x39b438` (625 + 625 lecturas hasta el 3600). El
+  consumidor está activo y encuentra el campo a 0: no es que el pase no llegue, es que no hay
+  callback que consumir.
+- Los dos `str` a `+0x144`/`+0x148` que sí se ejecutan en el montaje (`0x1217d4`, `0x1211c0`)
+  trabajan sobre objetos del heap `0x08c8xxxx` (`r6 = 0x8c801a0/0x8c8033c/0x8c804d8`) y escriben
+  `0` o bits de flags, no un puntero; son inicializadores de otros nodos, no el adjunto que falta.
+- Comprobación en ejecución normal (volcado directo, sin watch) en el fotograma 5100 con el
   diálogo ya visible: `0x082859f8+0x144` y `0x0828708c+0x144` valen `0`, igual que `+0x148`. Los
   dos objetos comparten vtable `0x005e0f9c` y `+0x140 = 0x082258a4` (dos instancias de la misma
-  clase) pero difieren en `+0x13c`. Confirma, sin la perturbación del single-step, que en el
-  momento de dibujar el registro sigue vacío.
+  clase) pero difieren en `+0x13c`. Confirma que en el momento de dibujar el registro sigue vacío.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
 Siguiente paso propuesto: el registro tiene que hacerlo una función de escena del módulo
-principal que escriba `[objeto+0x144]`/`[objeto+0x148]` (varias en `.text`: `0x10b444`, `0x10be6c`,
-`0x114fa8`, `0x11c564`, ...). Hay que averiguar cuál corresponde a esta clase y por qué no se
-invoca al montar la intro. Seguir con `--cover` a granularidad normal (no `--watch`/`--trace-pc`)
-no basta para ver ramas ni llamadores: el siguiente salto práctico es añadir al emulador una
-traza de llamadas/reinicios de bajo coste (pc, `lr` y pila de retorno) a granularidad normal, o un
-punto de ruptura sobre un `pc` con registro de llamadores, para localizar el punto exacto en que
-debería adjuntarse el callback y compararlo con una escena que sí dibuje.
+principal que escriba un puntero en `[objeto+0x144]`/`[objeto+0x148]` (varias en `.text`:
+`0x10b444`, `0x10be6c`, `0x114fa8`, `0x11c564`, ...). Ya se puede usar `--watch`/`--watch-read`
+sin miedo a perturbar la ejecución, así que el siguiente paso es localizar, entre los objetos del
+heap que sí reciben nodos (`0x08c8xxxx`), cuál es el padre de los dos globales
+(`+0x13c`/`+0x140`) y con qué lista de recursos debería llenarse `+0x144`; después comparar con
+la ruta que sí crea los nodos del heap en el mismo montaje.
 
 ## Otros problemas conocidos
 
@@ -145,8 +151,9 @@ debería adjuntarse el callback y compararlo con una escena que sí dibuje.
 
 `boot` (en `crates/kitsune-hle/examples/boot.rs`): `--frames`, `--screens`, `--snap`,
 `--press`, `--touch`, `--trace-svcs`, `--profile`, `--cover desde:fotogramas:archivo`,
-`--watch` (con fotograma, tick, `lr`, pila, bytes y dirección de inicio de la escritura; fuerza
-ejecución instrucción a instrucción), `--watch-from`, `--trace-pc`, `--trace-pc-from`,
+`--watch` (`pc`/`lr`/`sp` exactos del acceso, fotograma, tick, pila, bytes y dirección de inicio
+de la escritura, sin single-stepping), `--watch-from`, `--watch-read`, `--trace-pc`,
+`--trace-pc-from` (este sí ejecuta instrucción a instrucción),
 `--or-u32-at fotograma:dirección:máscara`,
 `--dump-bytes dirección longitud archivo`, `--find`, `--peek`. El ejemplo `disasm` de
 `kitsune-arm` decodifica un intervalo de `.text` o una imagen raw relocada con operandos.

@@ -482,11 +482,12 @@ impl Kernel {
                 if steps >= max_steps {
                     break Ok(Some(RunOutcome::StepLimit));
                 }
-                // Watched writes are attributed to the instruction that made them, so a
-                // watched run goes one instruction at a time.
+                // A traced PC needs one instruction at a time to be observed exactly. Watch hits
+                // carry the CPU state recorded by the instruction that made the access, so
+                // watching does not need to change the execution granularity.
                 let tracing_pc =
                     self.ticks >= self.trace_pc_from_tick && !self.trace_pcs.is_empty();
-                let chunk = if mem.is_watching() || tracing_pc {
+                let chunk = if tracing_pc {
                     1
                 } else {
                     quantum.min(max_steps - steps)
@@ -506,18 +507,17 @@ impl Kernel {
                 if mem.has_watch_hits() {
                     let thread = self.threads[t].id;
                     for hit in mem.take_watch_hits() {
-                        let sp = cpu.regs[13];
                         let stack = (0..160u32)
                             .map(|i| {
-                                kitsune_memory::Memory::read_u32(mem, sp.wrapping_add(i * 4))
+                                kitsune_memory::Memory::read_u32(mem, hit.sp.wrapping_add(i * 4))
                                     .unwrap_or(0)
                             })
                             .collect();
                         self.record(KernelEvent::Watch {
                             tick: self.ticks,
                             thread,
-                            pc: pc_before,
-                            lr: cpu.regs[14],
+                            pc: hit.pc,
+                            lr: hit.lr,
                             stack,
                             watched: hit.watched,
                             address: hit.address,

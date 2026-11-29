@@ -258,6 +258,7 @@ impl Cpu {
         cache: &mut DecodeCache,
     ) -> Result<StepEvent> {
         let pc = self.regs[15];
+        mem.note_cpu_state(pc, self.regs[14], self.regs[13]);
         if let Some(c) = cache.coverage.as_mut() {
             *c.entry(pc).or_default() += 1;
         }
