@@ -462,7 +462,28 @@ impl Pica {
     /// Runs the command list of `size` bytes at guest virtual address `addr`.
     pub fn run_list(&mut self, mem: &mut AddressSpace, addr: u32, size: u32) -> Result<()> {
         self.stats.lists += 1;
-        self.run_list_at(mem, addr, size)
+        let d0 = self.stats.draws;
+        if let Some(v) = std::env::var_os("KITSUNE_LIST_DUMP").and_then(|v| {
+            v.into_string()
+                .ok()
+                .and_then(|v| u32::from_str_radix(&v, 16).ok())
+        }) && v == addr
+            && let Ok(b) = mem.read_bytes(addr, size as usize)
+        {
+            let w: Vec<String> = b
+                .chunks_exact(4)
+                .map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                .collect();
+            eprintln!("dump {}", w.join(" "));
+        }
+        let r = self.run_list_at(mem, addr, size);
+        if std::env::var_os("KITSUNE_LIST_TRACE").is_some() {
+            eprintln!(
+                "list {addr:#x} size {size:#x} draws {}",
+                self.stats.draws - d0
+            );
+        }
+        r
     }
 
     fn run_list_at(&mut self, mem: &mut AddressSpace, addr: u32, size: u32) -> Result<()> {

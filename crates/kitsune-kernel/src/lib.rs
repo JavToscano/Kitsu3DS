@@ -120,6 +120,10 @@ pub enum KernelEvent {
         thread: u32,
         /// Program counter of the writing instruction.
         pc: u32,
+        /// Link register at the time of the write.
+        lr: u32,
+        /// The first words at the stack pointer, to read return addresses from.
+        stack: Vec<u32>,
         /// The watched address.
         watched: u32,
         /// Bytes written.

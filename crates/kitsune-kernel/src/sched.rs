@@ -497,9 +497,18 @@ impl Kernel {
                 if mem.has_watch_hits() {
                     let thread = self.threads[t].id;
                     for hit in mem.take_watch_hits() {
+                        let sp = cpu.regs[13];
+                        let stack = (0..160u32)
+                            .map(|i| {
+                                kitsune_memory::Memory::read_u32(mem, sp.wrapping_add(i * 4))
+                                    .unwrap_or(0)
+                            })
+                            .collect();
                         self.record(KernelEvent::Watch {
                             thread,
                             pc: pc_before,
+                            lr: cpu.regs[14],
+                            stack,
                             watched: hit.watched,
                             bytes: hit.bytes,
                         });

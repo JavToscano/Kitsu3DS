@@ -407,6 +407,14 @@ fn main() {
             }
         }
     }
+    // `--dump-bytes <hex addr> <hex len> <file>` writes raw guest memory (disassembly aid).
+    if let Some(i) = args.iter().position(|a| a == "--dump-bytes") {
+        let addr = u32::from_str_radix(args[i + 1].trim_start_matches("0x"), 16).unwrap();
+        let len = usize::from_str_radix(args[i + 2].trim_start_matches("0x"), 16).unwrap();
+        let raw = memory.read_bytes(addr, len).expect("unmapped range");
+        std::fs::write(&args[i + 3], raw).expect("write dump");
+        println!("wrote {} ({len} bytes)", args[i + 3]);
+    }
     // `--dump-tiled <hex addr> <w> <h> <format id> <file>` untiles an image from guest memory
     // (debugging aid for render targets).
     if let Some(i) = args.iter().position(|a| a == "--dump-tiled") {
@@ -450,6 +458,8 @@ fn main() {
             KernelEvent::Watch {
                 thread,
                 pc,
+                lr,
+                stack,
                 watched,
                 bytes,
             } => {
@@ -457,7 +467,8 @@ fn main() {
                     println!("  watch {watched:#010x}: thread {thread} pc={pc:#010x} read");
                 } else {
                     println!(
-                        "  watch {watched:#010x}: thread {thread} pc={pc:#010x} wrote {bytes:02x?}"
+                        "  watch {watched:#010x}: thread {thread} pc={pc:#010x} wrote {bytes:02x?} lr={lr:#x} stack={:x?}",
+                        stack
                     )
                 }
             }
