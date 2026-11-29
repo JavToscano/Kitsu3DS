@@ -176,6 +176,10 @@ Lo observado:
   ningún destino fuera de pantalla: los dibujos de contenido de Birch nunca se envían a la GPU.
   (Además, `0x180fd000` no está mapeado en nuestras ejecuciones, así que la dirección que constaba
   en este documento no aplica a esta secuencia.)
+- El actualizador por fotogramas del módulo está en `lr = 0x718c84` y `0x71b244/0x71b270/0x71b344/
+  0x71b39c` (módulo), que llaman a los getters de `DllSequence` `0x706e34`/`0x706ca0` a través de
+  los trampolines `0x7181d8`/`0x7181e8`. El código `0x71b200..` es el bucle de actualización; todavía
+  no se ha localizado dentro de él la construcción/envío de la lista de comandos de contenido.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
