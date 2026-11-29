@@ -100,6 +100,11 @@ Lo observado:
   por tanto qué código se ejecuta. `--cover` corre a granularidad normal y es el modo fiable para
   "qué se ejecuta"; `--watch`/`--trace-pc` sirven para "quién escribe" pero con esa cautela. La
   discrepancia observada (`0x6f8e4c` sale en `--cover` y no en `--trace-pc`) apunta a ese efecto.
+- Comprobación en modo normal (sin `--watch`/`--trace-pc`), volcado en el fotograma 5100 con el
+  diálogo ya visible: `0x082859f8+0x144` y `0x0828708c+0x144` valen `0`, igual que `+0x148`. Los
+  dos objetos comparten vtable `0x005e0f9c` y `+0x140 = 0x082258a4` (dos instancias de la misma
+  clase) pero difieren en `+0x13c`. Confirma, sin la perturbación del single-step, que en el
+  momento de dibujar el registro sigue vacío.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
