@@ -92,6 +92,8 @@ pub struct Texture {
     pub height: usize,
     /// Raw bytes, `format.byte_size(width, height)` long.
     pub data: Vec<u8>,
+    /// Every texel decoded to RGBA, row-major (filled by [`Texture::new`]).
+    decoded: Vec<[u8; 4]>,
 }
 
 /// ETC1 intensity modifier tables.
@@ -170,6 +172,25 @@ fn etc1_block(bytes: &[u8]) -> [[u8; 3]; 16] {
 }
 
 impl Texture {
+    /// Builds a texture and decodes all of its texels once.
+    pub fn new(format: TextureFormat, width: usize, height: usize, data: Vec<u8>) -> Self {
+        let mut t = Self {
+            format,
+            width,
+            height,
+            data,
+            decoded: Vec::new(),
+        };
+        let mut decoded = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                decoded.push(t.texel(x, y));
+            }
+        }
+        t.decoded = decoded;
+        t
+    }
+
     /// Decodes texel `(x, y)` (both inside the image) to `[r, g, b, a]`, 0..=255.
     pub fn texel(&self, x: usize, y: usize) -> [u8; 4] {
         use TextureFormat::*;
@@ -259,7 +280,10 @@ impl Texture {
                 let o = block * size;
                 let rgb = {
                     let c = o + size - 8;
-                    let bytes: Vec<u8> = (0..8).map(|i| get(c + i)).collect();
+                    let mut bytes = [0u8; 8];
+                    for (i, b) in bytes.iter_mut().enumerate() {
+                        *b = get(c + i);
+                    }
                     etc1_block(&bytes)[(y % 4) * 4 + x % 4]
                 };
                 let alpha = if self.format == Etc1A4 {
@@ -305,7 +329,11 @@ impl Wrap {
     }
 
     /// Maps integer texel coordinate `i` onto `0..n`, or `None` for the border.
+    #[inline]
     fn apply(self, i: i64, n: i64) -> Option<usize> {
+        if (0..n).contains(&i) {
+            return Some(i as usize);
+        }
         Some(match self {
             Self::ClampToEdge => i.clamp(0, n - 1) as usize,
             Self::ClampToBorder => {
@@ -347,10 +375,10 @@ impl Texture {
         let fetch = |xi: i64, yi: i64| -> [f32; 4] {
             let (x, y) = (s.wrap_s.apply(xi, w), s.wrap_t.apply(yi, h));
             let c = match (x, y) {
-                (Some(x), Some(y)) => self.texel(x, y),
+                (Some(x), Some(y)) => self.decoded[y * self.width + x],
                 _ => s.border,
             };
-            c.map(|c| f32::from(c) / 255.0)
+            c.map(|c| f32::from(c) * (1.0 / 255.0))
         };
         // Texture memory starts at the bottom row (t = 0), while rows are stored top-first.
         let (fx, fy) = (u * w as f32, (1.0 - v) * h as f32);
@@ -361,6 +389,25 @@ impl Texture {
         let (x0, y0) = (fx.floor(), fy.floor());
         let (tx, ty) = (fx - x0, fy - y0);
         let (x0, y0) = (x0 as i64, y0 as i64);
+        let c255 = 1.0 / 255.0;
+        if x0 >= 0 && y0 >= 0 && x0 + 1 < w && y0 + 1 < h {
+            // Fully inside the texture: no wrapping needed.
+            let (w, x0, y0) = (self.width, x0 as usize, y0 as usize);
+            let px = |x: usize, y: usize| self.decoded[y * w + x].map(|c| f32::from(c) * c255);
+            let (a, b, c, d) = (
+                px(x0, y0),
+                px(x0 + 1, y0),
+                px(x0, y0 + 1),
+                px(x0 + 1, y0 + 1),
+            );
+            let mut out = [0.0; 4];
+            for i in 0..4 {
+                let top = a[i] + (b[i] - a[i]) * tx;
+                let bottom = c[i] + (d[i] - c[i]) * tx;
+                out[i] = top + (bottom - top) * ty;
+            }
+            return out;
+        }
         let (a, b, c, d) = (
             fetch(x0, y0),
             fetch(x0 + 1, y0),
@@ -382,12 +429,7 @@ mod tests {
     use super::*;
 
     fn tex(format: TextureFormat, w: usize, h: usize, data: Vec<u8>) -> Texture {
-        Texture {
-            format,
-            width: w,
-            height: h,
-            data,
-        }
+        Texture::new(format, w, h, data)
     }
 
     #[test]
@@ -444,7 +486,7 @@ mod tests {
         };
         // v near 1.0 addresses memory row 0 (t = 0 is the bottom row, stored last... see sample()).
         let px = |t: &Texture, s: &Sampler, u: f32| t.sample(s, u, 1.0 - 0.5 / 8.0)[0];
-        assert_eq!(px(&t, &s, 1.5 / 8.0), 200.0 / 255.0);
+        assert!((px(&t, &s, 1.5 / 8.0) - 200.0 / 255.0).abs() < 1e-5);
         s.linear = true;
         let mid = px(&t, &s, 1.0 / 8.0); // halfway between texel 0 and 1 centres
         assert!((mid - 100.0 / 255.0).abs() < 1e-3, "{mid}");

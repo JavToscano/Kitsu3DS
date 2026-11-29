@@ -11,11 +11,12 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::format::{PixelFormat, tiled_offset};
-use crate::shader::{Registers, Shader, f24_to_f32, f31_to_f32};
+use crate::shader::{Registers, Shader, f24_to_f32};
 use crate::texture::{Sampler, Texture, TextureFormat, Wrap};
 use kitsune_errors::Result;
 use kitsune_memory::AddressSpace;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Converts a physical address (VRAM or FCRAM) to the guest virtual address the emulator maps.
 pub fn phys_to_virt(phys: u32) -> Option<u32> {
@@ -37,6 +38,8 @@ pub struct Stats {
     pub triangles: u64,
     /// Fragments written to the colour buffer.
     pub fragments: u64,
+    /// Pixels inside the bounding boxes of rasterised triangles.
+    pub tested: u64,
     /// Draws skipped because the render target or a resource was unusable.
     pub skipped: u64,
 }
@@ -91,7 +94,7 @@ pub struct Pica {
     fixed: [[f32; 4]; 12],
     target: Option<Target>,
     depth: Option<DepthTarget>,
-    textures: HashMap<(u32, usize, usize, u32), Texture>,
+    textures: HashMap<(u32, usize, usize, u32), Arc<Texture>>,
     /// What has been done so far.
     pub stats: Stats,
     /// Log lines about skipped or unusual work (bounded).
@@ -177,11 +180,17 @@ impl Pica {
             // Commands are padded to a multiple of 8 bytes.
             i += (2 + extra).div_ceil(2) * 2;
         }
+        // The render targets stay cached (and dirty) between lists; [`Pica::sync`] writes them
+        // back before anything else touches the memory.
+        Ok(())
+    }
+
+    /// Writes the cached render targets back to memory and forgets them. Call before anything
+    /// other than a command list reads or writes the buffers (fills, transfers, DMA).
+    pub fn sync(&mut self, mem: &mut AddressSpace) -> Result<()> {
         self.flush(mem)?;
-        // Memory fills, transfers and the CPU may change the buffers between lists.
         self.target = None;
         self.depth = None;
-        self.textures.clear();
         Ok(())
     }
 
@@ -254,7 +263,6 @@ impl Pica {
                 self.target = None;
                 self.depth = None;
             }
-            0x80..=0x9E => self.textures.clear(),
             0x2B0 => self.vs.bool_uniforms = v as u16,
             0x2B1..=0x2B4 => {
                 self.vs.int_uniforms[id - 0x2B1] =
@@ -416,7 +424,7 @@ impl Pica {
         });
     }
 
-    fn texture(&mut self, mem: &AddressSpace, unit: usize) -> Option<(Texture, Sampler)> {
+    fn texture(&mut self, mem: &AddressSpace, unit: usize) -> Option<(Arc<Texture>, Sampler)> {
         let (dim_r, param_r, addr_r, type_r, border_r) = match unit {
             0 => (0x82, 0x83, 0x85, 0x8E, 0x81),
             1 => (0x92, 0x93, 0x95, 0x96, 0x91),
@@ -436,20 +444,19 @@ impl Pica {
             border: self.regs[border_r].to_le_bytes(),
         };
         let key = (phys, width, height, self.regs[type_r] & 0xF);
-        if let Some(t) = self.textures.get(&key) {
-            return Some((t.clone(), sampler));
-        }
         let base = phys_to_virt(phys)?;
         if width == 0 || height == 0 {
             return None;
         }
         let data = mem.read_bytes(base, format.byte_size(width, height)).ok()?;
-        let t = Texture {
-            format,
-            width,
-            height,
-            data,
-        };
+        // The memory may have changed since the texture was last decoded: reuse the decoded copy
+        // only if its source bytes are identical.
+        if let Some(t) = self.textures.get(&key)
+            && t.data == data
+        {
+            return Some((t.clone(), sampler));
+        }
+        let t = Arc::new(Texture::new(format, width, height, data));
         self.textures.insert(key, t.clone());
         Some((t, sampler))
     }
@@ -559,9 +566,23 @@ impl Pica {
             self.note(msg);
         }
         let before = (self.stats.triangles, self.stats.fragments);
-        for t in &tris {
-            self.draw_triangle(t, &units);
+        let (tw, th) = self.target.as_ref().map_or((0, 0), |t| (t.width, t.height));
+        let state = self.draw_state(units, tw, th);
+        if self.trace {
+            let active: Vec<String> = state
+                .stages
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.identity)
+                .map(|(i, s)| format!("{i}:{:#x}/{:#x}/{:#x}", s.source, s.operand, s.combiner))
+                .collect();
+            self.note(format!("  stages {active:?}"));
         }
+        let mut prepared = Vec::with_capacity(tris.len());
+        for t in &tris {
+            self.setup_triangle(&state, t, &mut prepared);
+        }
+        self.render(&state, &prepared);
         if self.trace {
             let n = self.stats.triangles - before.0;
             let f = self.stats.fragments - before.1;
@@ -586,7 +607,7 @@ impl Pica {
         Ok(())
     }
 
-    fn texture_units(&mut self, mem: &AddressSpace) -> [Option<(Texture, Sampler)>; 3] {
+    fn texture_units(&mut self, mem: &AddressSpace) -> [Option<(Arc<Texture>, Sampler)>; 3] {
         let cfg = self.regs[0x80];
         [0, 1, 2].map(|u| {
             if cfg & (1 << u) != 0 {
@@ -681,7 +702,110 @@ impl Pica {
         v
     }
 
-    fn draw_triangle(&mut self, tri: &[Vertex; 3], units: &[Option<(Texture, Sampler)>; 3]) {
+    fn draw_state(
+        &self,
+        units: [Option<(Arc<Texture>, Sampler)>; 3],
+        tw: usize,
+        th: usize,
+    ) -> DrawState {
+        let r = &self.regs;
+        let mut stages = [Stage::default(); 6];
+        for (i, st) in stages.iter_mut().enumerate() {
+            let b = if i < 4 {
+                0xC0 + 8 * i
+            } else {
+                0xF0 + 8 * (i - 4)
+            };
+            *st = Stage {
+                source: r[b],
+                operand: r[b + 1],
+                combiner: r[b + 2],
+                constant: unpack_color(r[b + 3]),
+                identity: i > 0
+                    && r[b] & 0x000F_000F == 0x000F_000F
+                    && r[b + 1] & 0x0077_000F == 0
+                    && r[b + 2] & 0x000F_000F == 0
+                    && r[b + 4] & 0x0003_0003 == 0,
+                n_rgb: inputs_of(r[b + 2] & 0xF),
+                n_alpha: inputs_of((r[b + 2] >> 16) & 0xF),
+                rgb_scale: [1.0, 2.0, 4.0, 1.0][(r[b + 4] & 3) as usize],
+                alpha_scale: [1.0, 2.0, 4.0, 1.0][((r[b + 4] >> 16) & 3) as usize],
+            };
+        }
+        let mut uses_tex = [false; 3];
+        for st in &stages {
+            for k in 0..6 {
+                let sh = if k < 3 { 4 * k } else { 16 + 4 * (k - 3) };
+                let id = (st.source >> sh) & 0xF;
+                if (3..=5).contains(&id) {
+                    uses_tex[(id - 3) as usize] = true;
+                }
+                if id == 15 {
+                    uses_tex[0] = true;
+                }
+            }
+        }
+        let mut need = [false; 11];
+        for st in stages.iter().filter(|s| !s.identity) {
+            for k in 0..6 {
+                let sh = if k < 3 { 4 * k } else { 16 + 4 * (k - 3) };
+                if matches!((st.source >> sh) & 0xF, 0 | 1) {
+                    need[..4].fill(true);
+                }
+            }
+        }
+        if uses_tex[0] {
+            need[4..7].fill(true);
+        }
+        if uses_tex[1] || (uses_tex[2] && r[0x80] & (1 << 13) != 0) {
+            need[7..9].fill(true);
+        }
+        if uses_tex[2] && r[0x80] & (1 << 13) == 0 {
+            need[9..11].fill(true);
+        }
+        let mut scissor = (0, 0, tw as i32, th as i32);
+        if r[0x65] & 3 == 3 {
+            let (pos, end) = (r[0x66], r[0x67]);
+            scissor = (
+                (pos & 0x3FF) as i32,
+                ((pos >> 16) & 0x3FF) as i32,
+                ((end & 0x3FF) + 1) as i32,
+                (((end >> 16) & 0x3FF) + 1) as i32,
+            );
+        }
+        let vp = r[0x68];
+        DrawState {
+            stages,
+            buffer_color: unpack_color(r[0xFD]),
+            update: r[0xE0],
+            tex2_uses_tc1: r[0x80] & (1 << 13) != 0,
+            uses_tex,
+            need,
+            alpha_test: r[0x104],
+            depth_ctl: r[0x107],
+            depth_write: r[0x115] != 0,
+            color_write: r[0x113] & 0xF != 0,
+            blend: (r[0x100] >> 8) & 1 != 0,
+            blend_func: r[0x101],
+            blend_color: unpack_color(r[0x103]),
+            half_w: f24_to_f32(r[0x41] & 0xFF_FFFF),
+            half_h: f24_to_f32(r[0x43] & 0xFF_FFFF),
+            vp_x: (((vp & 0x3FF) as i32) << 22 >> 22) as f32,
+            vp_y: ((((vp >> 16) & 0x3FF) as i32) << 22 >> 22) as f32,
+            transform: r[0x4C] & 1 != 0,
+            scale: f24_to_f32(r[0x4D] & 0xFF_FFFF),
+            offset: f24_to_f32(r[0x4E] & 0xFF_FFFF),
+            w_buffer: r[0x6D] & 1 == 0,
+            cull: r[0x40] & 3,
+            scissor,
+            tw: tw as i32,
+            th: th as i32,
+            units,
+        }
+    }
+
+    /// Clips a triangle and turns each resulting triangle into screen-space setup data.
+    fn setup_triangle(&mut self, st: &DrawState, tri: &[Vertex; 3], out: &mut Vec<Prepared>) {
         // Clip against the near (z <= 0) and far (z >= -w) planes in homogeneous space.
         let mut poly: Vec<Vertex> = tri.to_vec();
         for plane in 0..2 {
@@ -692,87 +816,241 @@ impl Pica {
         }
         for i in 1..poly.len() - 1 {
             self.stats.triangles += 1;
-            self.raster(&[poly[0], poly[i], poly[i + 1]], units);
+            if let Some(p) = prepare(st, &[poly[0], poly[i], poly[i + 1]]) {
+                self.stats.tested += p.pixels();
+                out.push(p);
+            }
         }
     }
 
-    fn raster(&mut self, tri: &[Vertex; 3], units: &[Option<(Texture, Sampler)>; 3]) {
-        let half_w = f24_to_f32(self.regs[0x41] & 0xFF_FFFF);
-        let half_h = f24_to_f32(self.regs[0x43] & 0xFF_FFFF);
-        let _ = f31_to_f32;
-        let vp = self.regs[0x68];
-        let vp_x = (((vp & 0x3FF) as i32) << 22 >> 22) as f32;
-        let vp_y = ((((vp >> 16) & 0x3FF) as i32) << 22 >> 22) as f32;
-        let transform = self.regs[0x4C] & 1 != 0;
-        let scale = f24_to_f32(self.regs[0x4D] & 0xFF_FFFF);
-        let offset = f24_to_f32(self.regs[0x4E] & 0xFF_FFFF);
-        let w_buffer = self.regs[0x6D] & 1 == 0;
-        // Screen-space positions.
-        let mut s = [[0.0f32; 3]; 3];
-        let mut inv_w = [0.0f32; 3];
-        for (i, v) in tri.iter().enumerate() {
-            let w = v.pos[3];
-            if w <= 0.0 {
-                return;
-            }
-            inv_w[i] = 1.0 / w;
-            let (nx, ny, nz) = (v.pos[0] / w, v.pos[1] / w, v.pos[2] / w);
-            let mut depth = if transform { scale * nz + offset } else { -nz };
-            if w_buffer {
-                depth *= w;
-            }
-            s[i] = [
-                vp_x + half_w * (nx + 1.0),
-                vp_y + half_h * (ny + 1.0),
-                depth,
-            ];
-        }
-        let area =
-            (s[1][0] - s[0][0]) * (s[2][1] - s[0][1]) - (s[2][0] - s[0][0]) * (s[1][1] - s[0][1]);
-        if area == 0.0 {
+    /// Rasterises prepared triangles into the render target, in parallel bands for big draws.
+    fn render(&mut self, st: &DrawState, prepared: &[Prepared]) {
+        let (Some(target), tw, th) = (self.target.as_mut(), st.tw as usize, st.th as usize) else {
             return;
-        }
-        match self.regs[0x40] & 3 {
-            1 if area > 0.0 => return,
-            2 if area < 0.0 => return,
-            _ => {}
-        }
-        let (tw, th) = match &self.target {
-            Some(t) => (t.width as i32, t.height as i32),
-            None => return,
         };
-        let min_x = (s.iter().map(|p| p[0]).fold(f32::MAX, f32::min).floor() as i32).max(0);
-        let max_x = (s.iter().map(|p| p[0]).fold(f32::MIN, f32::max).ceil() as i32).min(tw - 1);
-        let min_y = (s.iter().map(|p| p[1]).fold(f32::MAX, f32::min).floor() as i32).max(0);
-        let max_y = (s.iter().map(|p| p[1]).fold(f32::MIN, f32::max).ceil() as i32).min(th - 1);
-        let (mut sx0, mut sy0, mut sx1, mut sy1) = (0, 0, tw, th);
-        if self.regs[0x65] & 3 == 3 {
-            let (pos, end) = (self.regs[0x66], self.regs[0x67]);
-            sx0 = (pos & 0x3FF) as i32;
-            sy0 = ((pos >> 16) & 0x3FF) as i32;
-            sx1 = ((end & 0x3FF) + 1) as i32;
-            sy1 = (((end >> 16) & 0x3FF) + 1) as i32;
+        let total: u64 = prepared.iter().map(Prepared::pixels).sum();
+        let threads = if total < 40_000 {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(8)
+        };
+        // Four bands per thread (rows are independent) so uneven coverage still balances.
+        let band_rows = th.div_ceil(threads * 4).max(8);
+        let mut depth_slices: Vec<Option<&mut [u32]>> = Vec::new();
+        let mut depth_dirty = false;
+        let depth_data: Option<&mut Vec<u32>> = self.depth.as_mut().map(|d| &mut d.depth);
+        let mut bands: Vec<Band<'_>> = Vec::new();
+        {
+            let mut dchunks = depth_data.map(|d| d.chunks_mut(band_rows * tw));
+            for (i, chunk) in target.pixels.chunks_mut(band_rows * tw).enumerate() {
+                let d = dchunks.as_mut().and_then(|it| it.next());
+                depth_slices.push(None);
+                bands.push(Band {
+                    first_row: i * band_rows,
+                    width: tw,
+                    pixels: chunk,
+                    depth: d,
+                    fragments: 0,
+                    color_dirty: false,
+                    depth_dirty: false,
+                });
+            }
         }
-        for y in min_y.max(sy0)..=max_y.min(sy1 - 1) {
-            for x in min_x.max(sx0)..=max_x.min(sx1 - 1) {
-                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                let w0 = ((s[1][0] - px) * (s[2][1] - py) - (s[2][0] - px) * (s[1][1] - py)) / area;
-                let w1 = ((s[2][0] - px) * (s[0][1] - py) - (s[0][0] - px) * (s[2][1] - py)) / area;
+        let _ = depth_slices;
+        if threads == 1 {
+            for band in &mut bands {
+                render_band(st, prepared, band);
+            }
+        } else {
+            let queue = std::sync::Mutex::new(bands.iter_mut());
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        loop {
+                            let next = queue.lock().ok().and_then(|mut q| q.next());
+                            match next {
+                                Some(band) => render_band(st, prepared, band),
+                                None => break,
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let mut color_dirty = false;
+        for band in &bands {
+            self.stats.fragments += band.fragments;
+            color_dirty |= band.color_dirty;
+            depth_dirty |= band.depth_dirty;
+        }
+        drop(bands);
+        if let Some(t) = self.target.as_mut() {
+            t.dirty |= color_dirty;
+        }
+        if let Some(d) = self.depth.as_mut() {
+            d.dirty |= depth_dirty;
+        }
+    }
+}
+
+/// Screen-space setup data for one triangle.
+struct Prepared {
+    s: [[f32; 3]; 3],
+    /// Attributes divided by clip-space w, for perspective-correct interpolation.
+    aow: [[f32; 11]; 3],
+    inv_w: [f32; 3],
+    inv_area: f32,
+    edges: [[f32; 3]; 2],
+    /// Inclusive window-space bounds (y counts from the bottom).
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+}
+
+impl Prepared {
+    fn pixels(&self) -> u64 {
+        ((self.max_x - self.min_x + 1) as u64) * ((self.max_y - self.min_y + 1) as u64)
+    }
+}
+
+/// A horizontal slice of the render target, rendered independently of the other slices.
+struct Band<'a> {
+    first_row: usize,
+    width: usize,
+    pixels: &'a mut [[u8; 4]],
+    depth: Option<&'a mut [u32]>,
+    fragments: u64,
+    color_dirty: bool,
+    depth_dirty: bool,
+}
+
+fn prepare(st: &DrawState, tri: &[Vertex; 3]) -> Option<Prepared> {
+    let mut s = [[0.0f32; 3]; 3];
+    let mut inv_w = [0.0f32; 3];
+    for (i, v) in tri.iter().enumerate() {
+        let w = v.pos[3];
+        if w <= 0.0 {
+            return None;
+        }
+        inv_w[i] = 1.0 / w;
+        let (nx, ny, nz) = (v.pos[0] / w, v.pos[1] / w, v.pos[2] / w);
+        let mut depth = if st.transform {
+            st.scale * nz + st.offset
+        } else {
+            -nz
+        };
+        if st.w_buffer {
+            depth *= w;
+        }
+        s[i] = [
+            st.vp_x + st.half_w * (nx + 1.0),
+            st.vp_y + st.half_h * (ny + 1.0),
+            depth,
+        ];
+    }
+    let area =
+        (s[1][0] - s[0][0]) * (s[2][1] - s[0][1]) - (s[2][0] - s[0][0]) * (s[1][1] - s[0][1]);
+    if area == 0.0 {
+        return None;
+    }
+    match st.cull {
+        1 if area > 0.0 => return None,
+        2 if area < 0.0 => return None,
+        _ => {}
+    }
+    let fold = |f: fn(f32, f32) -> f32, init: f32, k: usize| s.iter().map(|p| p[k]).fold(init, f);
+    let (sx0, sy0, sx1, sy1) = st.scissor;
+    let min_x = (fold(f32::min, f32::MAX, 0).floor() as i32).max(0).max(sx0);
+    let max_x = (fold(f32::max, f32::MIN, 0).ceil() as i32)
+        .min(st.tw - 1)
+        .min(sx1 - 1);
+    let min_y = (fold(f32::min, f32::MAX, 1).floor() as i32).max(0).max(sy0);
+    let max_y = (fold(f32::max, f32::MIN, 1).ceil() as i32)
+        .min(st.th - 1)
+        .min(sy1 - 1);
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+    let mut aow = [[0.0f32; 11]; 3];
+    for (i, v) in tri.iter().enumerate() {
+        for k in 0..11 {
+            aow[i][k] = v.attr[k] * inv_w[i];
+        }
+    }
+    // Barycentric weights are linear in the pixel position: w = (a * x + b * y + c) / area.
+    let edges = [
+        [
+            s[1][1] - s[2][1],
+            s[2][0] - s[1][0],
+            s[1][0] * s[2][1] - s[2][0] * s[1][1],
+        ],
+        [
+            s[2][1] - s[0][1],
+            s[0][0] - s[2][0],
+            s[2][0] * s[0][1] - s[0][0] * s[2][1],
+        ],
+    ];
+    Some(Prepared {
+        s,
+        aow,
+        inv_w,
+        inv_area: 1.0 / area,
+        edges,
+        min_x,
+        max_x,
+        min_y,
+        max_y,
+    })
+}
+
+/// Rasterises every prepared triangle into the rows of one band.
+fn render_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>) {
+    let rows = band.pixels.len() / band.width;
+    let (first, last) = (band.first_row as i32, (band.first_row + rows) as i32 - 1);
+    for p in prepared {
+        // Window y counts from the bottom; memory row 0 is the top of the render target, so a
+        // viewport that is shorter than the target ends up in its last rows.
+        let (row_lo, row_hi) = (st.th - 1 - p.max_y, st.th - 1 - p.min_y);
+        let (r0, r1) = (row_lo.max(first), row_hi.min(last));
+        if r0 > r1 {
+            continue;
+        }
+        let [[a0, b0, c0], [a1, b1, c1]] = p.edges;
+        let (d0, d1) = (a0 * p.inv_area, a1 * p.inv_area);
+        for row in r0..=r1 {
+            let y = st.th - 1 - row;
+            let py = y as f32 + 0.5;
+            let px0 = p.min_x as f32 + 0.5;
+            let mut w0 = (c0 + a0 * px0 + b0 * py) * p.inv_area;
+            let mut w1 = (c1 + a1 * px0 + b1 * py) * p.inv_area;
+            for x in p.min_x..=p.max_x {
                 let w2 = 1.0 - w0 - w1;
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                    continue;
+                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                    let depth = w0 * p.s[0][2] + w1 * p.s[1][2] + w2 * p.s[2][2];
+                    // Perspective-correct attributes.
+                    let den = w0 * p.inv_w[0] + w1 * p.inv_w[1] + w2 * p.inv_w[2];
+                    let inv = 1.0 / den;
+                    let mut attr = [0.0f32; 11];
+                    for k in 0..11 {
+                        if st.need[k] {
+                            attr[k] =
+                                (w0 * p.aow[0][k] + w1 * p.aow[1][k] + w2 * p.aow[2][k]) * inv;
+                        }
+                    }
+                    fragment(
+                        st,
+                        band,
+                        x as usize,
+                        row as usize - band.first_row,
+                        depth,
+                        &attr,
+                    );
                 }
-                let depth = w0 * s[0][2] + w1 * s[1][2] + w2 * s[2][2];
-                // Perspective-correct attributes.
-                let (b0, b1, b2) = (w0 * inv_w[0], w1 * inv_w[1], w2 * inv_w[2]);
-                let norm = b0 + b1 + b2;
-                let mut attr = [0.0f32; 11];
-                for (k, a) in attr.iter_mut().enumerate() {
-                    *a = (b0 * tri[0].attr[k] + b1 * tri[1].attr[k] + b2 * tri[2].attr[k]) / norm;
-                }
-                // Window y counts from the bottom; memory row 0 is the top of the render target, so
-                // a viewport that is shorter than the target ends up in its last rows.
-                self.fragment(x as usize, (th - 1 - y) as usize, depth, &attr, units);
+                w0 += d0;
+                w1 += d1;
             }
         }
     }
@@ -845,257 +1123,292 @@ fn unpack_color(c: u32) -> [f32; 4] {
     ]
 }
 
-impl Pica {
-    /// Runs the fragment pipeline for pixel `(x, y)` with interpolated `attr`.
-    fn fragment(
-        &mut self,
-        x: usize,
-        y: usize,
-        depth: f32,
-        attr: &[f32; 11],
-        units: &[Option<(Texture, Sampler)>; 3],
-    ) {
-        let primary = [
-            clamp01(attr[0]),
-            clamp01(attr[1]),
-            clamp01(attr[2]),
-            clamp01(attr[3]),
-        ];
-        let cfg = self.regs[0x80];
-        let tex2_uses_tc1 = cfg & (1 << 13) != 0;
-        let coords = [
-            (attr[4], attr[5]),
-            (attr[7], attr[8]),
-            if tex2_uses_tc1 {
-                (attr[7], attr[8])
-            } else {
-                (attr[9], attr[10])
-            },
-        ];
-        let mut tex = [[0.0f32; 4]; 4];
-        for (i, unit) in units.iter().enumerate() {
-            if let Some((t, s)) = unit {
-                tex[i] = t.sample(s, coords[i].0, coords[i].1);
-            }
-        }
-        let color = self.texenv(primary, &tex);
+/// How many inputs a combiner function reads (dot3 uses two).
+fn inputs_of(func: u32) -> usize {
+    match func {
+        0 => 1,
+        4 | 8 | 9 => 3,
+        _ => 2,
+    }
+}
 
-        // Alpha test.
-        let a8 = (clamp01(color[3]) * 255.0 + 0.5) as u32;
-        let at = self.regs[0x104];
-        if at & 1 != 0 && !compare((at >> 4) & 7, a8, (at >> 8) & 0xFF) {
-            return;
-        }
-        // Depth test.
-        let dm = self.regs[0x107];
-        let d24 = (clamp01(depth) * 16_777_215.0) as u32;
-        let depth_enabled = dm & 1 != 0;
-        let mut write_depth = false;
-        if let Some(d) = self.depth.as_mut() {
-            let i = y * d.width + x;
-            if depth_enabled {
-                if !compare((dm >> 4) & 7, d24, d.depth[i]) {
-                    return;
-                }
-                write_depth = dm & (1 << 12) != 0 && self.regs[0x115] != 0;
-            }
-            if write_depth {
-                d.depth[i] = d24;
-                d.dirty = true;
-            }
-        }
-        // Colour write with blending.
-        if self.regs[0x113] & 0xF == 0 {
-            return;
-        }
-        let mask = (dm >> 8) & 0xF;
-        let blend = (self.regs[0x100] >> 8) & 1 != 0;
-        let func = self.regs[0x101];
-        let blend_color = unpack_color(self.regs[0x103]);
-        let Some(t) = self.target.as_mut() else {
-            return;
-        };
-        let dst = t.pixels[y * t.width + x].map(|c| f32::from(c) / 255.0);
-        let src = color.map(clamp01);
-        let out = if blend {
-            let factor = |f: u32, rgb: bool| -> [f32; 3] {
-                let a = |v: f32| [v; 3];
-                match f {
-                    0 => a(0.0),
-                    1 => a(1.0),
-                    2 => [src[0], src[1], src[2]],
-                    3 => [1.0 - src[0], 1.0 - src[1], 1.0 - src[2]],
-                    4 => [dst[0], dst[1], dst[2]],
-                    5 => [1.0 - dst[0], 1.0 - dst[1], 1.0 - dst[2]],
-                    6 => a(src[3]),
-                    7 => a(1.0 - src[3]),
-                    8 => a(dst[3]),
-                    9 => a(1.0 - dst[3]),
-                    10 => [blend_color[0], blend_color[1], blend_color[2]],
-                    11 => [
-                        1.0 - blend_color[0],
-                        1.0 - blend_color[1],
-                        1.0 - blend_color[2],
-                    ],
-                    12 => a(blend_color[3]),
-                    13 => a(1.0 - blend_color[3]),
-                    14 => a(if rgb { src[3].min(1.0 - dst[3]) } else { 1.0 }),
-                    _ => a(1.0),
-                }
-            };
-            let eq = |e: u32, s: f32, d: f32, sf: f32, df: f32| match e {
-                1 => s * sf - d * df,
-                2 => d * df - s * sf,
-                3 => s.min(d),
-                4 => s.max(d),
-                _ => s * sf + d * df,
-            };
-            let (re, ae) = (func & 7, (func >> 8) & 7);
-            let (rs, rd) = (
-                factor((func >> 16) & 0xF, true),
-                factor((func >> 20) & 0xF, true),
-            );
-            let (as_, ad) = (
-                factor((func >> 24) & 0xF, false),
-                factor((func >> 28) & 0xF, false),
-            );
-            [
-                eq(re, src[0], dst[0], rs[0], rd[0]),
-                eq(re, src[1], dst[1], rs[1], rd[1]),
-                eq(re, src[2], dst[2], rs[2], rd[2]),
-                eq(ae, src[3], dst[3], as_[0], ad[0]),
-            ]
+/// One texture combiner stage, as read from its registers.
+#[derive(Clone, Copy, Default)]
+struct Stage {
+    source: u32,
+    operand: u32,
+    combiner: u32,
+    constant: [f32; 4],
+    /// The stage passes the previous result through unchanged and can be skipped.
+    identity: bool,
+    /// How many of the three colour / alpha inputs the combiner functions read.
+    n_rgb: usize,
+    n_alpha: usize,
+    rgb_scale: f32,
+    alpha_scale: f32,
+}
+
+/// Everything the fragment pipeline needs for one draw call, read from the registers once.
+struct DrawState {
+    stages: [Stage; 6],
+    buffer_color: [f32; 4],
+    update: u32,
+    tex2_uses_tc1: bool,
+    uses_tex: [bool; 3],
+    /// Which interpolated attributes the combiners read.
+    need: [bool; 11],
+    alpha_test: u32,
+    depth_ctl: u32,
+    depth_write: bool,
+    color_write: bool,
+    blend: bool,
+    blend_func: u32,
+    blend_color: [f32; 4],
+    half_w: f32,
+    half_h: f32,
+    vp_x: f32,
+    vp_y: f32,
+    transform: bool,
+    scale: f32,
+    offset: f32,
+    w_buffer: bool,
+    cull: u32,
+    scissor: (i32, i32, i32, i32),
+    tw: i32,
+    th: i32,
+    units: [Option<(Arc<Texture>, Sampler)>; 3],
+}
+
+/// Runs the fragment pipeline for pixel `(x, row)` of a band, with interpolated `attr`.
+fn fragment(
+    st: &DrawState,
+    band: &mut Band<'_>,
+    x: usize,
+    row: usize,
+    depth: f32,
+    attr: &[f32; 11],
+) {
+    let primary = [
+        clamp01(attr[0]),
+        clamp01(attr[1]),
+        clamp01(attr[2]),
+        clamp01(attr[3]),
+    ];
+    let coords = [
+        (attr[4], attr[5]),
+        (attr[7], attr[8]),
+        if st.tex2_uses_tc1 {
+            (attr[7], attr[8])
         } else {
-            src
-        };
-        let px = &mut t.pixels[y * t.width + x];
-        for c in 0..4 {
-            if mask & (1 << c) != 0 {
-                px[c] = (clamp01(out[c]) * 255.0 + 0.5) as u8;
-            }
+            (attr[9], attr[10])
+        },
+    ];
+    let mut tex = [[0.0f32; 4]; 4];
+    for i in 0..3 {
+        if st.uses_tex[i]
+            && let Some((t, s)) = &st.units[i]
+        {
+            tex[i] = t.sample(s, coords[i].0, coords[i].1);
         }
-        t.dirty = true;
-        self.stats.fragments += 1;
     }
+    let color = texenv(st, primary, &tex);
 
-    /// The six texture combiner stages.
-    fn texenv(&self, primary: [f32; 4], tex: &[[f32; 4]; 4]) -> [f32; 4] {
-        let mut previous = [0.0f32; 4];
-        let mut buffer = unpack_color(self.regs[0xFD]);
-        let update = self.regs[0xE0];
-        for stage in 0..6usize {
-            let b = if stage < 4 {
-                0xC0 + 8 * stage
-            } else {
-                0xF0 + 8 * (stage - 4)
-            };
-            let (source, operand, combiner, constant, scale) = (
-                self.regs[b],
-                self.regs[b + 1],
-                self.regs[b + 2],
-                unpack_color(self.regs[b + 3]),
-                self.regs[b + 4],
-            );
-            let fetch = |id: u32| -> [f32; 4] {
-                match id {
-                    0 | 1 => primary,
-                    2 => [0.0; 4],
-                    3..=6 => tex[(id - 3) as usize],
-                    13 => buffer,
-                    14 => constant,
-                    15 => {
-                        if stage == 0 {
-                            tex[0]
-                        } else {
-                            previous
-                        }
-                    }
-                    _ => [0.0; 4],
-                }
-            };
-            let rgb_op = |v: [f32; 4], op: u32| -> [f32; 3] {
-                let one = |x: f32| 1.0 - x;
-                match op {
-                    0 => [v[0], v[1], v[2]],
-                    1 => [one(v[0]), one(v[1]), one(v[2])],
-                    2 => [v[3]; 3],
-                    3 => [one(v[3]); 3],
-                    4 => [v[0]; 3],
-                    5 => [one(v[0]); 3],
-                    8 => [v[1]; 3],
-                    9 => [one(v[1]); 3],
-                    12 => [v[2]; 3],
-                    13 => [one(v[2]); 3],
-                    _ => [v[0], v[1], v[2]],
-                }
-            };
-            let alpha_op = |v: [f32; 4], op: u32| -> f32 {
-                match op {
-                    0 => v[3],
-                    1 => 1.0 - v[3],
-                    2 => v[0],
-                    3 => 1.0 - v[0],
-                    4 => v[1],
-                    5 => 1.0 - v[1],
-                    6 => v[2],
-                    7 => 1.0 - v[2],
-                    _ => v[3],
-                }
-            };
-            let rgb: Vec<[f32; 3]> = (0..3)
-                .map(|i| rgb_op(fetch((source >> (4 * i)) & 0xF), (operand >> (4 * i)) & 0xF))
-                .collect();
-            let al: Vec<f32> = (0..3)
-                .map(|i| {
-                    alpha_op(
-                        fetch((source >> (16 + 4 * i)) & 0xF),
-                        (operand >> (12 + 4 * i)) & 7,
-                    )
-                })
-                .collect();
-            let combine_rgb = combiner & 0xF;
-            let combine_a = (combiner >> 16) & 0xF;
-            let mut out = [0.0f32; 4];
-            let mut dot3 = None;
-            if (6..=7).contains(&combine_rgb) {
-                let d = 4.0
-                    * ((rgb[0][0] - 0.5) * (rgb[1][0] - 0.5)
-                        + (rgb[0][1] - 0.5) * (rgb[1][1] - 0.5)
-                        + (rgb[0][2] - 0.5) * (rgb[1][2] - 0.5));
-                dot3 = Some(clamp01(d));
-            }
-            for c in 0..3 {
-                out[c] = match (combine_rgb, dot3) {
-                    (6 | 7, Some(d)) => d,
-                    _ => combine(combine_rgb, rgb[0][c], rgb[1][c], rgb[2][c]),
-                };
-            }
-            out[3] = match (combine_a, combine_rgb, dot3) {
-                (_, 7, Some(d)) => d,
-                _ => combine(combine_a, al[0], al[1], al[2]),
-            };
-            let rs = [1.0, 2.0, 4.0, 1.0][(scale & 3) as usize];
-            let as_ = [1.0, 2.0, 4.0, 1.0][((scale >> 16) & 3) as usize];
-            for c in 0..3 {
-                out[c] = clamp01(clamp01(out[c]) * rs);
-            }
-            out[3] = clamp01(clamp01(out[3]) * as_);
-            // The "previous buffer" holds the output of the stage before one whose update bit is set.
-            if stage < 5 {
-                let next = stage + 1;
-                if (1..=4).contains(&next) {
-                    if update & (1 << (7 + next)) != 0 {
-                        buffer[..3].copy_from_slice(&out[..3]);
-                    }
-                    if update & (1 << (11 + next)) != 0 {
-                        buffer[3] = out[3];
-                    }
-                }
-            }
-            previous = out;
-        }
-        previous
+    // Alpha test.
+    let a8 = (clamp01(color[3]) * 255.0 + 0.5) as u32;
+    let at = st.alpha_test;
+    if at & 1 != 0 && !compare((at >> 4) & 7, a8, (at >> 8) & 0xFF) {
+        return;
     }
+    let index = row * band.width + x;
+    // Depth test.
+    let dm = st.depth_ctl;
+    let d24 = (clamp01(depth) * 16_777_215.0) as u32;
+    if let Some(d) = band.depth.as_deref_mut()
+        && dm & 1 != 0
+    {
+        if !compare((dm >> 4) & 7, d24, d[index]) {
+            return;
+        }
+        if dm & (1 << 12) != 0 && st.depth_write {
+            d[index] = d24;
+            band.depth_dirty = true;
+        }
+    }
+    // Colour write with blending.
+    if !st.color_write {
+        return;
+    }
+    let mask = (dm >> 8) & 0xF;
+    let src = color.map(clamp01);
+    let out = if st.blend {
+        let dst = band.pixels[index].map(|c| f32::from(c) / 255.0);
+        blend(st, src, dst)
+    } else {
+        src
+    };
+    let px = &mut band.pixels[index];
+    for c in 0..4 {
+        if mask & (1 << c) != 0 {
+            px[c] = (clamp01(out[c]) * 255.0 + 0.5) as u8;
+        }
+    }
+    band.color_dirty = true;
+    band.fragments += 1;
+}
+
+fn blend(st: &DrawState, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
+    let func = st.blend_func;
+    let bc = st.blend_color;
+    let factor = |f: u32, rgb: bool| -> [f32; 3] {
+        let a = |v: f32| [v; 3];
+        match f {
+            0 => a(0.0),
+            1 => a(1.0),
+            2 => [src[0], src[1], src[2]],
+            3 => [1.0 - src[0], 1.0 - src[1], 1.0 - src[2]],
+            4 => [dst[0], dst[1], dst[2]],
+            5 => [1.0 - dst[0], 1.0 - dst[1], 1.0 - dst[2]],
+            6 => a(src[3]),
+            7 => a(1.0 - src[3]),
+            8 => a(dst[3]),
+            9 => a(1.0 - dst[3]),
+            10 => [bc[0], bc[1], bc[2]],
+            11 => [1.0 - bc[0], 1.0 - bc[1], 1.0 - bc[2]],
+            12 => a(bc[3]),
+            13 => a(1.0 - bc[3]),
+            14 => a(if rgb { src[3].min(1.0 - dst[3]) } else { 1.0 }),
+            _ => a(1.0),
+        }
+    };
+    let eq = |e: u32, s: f32, d: f32, sf: f32, df: f32| match e {
+        1 => s * sf - d * df,
+        2 => d * df - s * sf,
+        3 => s.min(d),
+        4 => s.max(d),
+        _ => s * sf + d * df,
+    };
+    let (re, ae) = (func & 7, (func >> 8) & 7);
+    let (rs, rd) = (
+        factor((func >> 16) & 0xF, true),
+        factor((func >> 20) & 0xF, true),
+    );
+    let (as_, ad) = (
+        factor((func >> 24) & 0xF, false),
+        factor((func >> 28) & 0xF, false),
+    );
+    [
+        eq(re, src[0], dst[0], rs[0], rd[0]),
+        eq(re, src[1], dst[1], rs[1], rd[1]),
+        eq(re, src[2], dst[2], rs[2], rd[2]),
+        eq(ae, src[3], dst[3], as_[0], ad[0]),
+    ]
+}
+
+fn rgb_operand(v: [f32; 4], op: u32) -> [f32; 3] {
+    let one = |x: f32| 1.0 - x;
+    match op {
+        1 => [one(v[0]), one(v[1]), one(v[2])],
+        2 => [v[3]; 3],
+        3 => [one(v[3]); 3],
+        4 => [v[0]; 3],
+        5 => [one(v[0]); 3],
+        8 => [v[1]; 3],
+        9 => [one(v[1]); 3],
+        12 => [v[2]; 3],
+        13 => [one(v[2]); 3],
+        _ => [v[0], v[1], v[2]],
+    }
+}
+
+fn alpha_operand(v: [f32; 4], op: u32) -> f32 {
+    match op {
+        1 => 1.0 - v[3],
+        2 => v[0],
+        3 => 1.0 - v[0],
+        4 => v[1],
+        5 => 1.0 - v[1],
+        6 => v[2],
+        7 => 1.0 - v[2],
+        _ => v[3],
+    }
+}
+
+/// The six texture combiner stages.
+fn texenv(st: &DrawState, primary: [f32; 4], tex: &[[f32; 4]; 4]) -> [f32; 4] {
+    let mut previous = [0.0f32; 4];
+    let mut buffer = st.buffer_color;
+    for (stage, cfg) in st.stages.iter().enumerate() {
+        if cfg.identity {
+            continue;
+        }
+        let fetch = |id: u32| -> [f32; 4] {
+            match id {
+                0 | 1 => primary,
+                2 => [0.0; 4],
+                3..=6 => tex[(id - 3) as usize],
+                13 => buffer,
+                14 => cfg.constant,
+                15 => {
+                    if stage == 0 {
+                        tex[0]
+                    } else {
+                        previous
+                    }
+                }
+                _ => [0.0; 4],
+            }
+        };
+        let mut rgb = [[0.0f32; 3]; 3];
+        let mut al = [0.0f32; 3];
+        for i in 0..cfg.n_rgb {
+            rgb[i] = rgb_operand(
+                fetch((cfg.source >> (4 * i)) & 0xF),
+                (cfg.operand >> (4 * i)) & 0xF,
+            );
+        }
+        for i in 0..cfg.n_alpha {
+            al[i] = alpha_operand(
+                fetch((cfg.source >> (16 + 4 * i)) & 0xF),
+                (cfg.operand >> (12 + 4 * i)) & 7,
+            );
+        }
+        let combine_rgb = cfg.combiner & 0xF;
+        let combine_a = (cfg.combiner >> 16) & 0xF;
+        let mut out = [0.0f32; 4];
+        let dot3 = (6..=7).contains(&combine_rgb).then(|| {
+            clamp01(
+                4.0 * ((rgb[0][0] - 0.5) * (rgb[1][0] - 0.5)
+                    + (rgb[0][1] - 0.5) * (rgb[1][1] - 0.5)
+                    + (rgb[0][2] - 0.5) * (rgb[1][2] - 0.5)),
+            )
+        });
+        for c in 0..3 {
+            out[c] = match dot3 {
+                Some(d) => d,
+                None => combine(combine_rgb, rgb[0][c], rgb[1][c], rgb[2][c]),
+            };
+        }
+        out[3] = match (combine_rgb, dot3) {
+            (7, Some(d)) => d,
+            _ => combine(combine_a, al[0], al[1], al[2]),
+        };
+        for c in 0..3 {
+            out[c] = clamp01(clamp01(out[c]) * cfg.rgb_scale);
+        }
+        out[3] = clamp01(clamp01(out[3]) * cfg.alpha_scale);
+        // The "previous buffer" holds the output of the stage before one whose update bit is set.
+        let next = stage + 1;
+        if (1..=4).contains(&next) {
+            if st.update & (1 << (7 + next)) != 0 {
+                buffer[..3].copy_from_slice(&out[..3]);
+            }
+            if st.update & (1 << (11 + next)) != 0 {
+                buffer[3] = out[3];
+            }
+        }
+        previous = out;
+    }
+    previous
 }
 
 /// One scalar combiner function on three inputs.

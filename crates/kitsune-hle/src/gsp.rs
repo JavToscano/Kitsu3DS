@@ -179,6 +179,11 @@ impl Gsp {
 
     /// Executes the memory-side effects of a GX command, logging (not failing on) errors.
     fn execute(&mut self, ctx: &mut ServiceContext<'_>, w: &[u32; 8]) {
+        if matches!(w[0] as u8, 0 | 2 | 3 | 4)
+            && let Err(e) = self.pica.sync(ctx.mem)
+        {
+            ctx.log(Self::NAME, format!("render target write-back failed: {e}"));
+        }
         let result = match w[0] as u8 {
             0 => transfer::dma(ctx.mem, w[1], w[2], w[3]),
             2 => {
@@ -193,6 +198,7 @@ impl Gsp {
                 }
                 r
             }
+            1 if std::env::var_os("KITSUNE_NO_GPU").is_some() => Ok(()),
             1 => self.pica.run_list(ctx.mem, w[1], w[2]),
             3 => {
                 self.dirty = true;
