@@ -205,15 +205,20 @@ Lo observado:
   Las transferencias de pantalla de la intro copian `0x1F0A0800→0x1F000000` (superior) y
   `0x1F08C800→0x1F300000` (inferior) con flags `0x1004`; ninguna usa la región del bosque, así que
   la pantalla compuesta se arma en otro sitio.
+- **Diferencial del framebuffer final (2026-11-29).** En la misma escena, el buffer superior
+  `0x1F300000` tiene en Azahar la imagen del bosque (20 070 colores distintos) y en nosotros está
+  **todo a cero**. Además, en nuestra ejecución `--watch` no ve **ninguna** escritura a
+  `0x1F300000` y `--watch-read` no ve **ninguna** lectura de las texturas del bosque
+  (`0x1F17E000`, `0x1F22F000`, `0x1F255000`), aunque esos bytes existen en VRAM. Es decir, la
+  composición que produce el buffer final y que muestrea el bosque no ocurre en nuestro emulador.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: identificar la dirección del **framebuffer final** que lee el GSP
-(descripción en memoria compartida; `decode_framebuffer` en `gsp.rs`) y el buffer de salida de la
-transferencia (`0x1F000000`/`0x1F300000`), y leer los mismos en Azahar en la escena. Como las
-texturas del bosque ya coinciden, la diferencia estará en ese buffer final: si en Azahar tiene el
-bosque y en nosotros no, revisar `kitsune-gpu/src/transfer.rs` (formatos/flags `0x1004`, escalado)
-y la composición que escribe la entrada de la transferencia.
+Siguiente paso propuesto: comparar la **descripción de framebuffer** que el juego pasa al GSP
+(`SetBufferSwap`; `left`/stride/formato leídos por `capture_screen` en `gsp.rs`) entre Azahar y
+nosotros en la escena, y averiguar qué escribe `0x1F300000` en Azahar (dibujo de GPU o
+display-transfer). Si la descripción coincide, el fallo está en la composición que muestrea las
+texturas del bosque y escribe ese buffer; si no, en la ruta GSP/SetBufferSwap.
 
 ## Otros problemas conocidos
 
