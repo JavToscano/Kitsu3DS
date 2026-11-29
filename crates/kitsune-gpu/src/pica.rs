@@ -375,7 +375,11 @@ impl Pica {
     }
 
     fn note(&mut self, msg: String) {
-        if self.notes.len() >= 200 {
+        let cap = std::env::var("KITSUNE_GPU_NOTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200);
+        if self.notes.len() >= cap {
             self.notes.remove(0);
         }
         self.notes.push(msg);

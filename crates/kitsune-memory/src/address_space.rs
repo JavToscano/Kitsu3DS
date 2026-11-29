@@ -71,6 +71,9 @@ pub struct AddressSpace {
     watched: Vec<u32>,
     watch_log: Vec<WatchHit>,
     code_epoch: u64,
+    /// Addresses whose reads are logged (debugging aid), and the log.
+    read_watched: Vec<u32>,
+    read_log: std::cell::RefCell<Vec<WatchHit>>,
 }
 
 /// A write that touched a watched address (a debugging aid).
@@ -121,6 +124,8 @@ impl AddressSpace {
             watched: Vec::new(),
             watch_log: Vec::new(),
             code_epoch: 0,
+            read_watched: Vec::new(),
+            read_log: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -130,19 +135,27 @@ impl AddressSpace {
         self.watched.push(address);
     }
 
+    /// Logs every guest read that covers `address` (debugging aid); the hits come out through
+    /// [`take_watch_hits`](Self::take_watch_hits) with empty `bytes`.
+    pub fn watch_reads(&mut self, address: u32) {
+        self.read_watched.push(address);
+    }
+
     /// Whether any address is being watched.
     pub fn is_watching(&self) -> bool {
-        !self.watched.is_empty()
+        !self.watched.is_empty() || !self.read_watched.is_empty()
     }
 
     /// Whether any write to a watched address is waiting to be collected.
     pub fn has_watch_hits(&self) -> bool {
-        !self.watch_log.is_empty()
+        !self.watch_log.is_empty() || !self.read_log.borrow().is_empty()
     }
 
     /// Takes the recorded writes to watched addresses.
     pub fn take_watch_hits(&mut self) -> Vec<WatchHit> {
-        std::mem::take(&mut self.watch_log)
+        let mut hits = std::mem::take(&mut self.watch_log);
+        hits.append(&mut self.read_log.borrow_mut());
+        hits
     }
 
     fn note_write(&mut self, address: u32, bytes: &[u8]) {
@@ -353,6 +366,18 @@ impl AddressSpace {
 
     #[inline(always)]
     fn read_n<const N: usize>(&self, address: u32, need: Perm, what: &str) -> Result<[u8; N]> {
+        if !self.read_watched.is_empty() && need == Perm::R {
+            let end = address.wrapping_add(N as u32);
+            for &w in &self.read_watched {
+                if w >= address && w < end {
+                    self.read_log.borrow_mut().push(WatchHit {
+                        watched: w,
+                        address,
+                        bytes: Vec::new(),
+                    });
+                }
+            }
+        }
         let off = (address % PAGE_SIZE) as usize;
         let mut out = [0u8; N];
         if off + N <= PAGE {

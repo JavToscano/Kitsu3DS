@@ -65,6 +65,17 @@ fn main() {
             memory.watch(addr);
         }
     }
+    // `--watch-read <hex address>` logs the pc of every guest read of that address.
+    for w in args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--watch-read")
+        .filter_map(|(i, _)| args.get(i + 1))
+    {
+        if let Ok(addr) = u32::from_str_radix(w.trim_start_matches("0x"), 16) {
+            memory.watch_reads(addr);
+        }
+    }
     kernel.tick_limit = Some(frames * kitsune_hle::gsp::TICKS_PER_FRAME);
     kernel.trace_svcs = args.iter().any(|a| a == "--trace-svcs");
     // `--trace-from <frame>` limits `--trace-svcs` to the time after that frame.
@@ -159,10 +170,17 @@ fn main() {
             let slice = left.min(1009);
             let r = kernel.run(&mut memory, slice);
             // Sample every runnable thread (a blocked thread's pc says nothing about what runs).
+            let from = args
+                .iter()
+                .position(|a| a == "--profile-from")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+                * kitsune_hle::gsp::TICKS_PER_FRAME;
             for t in kernel
                 .threads
                 .iter()
-                .filter(|t| t.state == ThreadState::Ready)
+                .filter(|t| t.state == ThreadState::Ready && kernel.ticks() >= from)
             {
                 *profile.entry(t.cpu.regs[15] & !0x3F).or_default() += 1;
             }
@@ -231,7 +249,7 @@ fn main() {
     {
         println!("screens captured {} time(s)", sink.captures);
         println!("gpu: {:?}", sink.gpu);
-        for n in sink.gpu_notes.iter().rev().take(80).rev() {
+        for n in sink.gpu_notes.iter() {
             println!("  gpu note: {n}");
         }
         for (name, img) in [("top", &sink.top), ("bottom", &sink.bottom)] {
@@ -291,6 +309,23 @@ fn main() {
             })
             .collect();
         println!("  memory at {addr:#010x}: {}", words.join(" "));
+        // `--peek-len <words>` prints more.
+        if let Some(n) = args
+            .iter()
+            .position(|a| a == "--peek-len")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            for row in 1..n.div_ceil(8) {
+                let line: Vec<String> = (0..8)
+                    .map(|i| match memory.read_u32(addr + row * 32 + i * 4) {
+                        Ok(w) => format!("{w:08x}"),
+                        Err(_) => "--------".to_string(),
+                    })
+                    .collect();
+                println!("  memory at {:#010x}: {}", addr + row * 32, line.join(" "));
+            }
+        }
     }
     if args.iter().any(|a| a == "--regions") {
         for r in memory.regions() {
@@ -366,9 +401,13 @@ fn main() {
                 watched,
                 bytes,
             } => {
-                println!(
-                    "  watch {watched:#010x}: thread {thread} pc={pc:#010x} wrote {bytes:02x?}"
-                )
+                if bytes.is_empty() {
+                    println!("  watch {watched:#010x}: thread {thread} pc={pc:#010x} read");
+                } else {
+                    println!(
+                        "  watch {watched:#010x}: thread {thread} pc={pc:#010x} wrote {bytes:02x?}"
+                    )
+                }
             }
             KernelEvent::ServiceLog { service, message } => println!("  [{service}] {message}"),
             KernelEvent::ThreadSwitch { from, to } => println!("  switch {from} -> {to}"),

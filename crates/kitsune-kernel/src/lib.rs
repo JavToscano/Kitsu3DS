@@ -182,9 +182,14 @@ pub struct Kernel {
     pub(crate) next_session: u32,
 }
 
-const MAX_EVENTS: usize = 100_000;
+const MAX_EVENTS: usize = 20_000_000;
 
 impl Kernel {
+    /// Virtual time elapsed, in ticks.
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
     /// Creates a kernel with the given configuration and no services except the built-in `srv:`.
     pub fn new(config: KernelConfig) -> Self {
         Self {
