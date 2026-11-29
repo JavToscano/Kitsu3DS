@@ -185,6 +185,20 @@ pub struct Kernel {
 const MAX_EVENTS: usize = 20_000_000;
 
 impl Kernel {
+    /// Starts (or stops) counting how often each instruction address executes.
+    pub fn set_coverage(&mut self, on: bool) {
+        let cache = self.decode_cache.get_or_insert_with(Default::default);
+        cache.coverage = on.then(Default::default);
+    }
+
+    /// Takes the execution counts gathered since [`Kernel::set_coverage`].
+    pub fn take_coverage(&mut self) -> std::collections::HashMap<u32, u64> {
+        self.decode_cache
+            .as_mut()
+            .and_then(|c| c.coverage.take())
+            .unwrap_or_default()
+    }
+
     /// Virtual time elapsed, in ticks.
     pub fn ticks(&self) -> u64 {
         self.ticks

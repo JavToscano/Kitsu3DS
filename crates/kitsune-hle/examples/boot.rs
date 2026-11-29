@@ -164,7 +164,47 @@ fn main() {
     );
     // `--profile` runs in short slices and prints where thread 1 was found (a sampling profiler).
     let mut profile: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
-    let outcome = if args.iter().any(|a| a == "--profile") {
+    // `--cover <from frame>:<frames>:<out file>` runs to `from`, then records every executed
+    // address for `frames` frames and writes `address count` lines to the file.
+    let cover = args
+        .iter()
+        .position(|a| a == "--cover")
+        .and_then(|i| args.get(i + 1))
+        .map(|spec| {
+            let p: Vec<&str> = spec.splitn(3, ':').collect();
+            (
+                p[0].parse::<u64>().expect("from frame"),
+                p[1].parse::<u64>().expect("frames"),
+                p[2].to_string(),
+            )
+        });
+    let mut cover_outcome = None;
+    if let Some((from, count, file)) = &cover {
+        let saved = kernel.tick_limit;
+        kernel.tick_limit = Some(from * kitsune_hle::gsp::TICKS_PER_FRAME);
+        let r = kernel.run(&mut memory, max_steps);
+        if matches!(r, Ok(RunOutcome::TickLimit)) {
+            kernel.set_coverage(true);
+            kernel.tick_limit = Some((from + count) * kitsune_hle::gsp::TICKS_PER_FRAME);
+            let r2 = kernel.run(&mut memory, max_steps);
+            let cov = kernel.take_coverage();
+            let mut lines: Vec<(u32, u64)> = cov.into_iter().collect();
+            lines.sort();
+            let text: String = lines
+                .iter()
+                .map(|(a, c)| format!("{a:08x} {c}\n"))
+                .collect();
+            std::fs::write(file, text).expect("cannot write coverage");
+            println!("coverage: {} addresses written to {file}", lines.len());
+            cover_outcome = Some(r2);
+        } else {
+            cover_outcome = Some(r);
+        }
+        let _ = saved;
+    }
+    let outcome = if let Some(o) = cover_outcome {
+        o
+    } else if args.iter().any(|a| a == "--profile") {
         let mut left = max_steps;
         loop {
             let slice = left.min(1009);

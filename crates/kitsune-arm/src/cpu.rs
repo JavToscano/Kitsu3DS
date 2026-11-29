@@ -71,6 +71,8 @@ pub struct DecodeCache {
     /// `epoch`; saves fetching and hashing the instruction word.
     by_pc: Vec<Option<(u32, Decoded, u8)>>,
     epoch: u64,
+    /// When set, the number of times each address was executed (a debugging aid).
+    pub coverage: Option<std::collections::HashMap<u32, u64>>,
 }
 
 const DECODE_CACHE: usize = 1 << 14;
@@ -83,6 +85,7 @@ impl Default for DecodeCache {
             thumb: vec![None; DECODE_CACHE],
             by_pc: vec![None; PC_CACHE],
             epoch: u64::MAX,
+            coverage: None,
         }
     }
 }
@@ -255,6 +258,9 @@ impl Cpu {
         cache: &mut DecodeCache,
     ) -> Result<StepEvent> {
         let pc = self.regs[15];
+        if let Some(c) = cache.coverage.as_mut() {
+            *c.entry(pc).or_default() += 1;
+        }
         let epoch = mem.code_epoch();
         let tag = pc | u32::from(self.thumb);
         let pc_slot = ((pc >> 1) as usize) & (PC_CACHE - 1);

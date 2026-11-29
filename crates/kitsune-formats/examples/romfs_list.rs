@@ -15,6 +15,11 @@ fn main() {
         Ncch::parse(&src, ncsd.partition(0).expect("no partition 0").offset).expect("bad NCCH");
     let romfs = ncch.romfs(&src).expect("no readable RomFS");
     for f in romfs.files.iter().filter(|f| f.path.contains(filter)) {
-        println!("{:#010x} {}", f.size, f.path);
+        println!(
+            "{:#010x} {:#010x} {}",
+            f.size,
+            f.offset.wrapping_sub(romfs.level3_offset),
+            f.path
+        );
     }
 }
