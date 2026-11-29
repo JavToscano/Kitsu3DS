@@ -51,3 +51,40 @@ fn real_decrypted_cci() {
         first.size
     );
 }
+
+#[test]
+fn every_cro_in_the_real_romfs_parses() {
+    use kitsune_formats::cro::{CroHeader, segment_type, segments};
+    let Some(path) = local_dump() else {
+        eprintln!("SKIPPED: no .3ds in tests/local/");
+        return;
+    };
+    let src = SeekSource::new(std::fs::File::open(path).unwrap()).unwrap();
+    let ncsd = Ncsd::parse(&src).unwrap();
+    let ncch = Ncch::parse(&src, ncsd.partition(0).unwrap().offset).unwrap();
+    let romfs = ncch.romfs(&src).unwrap();
+    let mut count = 0;
+    for f in romfs
+        .files
+        .iter()
+        .filter(|f| f.path.ends_with(".cro") || f.path.ends_with(".crs"))
+    {
+        let data = romfs.read_file(&src, &f.path).unwrap();
+        let h = CroHeader::parse(&data).unwrap_or_else(|e| panic!("{}: {e}", f.path));
+        assert!(!h.fixed, "{} is a file, so it is not fixed up", f.path);
+        let segs = segments(&data, &h);
+        // 3dbrew: at most one code, one data and one bss segment (empty padding entries exist).
+        for kind in [segment_type::CODE, segment_type::DATA, segment_type::BSS] {
+            assert!(
+                segs.iter()
+                    .filter(|s| s.kind == kind && s.size != 0)
+                    .count()
+                    <= 1,
+                "{}: more than one segment of type {kind}",
+                f.path
+            );
+        }
+        count += 1;
+    }
+    assert!(count > 0, "the dump has CRO modules");
+}

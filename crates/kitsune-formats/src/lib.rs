@@ -7,6 +7,7 @@
 //! Not implemented yet: hash-tree verification, CIA, 3DSX, ELF.
 
 pub mod blz;
+pub mod cro;
 pub mod exefs;
 pub mod exheader;
 pub mod inspect;
