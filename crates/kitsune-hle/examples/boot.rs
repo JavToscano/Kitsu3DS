@@ -278,6 +278,18 @@ fn main() {
         }
     }
     println!("open handles: {}", kernel.handles.len());
+    if let Some(list) = args
+        .iter()
+        .position(|a| a == "--handles")
+        .and_then(|i| args.get(i + 1))
+    {
+        for h in list
+            .split(',')
+            .filter_map(|h| u32::from_str_radix(h, 16).ok())
+        {
+            println!("  handle {h:#x}: {:?}", kernel.handles.get(h));
+        }
+    }
     for t in &kernel.threads {
         let state = match &t.state {
             ThreadState::Ready => "ready".to_string(),

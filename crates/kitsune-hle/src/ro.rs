@@ -390,6 +390,8 @@ pub struct Ro {
     /// The CRS plus every loaded CRO, in load order (the CRS is first once initialised).
     modules: Vec<Module>,
     initialized: bool,
+    /// Messages produced while linking, flushed to the log by the next command.
+    pending_log: Vec<String>,
     /// Distance between a heap address and its alias address, learned from `Initialize`
     /// (3dbrew: addresses at or above 0x08000000 are shifted by a constant).
     map_delta: u32,
@@ -574,6 +576,28 @@ impl Ro {
             }
         }
         self.modules[idx].linked = true;
+        let m = &self.modules[idx];
+        let missing: Vec<&str> = m
+            .named_imports
+            .iter()
+            .zip(&m.named_done)
+            .filter(|(_, done)| !**done)
+            .map(|((n, _), _)| n.as_str())
+            .collect();
+        let anon_missing = m.anonymous_done.iter().filter(|d| !**d).count();
+        let idx_missing = m.indexed_done.iter().filter(|d| !**d).count();
+        if !missing.is_empty() || anon_missing + idx_missing > 0 {
+            let shown: Vec<&str> = missing.iter().take(12).copied().collect();
+            let line = format!(
+                "\"{}\": unresolved after link: {} named {:?}, {} indexed, {} anonymous",
+                m.name,
+                missing.len(),
+                shown,
+                idx_missing,
+                anon_missing
+            );
+            self.pending_log.push(line);
+        }
         Ok(())
     }
 
@@ -855,6 +879,9 @@ impl HleService for Ro {
             cmd::LOAD_CRO_NEW => Ok(ctx.unsupported_command(Self::NAME, request)),
             _ => Ok(ctx.unsupported_command(Self::NAME, request)),
         };
+        for line in std::mem::take(&mut self.pending_log) {
+            ctx.log(Self::NAME, line);
+        }
         Ok(match reply {
             Ok(r) => r,
             Err(code) => {

@@ -332,6 +332,9 @@ pub struct Pica {
     pub notes: Vec<String>,
     /// When set, every draw is described in [`Pica::notes`] (the last 200 are kept).
     pub trace: bool,
+    /// Counts of writes to selected trigger registers (when tracing).
+    pub reg_hits: HashMap<u32, u64>,
+    jump_depth: u32,
 }
 
 impl std::fmt::Debug for Pica {
@@ -371,7 +374,16 @@ impl Pica {
             stats: Stats::default(),
             notes: Vec::new(),
             trace: false,
+            reg_hits: HashMap::new(),
+            jump_depth: 0,
         }
+    }
+
+    fn note_hits(&mut self) {
+        let mut hits: Vec<_> = self.reg_hits.iter().map(|(k, v)| (*k, *v)).collect();
+        hits.sort();
+        let msg = format!("register hits {hits:x?}");
+        self.notes.push(msg);
     }
 
     fn note(&mut self, msg: String) {
@@ -388,6 +400,13 @@ impl Pica {
     /// Runs the command list of `size` bytes at guest virtual address `addr`.
     pub fn run_list(&mut self, mem: &mut AddressSpace, addr: u32, size: u32) -> Result<()> {
         self.stats.lists += 1;
+        self.run_list_at(mem, addr, size)
+    }
+
+    fn run_list_at(&mut self, mem: &mut AddressSpace, addr: u32, size: u32) -> Result<()> {
+        if self.trace && self.stats.lists % 500 == 0 {
+            self.note_hits();
+        }
         let words = mem.read_bytes(addr, (size & !7) as usize)?;
         let word =
             |i: usize| u32::from_le_bytes(words[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
@@ -502,6 +521,10 @@ impl Pica {
             }
         }
         self.regs[id] = v;
+        if self.trace && matches!(id, 0x23C | 0x23D | 0x22F | 0x231 | 0x22E) {
+            self.stats.skipped += 0;
+            *self.reg_hits.entry(id as u32).or_default() += 1;
+        }
         match id {
             // Colour/depth buffer geometry changes: write back and drop cached targets.
             0x116 | 0x117 | 0x11C | 0x11D | 0x11E => {
@@ -548,6 +571,21 @@ impl Pica {
                         self.fixed[self.fixed_index] = comps;
                     }
                     self.fixed_index += 1;
+                }
+            }
+            // CMDBUF_JUMP0/1: run the command buffer set up in the SIZE/ADDR registers of that
+            // channel (addresses and sizes in 8-byte units), then continue the current list.
+            0x23C | 0x23D if v & 1 != 0 && self.jump_depth < 8 => {
+                let ch = id - 0x23C;
+                let size = (self.regs[0x238 + ch] & 0x1F_FFFF) << 3;
+                let phys = self.regs[0x23A + ch] << 3;
+                if let Some(base) = phys_to_virt(phys) {
+                    self.jump_depth += 1;
+                    let r = self.run_list_at(mem, base, size);
+                    self.jump_depth -= 1;
+                    r?;
+                } else {
+                    self.stats.skipped += 1;
                 }
             }
             0x22E => self.draw(mem, false)?,
@@ -718,6 +756,9 @@ impl Pica {
         }
         self.load_depth(mem);
         let count = self.regs[0x228] as usize;
+        if self.trace && count == 0 {
+            *self.reg_hits.entry(0x2280).or_default() += 1;
+        }
         let first = self.regs[0x22A] as usize;
         let base = (self.regs[0x200] & 0x0FFF_FFFF) << 3;
         let indices: Vec<usize> = if indexed {

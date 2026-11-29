@@ -59,6 +59,30 @@ impl Kernel {
         cpu: &mut Cpu,
         mem: &mut AddressSpace,
     ) -> Result<SvcOutcome> {
+        let args = [cpu.regs[0], cpu.regs[1], cpu.regs[2], cpu.regs[3]];
+        let outcome = self.svc_inner(number, cpu, mem)?;
+        // With tracing on, report calls that return an error code (bit 31 set in r0 and a
+        // result-looking value), since software often ignores them.
+        if self.trace_svcs
+            && self.ticks >= self.trace_from_tick
+            && matches!(outcome, SvcOutcome::Continue)
+            && cpu.regs[0] & 0xC000_0000 == 0xC000_0000
+            && !matches!(number, 0x21..=0x25 | 0x28 | 0x32)
+        {
+            self.record(KernelEvent::ServiceLog {
+                service: format!("svc {number:#04x}"),
+                message: format!("{args:x?} returned {:#010x}", cpu.regs[0]),
+            });
+        }
+        Ok(outcome)
+    }
+
+    fn svc_inner(
+        &mut self,
+        number: u32,
+        cpu: &mut Cpu,
+        mem: &mut AddressSpace,
+    ) -> Result<SvcOutcome> {
         self.ticks += 1_000; // fixed SVC cost on the virtual clock
         if self.trace_svcs && self.ticks >= self.trace_from_tick {
             let args = [cpu.regs[0], cpu.regs[1], cpu.regs[2], cpu.regs[3]];
@@ -636,11 +660,27 @@ impl Kernel {
                     r?
                 }
                 None => {
-                    self.record(KernelEvent::UnsupportedService { name: service });
+                    self.record(KernelEvent::UnsupportedService {
+                        name: service.clone(),
+                    });
                     IpcResponse::result(req.command_id, ResultCode::INVALID_COMMAND_HEADER)
                 }
             },
         };
+        // A reply whose result word is an error is worth a diagnostic line: services report
+        // failures to software, which often swallows them.
+        if let Some(&code) = response.words().get(1)
+            && code != 0
+            && code != ResultCode::SUCCESS.0
+        {
+            self.record(KernelEvent::ServiceLog {
+                service: service.clone(),
+                message: format!(
+                    "reply to command {:#06x} is an error: {code:#010x}",
+                    words[0] >> 16
+                ),
+            });
+        }
         for (i, w) in response.words().iter().enumerate() {
             mem.write_u32(base.wrapping_add(i as u32 * 4), *w)?;
         }
