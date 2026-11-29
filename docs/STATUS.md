@@ -198,15 +198,22 @@ Lo observado:
   buffers `0x1F070800` (todo negro `00 00 00 ff`) y `0x1F0FD000` (todo `80 80 00 ff`) son
   **idénticos en ambos**, así que no contienen el bosque. El contenido se arma desde otro buffer o
   pase, y el fallo está en la composición/render, no en estos dos.
+- **Diferencial de VRAM (2026-11-29).** Leí toda la VRAM (`0x1F000000..0x1F600000`) en Azahar y en
+  nosotros en la escena: las texturas del bosque (`0x1F17E000..0x1F26xxxx`, con muchos verdes y
+  alta diversidad de color) son **idénticas byte a byte** en ambos. Es decir, la subida de texturas
+  y los recursos coinciden; el fallo está en el render/composición/display-transfer, no en la carga.
+  Las transferencias de pantalla de la intro copian `0x1F0A0800→0x1F000000` (superior) y
+  `0x1F08C800→0x1F300000` (inferior) con flags `0x1004`; ninguna usa la región del bosque, así que
+  la pantalla compuesta se arma en otro sitio.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: localizar en Azahar **dónde está el bosque en memoria** (buscar por los
-colores del bosque en VRAM `0x1F000000..0x1F600000` y en el heap lineal `0x14000000..0x16B48000`),
-y comparar esos mismos buffers con nuestra ejecución en el mismo punto. El buffer que en Azahar
-tiene el bosque y en nosotros no dirá si falla la subida de textura (display transfer/copy), el
-shader/combinador o la composición. Los dos candidatos obvios (`0x1F070800`, `0x1F0FD000`) ya
-coinciden en ambos y no son el contenido.
+Siguiente paso propuesto: identificar la dirección del **framebuffer final** que lee el GSP
+(descripción en memoria compartida; `decode_framebuffer` en `gsp.rs`) y el buffer de salida de la
+transferencia (`0x1F000000`/`0x1F300000`), y leer los mismos en Azahar en la escena. Como las
+texturas del bosque ya coinciden, la diferencia estará en ese buffer final: si en Azahar tiene el
+bosque y en nosotros no, revisar `kitsune-gpu/src/transfer.rs` (formatos/flags `0x1004`, escalado)
+y la composición que escribe la entrada de la transferencia.
 
 ## Otros problemas conocidos
 
