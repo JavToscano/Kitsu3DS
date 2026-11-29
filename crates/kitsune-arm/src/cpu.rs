@@ -4,6 +4,7 @@
 //! `rd == rn` on loads, PC as a multiply operand, ...) return `UnsupportedInstruction` instead of
 //! picking an arbitrary result.
 
+use crate::Decoded;
 use crate::decode::{
     Condition, DpOp, DualMulOp, ExSize, ExtKind, HalfMulOp, Inst, MemKind, MemOffset, Operand2,
     ParKind, ParOp, RevOp, SatArithOp, Shift, decode,
@@ -58,6 +59,38 @@ fn add_with_carry(a: u32, b: u32, carry_in: bool) -> (u32, bool, bool) {
     let carry = wide > u64::from(u32::MAX);
     let overflow = ((a ^ result) & (b ^ result)) >> 31 != 0;
     (result, carry, overflow)
+}
+
+/// Decoding is a pure function of the instruction bits, so decoded instructions are cached in
+/// small direct-mapped tables (programs run the same code over and over). One cache serves every
+/// thread of a process.
+pub struct DecodeCache {
+    arm: Vec<Option<(u32, Decoded)>>,
+    thumb: Vec<Option<(u64, (Decoded, u8))>>,
+}
+
+const DECODE_CACHE: usize = 1 << 14;
+
+impl Default for DecodeCache {
+    fn default() -> Self {
+        Self {
+            arm: vec![None; DECODE_CACHE],
+            thumb: vec![None; DECODE_CACHE],
+        }
+    }
+}
+
+fn arm_slot(word: u32) -> usize {
+    ((word ^ (word >> 14) ^ (word >> 7)) as usize) & (DECODE_CACHE - 1)
+}
+
+fn thumb_slot(key: u64) -> usize {
+    ((key ^ (key >> 13) ^ (key >> 29)) as usize) & (DECODE_CACHE - 1)
+}
+
+thread_local! {
+    /// Used by [`Cpu::step`], for callers that do not keep a [`DecodeCache`] of their own.
+    static SHARED: std::cell::RefCell<DecodeCache> = std::cell::RefCell::new(DecodeCache::default());
 }
 
 impl Cpu {
@@ -184,7 +217,16 @@ impl Cpu {
     }
 
     /// Executes one instruction.
-    pub fn step(&mut self, mem: &mut dyn Memory) -> Result<StepEvent> {
+    pub fn step<M: Memory + ?Sized>(&mut self, mem: &mut M) -> Result<StepEvent> {
+        SHARED.with(|c| self.step_with(mem, &mut c.borrow_mut()))
+    }
+
+    /// Like [`Cpu::step`], decoding through `cache`.
+    pub fn step_with<M: Memory + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        cache: &mut DecodeCache,
+    ) -> Result<StepEvent> {
         let pc = self.regs[15];
         let (decoded, size) = if self.thumb {
             let hw = mem.fetch_u16(pc)?;
@@ -193,14 +235,31 @@ impl Cpu {
             } else {
                 None
             };
-            crate::thumb::decode_thumb(hw, second)
-                .map_err(|e| e.with_context("pc", format!("{pc:#010x}")))?
+            let key = u64::from(hw)
+                | (u64::from(second.unwrap_or(0)) << 16)
+                | (u64::from(second.is_some()) << 32);
+            let slot = thumb_slot(key);
+            match cache.thumb[slot] {
+                Some((k, hit)) if k == key => hit,
+                _ => {
+                    let d = crate::thumb::decode_thumb(hw, second)
+                        .map_err(|e| e.with_context("pc", format!("{pc:#010x}")))?;
+                    cache.thumb[slot] = Some((key, d));
+                    d
+                }
+            }
         } else {
             let word = mem.fetch_u32(pc)?;
-            (
-                decode(word).map_err(|e| e.with_context("pc", format!("{pc:#010x}")))?,
-                4,
-            )
+            let slot = arm_slot(word);
+            match cache.arm[slot] {
+                Some((w, hit)) if w == word => (hit, 4),
+                _ => {
+                    let d =
+                        decode(word).map_err(|e| e.with_context("pc", format!("{pc:#010x}")))?;
+                    cache.arm[slot] = Some((word, d));
+                    (d, 4)
+                }
+            }
         };
         let size = u32::from(size);
         if !self.passes(decoded.cond) {
@@ -407,9 +466,9 @@ impl Cpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn exec_single(
+    fn exec_single<M: Memory + ?Sized>(
         &mut self,
-        mem: &mut dyn Memory,
+        mem: &mut M,
         next_pc: &mut u32,
         load: bool,
         kind: MemKind,
@@ -498,9 +557,9 @@ impl Cpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn exec_block(
+    fn exec_block<M: Memory + ?Sized>(
         &mut self,
-        mem: &mut dyn Memory,
+        mem: &mut M,
         next_pc: &mut u32,
         load: bool,
         pre: bool,
@@ -627,7 +686,7 @@ impl Cpu {
         }
     }
 
-    fn exec_extra(&mut self, mem: &mut dyn Memory, inst: Inst) -> Result<()> {
+    fn exec_extra<M: Memory + ?Sized>(&mut self, mem: &mut M, inst: Inst) -> Result<()> {
         let pc = self.regs[15];
         match inst {
             Inst::Hint { .. } | Inst::Pld => {}
@@ -1020,9 +1079,9 @@ impl Cpu {
         Ok(())
     }
 
-    fn exec_exclusive(
+    fn exec_exclusive<M: Memory + ?Sized>(
         &mut self,
-        mem: &mut dyn Memory,
+        mem: &mut M,
         load: bool,
         size: ExSize,
         rn: u8,

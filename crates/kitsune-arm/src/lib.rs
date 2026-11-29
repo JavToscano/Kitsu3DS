@@ -18,7 +18,7 @@ mod tests;
 #[cfg(test)]
 mod thumb_programs;
 
-pub use cpu::{Cpu, StepEvent};
+pub use cpu::{Cpu, DecodeCache, StepEvent};
 pub use decode::{Condition, Decoded, Inst, decode};
 pub use memory::{FlatMemory, Memory};
 pub use thumb::decode_thumb;

@@ -1024,9 +1024,34 @@ fn render_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>) {
             let y = st.th - 1 - row;
             let py = y as f32 + 0.5;
             let px0 = p.min_x as f32 + 0.5;
-            let mut w0 = (c0 + a0 * px0 + b0 * py) * p.inv_area;
-            let mut w1 = (c1 + a1 * px0 + b1 * py) * p.inv_area;
-            for x in p.min_x..=p.max_x {
+            let w0_start = (c0 + a0 * px0 + b0 * py) * p.inv_area;
+            let w1_start = (c1 + a1 * px0 + b1 * py) * p.inv_area;
+            // Weights change linearly along the row (w2 = 1 - w0 - w1): find the span of x
+            // where all three are non-negative instead of testing every pixel of the box.
+            let d2 = -(d0 + d1);
+            let w2_start = 1.0 - w0_start - w1_start;
+            let (mut lo, mut hi) = (0i32, p.max_x - p.min_x);
+            for (w, d) in [(w0_start, d0), (w1_start, d1), (w2_start, d2)] {
+                if d > 0.0 {
+                    // Increasing: non-negative from ceil(-w / d).
+                    lo = lo.max((-w / d).ceil() as i32);
+                } else if d < 0.0 {
+                    // Decreasing: non-negative up to floor(w / -d).
+                    hi = hi.min((w / -d).floor() as i32);
+                } else if w < 0.0 {
+                    lo = 1;
+                    hi = 0;
+                }
+            }
+            if lo > hi {
+                continue;
+            }
+            // One pixel of slack on each side absorbs rounding; the per-pixel test stays.
+            let (first_x, last_x) = (p.min_x + (lo - 1).max(0), (p.min_x + hi + 1).min(p.max_x));
+            let skip = (first_x - p.min_x) as f32;
+            let mut w0 = w0_start + d0 * skip;
+            let mut w1 = w1_start + d1 * skip;
+            for x in first_x..=last_x {
                 let w2 = 1.0 - w0 - w1;
                 if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
                     let depth = w0 * p.s[0][2] + w1 * p.s[1][2] + w2 * p.s[2][2];

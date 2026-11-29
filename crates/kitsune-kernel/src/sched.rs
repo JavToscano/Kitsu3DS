@@ -476,13 +476,14 @@ impl Kernel {
             }
             self.current = t;
             let mut cpu = std::mem::take(&mut self.threads[t].cpu);
+            let mut dcache = self.decode_cache.take().unwrap_or_default();
             let mut quantum = self.quantum;
             let result: Result<Option<RunOutcome>> = loop {
                 if steps >= max_steps {
                     break Ok(Some(RunOutcome::StepLimit));
                 }
                 let pc_before = cpu.regs[15];
-                match cpu.step(mem) {
+                match cpu.step_with(mem, &mut dcache) {
                     Ok(StepEvent::Executed) => {
                         if mem.has_watch_hits() {
                             let thread = self.threads[t].id;
@@ -518,6 +519,7 @@ impl Kernel {
             // A context switch ends any LDREX reservation, as the local monitor does on hardware;
             // otherwise a STREX in this thread could succeed after another thread wrote the word.
             cpu.exclusive = None;
+            self.decode_cache = Some(dcache);
             self.threads[t].cpu = cpu;
             self.threads[t].last_ran = self.next_stamp();
             match result {

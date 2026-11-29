@@ -164,6 +164,8 @@ pub struct Kernel {
     /// Stop [`Kernel::run`] once virtual time reaches this tick (useful because idle time is
     /// skipped and does not count as steps).
     pub tick_limit: Option<u64>,
+    /// Decoded instructions shared by all threads (taken while a thread runs).
+    pub(crate) decode_cache: Option<kitsune_arm::DecodeCache>,
     /// All threads ever created, including exited ones.
     pub threads: Vec<Thread>,
     pub(crate) services: HashMap<String, Box<dyn HleService>>,
@@ -190,6 +192,7 @@ impl Kernel {
             trace_svcs: false,
             quantum: 100_000,
             tick_limit: None,
+            decode_cache: None,
             threads: Vec::new(),
             services: HashMap::new(),
             aliases: HashMap::new(),

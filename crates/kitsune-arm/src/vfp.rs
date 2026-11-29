@@ -277,7 +277,7 @@ impl Cpu {
         Ok(())
     }
 
-    pub(crate) fn exec_vfp(&mut self, mem: &mut dyn Memory, inst: Inst) -> Result<()> {
+    pub(crate) fn exec_vfp<M: Memory + ?Sized>(&mut self, mem: &mut M, inst: Inst) -> Result<()> {
         let pc = self.regs[15];
         self.vfp_ready(pc)?;
         match inst {

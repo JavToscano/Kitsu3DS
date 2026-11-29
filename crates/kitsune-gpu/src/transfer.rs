@@ -30,7 +30,11 @@ pub fn memory_fill(
     }
     let bytes = value.to_le_bytes();
     let len = (end - start) as usize;
-    let data: Vec<u8> = (0..len).map(|i| bytes[i % width]).collect();
+    let mut data = vec![0u8; len];
+    for chunk in data.chunks_mut(width) {
+        let n = chunk.len();
+        chunk.copy_from_slice(&bytes[..n]);
+    }
     mem.kernel_write(start, &data)
 }
 

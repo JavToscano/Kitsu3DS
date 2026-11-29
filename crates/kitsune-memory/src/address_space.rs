@@ -98,6 +98,18 @@ fn fault(what: &str, address: u32) -> KitsuneError {
         .with_context("address", format!("{address:#010x}"))
 }
 
+#[cold]
+#[inline(never)]
+fn page_error(perm: Option<Perm>, address: u32, what: &str) -> KitsuneError {
+    match perm {
+        None => fault(&format!("{what} of unmapped memory"), address),
+        Some(perm) => fault(
+            &format!("{what} denied by page permissions ({perm})"),
+            address,
+        ),
+    }
+}
+
 impl AddressSpace {
     /// Creates an empty address space.
     pub fn new() -> Self {
@@ -225,25 +237,21 @@ impl AddressSpace {
         out
     }
 
+    #[inline(always)]
     fn page(&self, address: u32, need: Perm, what: &str) -> Result<&Page> {
         match &self.pages[(address / PAGE_SIZE) as usize] {
-            None => Err(fault(&format!("{what} of unmapped memory"), address)),
-            Some(p) if !p.perm.contains(need) => Err(fault(
-                &format!("{what} denied by page permissions ({})", p.perm),
-                address,
-            )),
-            Some(p) => Ok(p),
+            Some(p) if p.perm.contains(need) => Ok(p),
+            other => Err(page_error(other.as_ref().map(|p| p.perm), address, what)),
         }
     }
 
+    #[inline(always)]
     fn page_mut(&mut self, address: u32) -> Result<&mut Page> {
-        match &mut self.pages[(address / PAGE_SIZE) as usize] {
-            None => Err(fault("write of unmapped memory", address)),
-            Some(p) if !p.perm.contains(Perm::W) => Err(fault(
-                &format!("write denied by page permissions ({})", p.perm),
-                address,
-            )),
-            Some(p) => Ok(p),
+        let index = (address / PAGE_SIZE) as usize;
+        let perm = self.pages[index].as_ref().map(|p| p.perm);
+        match (perm, self.pages[index].as_mut()) {
+            (Some(perm), Some(p)) if perm.contains(Perm::W) => Ok(p),
+            _ => Err(page_error(perm, address, "write")),
         }
     }
 
@@ -329,6 +337,7 @@ impl AddressSpace {
         }
     }
 
+    #[inline(always)]
     fn read_n<const N: usize>(&self, address: u32, need: Perm, what: &str) -> Result<[u8; N]> {
         let off = (address % PAGE_SIZE) as usize;
         let mut out = [0u8; N];
@@ -343,6 +352,7 @@ impl AddressSpace {
         Ok(out)
     }
 
+    #[inline(always)]
     fn write_n<const N: usize>(&mut self, address: u32, value: [u8; N]) -> Result<()> {
         if !self.watched.is_empty() {
             self.note_write(address, &value);
@@ -366,24 +376,31 @@ impl AddressSpace {
 }
 
 impl Memory for AddressSpace {
+    #[inline]
     fn read_u8(&self, a: u32) -> Result<u8> {
         Ok(self.read_n::<1>(a, Perm::R, "read")?[0])
     }
+    #[inline]
     fn read_u16(&self, a: u32) -> Result<u16> {
         Ok(u16::from_le_bytes(self.read_n(a, Perm::R, "read")?))
     }
+    #[inline]
     fn read_u32(&self, a: u32) -> Result<u32> {
         Ok(u32::from_le_bytes(self.read_n(a, Perm::R, "read")?))
     }
+    #[inline]
     fn write_u8(&mut self, a: u32, v: u8) -> Result<()> {
         self.write_n(a, [v])
     }
+    #[inline]
     fn write_u16(&mut self, a: u32, v: u16) -> Result<()> {
         self.write_n(a, v.to_le_bytes())
     }
+    #[inline]
     fn write_u32(&mut self, a: u32, v: u32) -> Result<()> {
         self.write_n(a, v.to_le_bytes())
     }
+    #[inline]
     fn fetch_u16(&self, a: u32) -> Result<u16> {
         Ok(u16::from_le_bytes(self.read_n(
             a,
@@ -391,6 +408,7 @@ impl Memory for AddressSpace {
             "instruction fetch",
         )?))
     }
+    #[inline]
     fn fetch_u32(&self, a: u32) -> Result<u32> {
         Ok(u32::from_le_bytes(self.read_n(
             a,
