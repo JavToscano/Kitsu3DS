@@ -471,8 +471,10 @@ impl Pica {
             && let Ok(b) = mem.read_bytes(addr, size as usize)
         {
             let w: Vec<String> = b
-                .chunks_exact(4)
-                .map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| format!("{:08x}", u32::from_le_bytes(*c)))
                 .collect();
             eprintln!("dump {}", w.join(" "));
         }
