@@ -482,28 +482,28 @@ impl Kernel {
                 if steps >= max_steps {
                     break Ok(Some(RunOutcome::StepLimit));
                 }
-                // A traced PC needs one instruction at a time to be observed exactly. Watch hits
-                // carry the CPU state recorded by the instruction that made the access, so
-                // watching does not need to change the execution granularity.
-                let tracing_pc =
-                    self.ticks >= self.trace_pc_from_tick && !self.trace_pcs.is_empty();
-                let chunk = if tracing_pc {
-                    1
+                // The interpreter records traced PCs itself, and watch hits carry the CPU state of
+                // the access, so neither needs to change the execution granularity.
+                dcache.trace_pcs = if self.ticks >= self.trace_pc_from_tick {
+                    self.trace_pcs.clone()
                 } else {
-                    quantum.min(max_steps - steps)
+                    Vec::new()
                 };
-                let pc_before = cpu.regs[15];
-                if tracing_pc && self.trace_pcs.contains(&pc_before) {
-                    self.record(KernelEvent::TracePc {
-                        thread: self.threads[t].id,
-                        pc: pc_before,
-                        regs: cpu.regs,
-                    });
-                }
+                let chunk = quantum.min(max_steps - steps);
                 let (done, outcome) = cpu.run_steps(mem, &mut dcache, chunk);
                 steps += done;
                 self.ticks += done;
                 quantum = quantum.saturating_sub(done);
+                if !dcache.trace_hits.is_empty() {
+                    let thread = self.threads[t].id;
+                    for hit in dcache.trace_hits.drain(..) {
+                        self.record(KernelEvent::TracePc {
+                            thread,
+                            pc: hit.pc,
+                            regs: hit.regs,
+                        });
+                    }
+                }
                 if mem.has_watch_hits() {
                     let thread = self.threads[t].id;
                     for hit in mem.take_watch_hits() {

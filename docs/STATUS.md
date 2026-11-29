@@ -113,8 +113,18 @@ Lo observado:
   una instrucción. El intérprete publica `pc`/`lr`/`sp` en el momento del acceso
   (`Memory::note_cpu_state`) y el hit de memoria los lleva, así que el aviso se atribuye a la
   instrucción exacta sin perturbar el scheduling. Con esta versión las 22 escrituras salen en los
-  mismos fotogramas y desde los mismos `pc`/`lr` que antes. `--trace-pc` sigue ejecutando de una en
-  una (y puede perturbar); `--cover` corre a granularidad normal.
+  mismos fotogramas y desde los mismos `pc`/`lr` que antes. `--trace-pc` también lo registra ahora
+  el intérprete (`DecodeCache::trace_hits`), así que ya no ejecuta de una en una: sobre
+  3100–3400 da los mismos recuentos que `--cover` (33 construcciones, 46 del constructor, 87
+  llamadas a `0x1289ec` en toda la ejecución). `--cover` sigue siendo lo barato para "qué se
+  ejecuta".
+- Con `--trace-pc` no perturbador, `0x1289ec` se llama 87 veces en toda la ejecución con `r0`
+  apuntando a nodos del heap (`0x81f…`, `0x824…`, `0x832…`); **nunca** recibe `0x082859f8` ni
+  `0x0828708c`. Es una rutina genérica de montaje de otros nodos; las escrituras del fotograma 1205
+  eran memoria estática reutilizada, no el registro de estos dos objetos.
+- Tras construir cada global, `DllSequence` (`0x6f9bd4`) llama al método virtual de su vtable en
+  `+0x104` = `0x4820e4` (19 veces en la ventana). Ese init tampoco escribe `+0x144`/`+0x148`, así
+  que el adjunto del callback es un paso posterior y específico de la escena.
 - Con `--watch-read` en los cuatro campos, desde el fotograma 3351 (cada 2 fotogramas) el pase de
   escena lee `+0x144` desde `0x39b38c` y `0x39b438` (625 + 625 lecturas hasta el 3600). El
   consumidor está activo y encuentra el campo a 0: no es que el pase no llegue, es que no hay
@@ -153,7 +163,7 @@ la ruta que sí crea los nodos del heap en el mismo montaje.
 `--press`, `--touch`, `--trace-svcs`, `--profile`, `--cover desde:fotogramas:archivo`,
 `--watch` (`pc`/`lr`/`sp` exactos del acceso, fotograma, tick, pila, bytes y dirección de inicio
 de la escritura, sin single-stepping), `--watch-from`, `--watch-read`, `--trace-pc`,
-`--trace-pc-from` (este sí ejecuta instrucción a instrucción),
+`--trace-pc-from` (registrado por el intérprete, sin cambiar la granularidad),
 `--or-u32-at fotograma:dirección:máscara`,
 `--dump-bytes dirección longitud archivo`, `--find`, `--peek`. El ejemplo `disasm` de
 `kitsune-arm` decodifica un intervalo de `.text` o una imagen raw relocada con operandos.

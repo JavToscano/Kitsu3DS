@@ -73,6 +73,24 @@ pub struct DecodeCache {
     epoch: u64,
     /// When set, the number of times each address was executed (a debugging aid).
     pub coverage: Option<std::collections::HashMap<u32, u64>>,
+    /// Program counters to record when executed (a debugging aid). The hit is recorded by the
+    /// interpreter itself, so tracing does not change the execution granularity.
+    pub trace_pcs: Vec<u32>,
+    /// Traced program-counter hits gathered since the last drain.
+    pub trace_hits: Vec<TraceHit>,
+}
+
+/// A traced program counter that executed, with the CPU state on entry.
+#[derive(Debug, Clone, Copy)]
+pub struct TraceHit {
+    /// The traced program counter.
+    pub pc: u32,
+    /// Link register on entry.
+    pub lr: u32,
+    /// Stack pointer on entry.
+    pub sp: u32,
+    /// General-purpose registers on entry.
+    pub regs: [u32; 16],
 }
 
 const DECODE_CACHE: usize = 1 << 14;
@@ -86,6 +104,8 @@ impl Default for DecodeCache {
             by_pc: vec![None; PC_CACHE],
             epoch: u64::MAX,
             coverage: None,
+            trace_pcs: Vec::new(),
+            trace_hits: Vec::new(),
         }
     }
 }
@@ -258,6 +278,14 @@ impl Cpu {
         cache: &mut DecodeCache,
     ) -> Result<StepEvent> {
         let pc = self.regs[15];
+        if !cache.trace_pcs.is_empty() && cache.trace_pcs.contains(&pc) {
+            cache.trace_hits.push(TraceHit {
+                pc,
+                lr: self.regs[14],
+                sp: self.regs[13],
+                regs: self.regs,
+            });
+        }
         mem.note_cpu_state(pc, self.regs[14], self.regs[13]);
         if let Some(c) = cache.coverage.as_mut() {
             *c.entry(pc).or_default() += 1;
