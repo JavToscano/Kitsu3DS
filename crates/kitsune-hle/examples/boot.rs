@@ -104,7 +104,33 @@ fn main() {
     println!(
         "{name} ({program_id:016x}), system mode {system_mode}, main thread priority {priority:#x}"
     );
-    let stop = match kernel.run(&mut memory, max_steps) {
+    // `--profile` runs in short slices and prints where thread 1 was found (a sampling profiler).
+    let mut profile: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+    let outcome = if args.iter().any(|a| a == "--profile") {
+        let mut left = max_steps;
+        loop {
+            let slice = left.min(1009);
+            let r = kernel.run(&mut memory, slice);
+            if let Some(t) = kernel.threads.first() {
+                *profile.entry(t.cpu.regs[15] & !0x3F).or_default() += 1;
+            }
+            left -= slice;
+            match r {
+                Ok(RunOutcome::StepLimit) if left > 0 => {}
+                other => break other,
+            }
+        }
+    } else {
+        kernel.run(&mut memory, max_steps)
+    };
+    if !profile.is_empty() {
+        let mut v: Vec<_> = profile.into_iter().collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
+        for (pc, n) in v.iter().take(12) {
+            println!("  profile {pc:#010x} {n}");
+        }
+    }
+    let stop = match outcome {
         Ok(RunOutcome::ProcessExit) => "process exited".to_string(),
         Ok(RunOutcome::Break(r)) => format!("Break({r})"),
         Ok(RunOutcome::TickLimit) => format!("virtual time limit reached ({} frames)", frames),

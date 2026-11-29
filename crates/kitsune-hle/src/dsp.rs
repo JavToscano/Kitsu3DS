@@ -60,7 +60,14 @@ pub struct Dsp {
     pub interrupt_events: Vec<(u32, u32, u32)>,
     /// Bytes the "firmware" has queued for software, per pipe channel.
     pipes: HashMap<u32, VecDeque<u8>>,
+    /// Virtual tick of the next audio frame, once the pipe has been set up.
+    next_frame: Option<u64>,
+    /// Audio frames "processed" so far.
+    pub frames: u64,
 }
+
+/// Virtual ticks per DSP audio frame: 160 samples at 32728 Hz on a 268.11 MHz clock.
+pub const TICKS_PER_AUDIO_FRAME: u64 = 268_111_856 * 160 / 32_728;
 
 impl Dsp {
     /// Service name.
@@ -94,6 +101,9 @@ impl Dsp {
         for handle in events {
             ctx.signal_event(handle);
         }
+        if self.next_frame.is_none() {
+            self.next_frame = Some(0);
+        }
         Ok(())
     }
 }
@@ -101,6 +111,27 @@ impl Dsp {
 impl HleService for Dsp {
     fn name(&self) -> &str {
         Self::NAME
+    }
+
+    fn next_poll(&self) -> Option<u64> {
+        self.next_frame
+    }
+
+    /// One audio frame has elapsed: the firmware raises the pipe-2 interrupt every frame. No audio
+    /// is mixed.
+    fn poll(&mut self, now: u64, ctx: &mut ServiceContext<'_>) -> Result<()> {
+        self.frames += 1;
+        self.next_frame = Some(now + TICKS_PER_AUDIO_FRAME);
+        let events: Vec<u32> = self
+            .interrupt_events
+            .iter()
+            .filter(|(interrupt, channel, _)| *interrupt == 2 && *channel == 2)
+            .map(|e| e.2)
+            .collect();
+        for handle in events {
+            ctx.signal_event(handle);
+        }
+        Ok(())
     }
 
     fn dispatch(
@@ -146,6 +177,13 @@ impl HleService for Dsp {
             cmd::REGISTER_INTERRUPT_EVENTS
                 if request.normal.len() == 2 && request.translate.len() == 2 =>
             {
+                ctx.log(
+                    Self::NAME,
+                    format!(
+                        "RegisterInterruptEvents interrupt {} channel {} event {:#x}",
+                        request.normal[0], request.normal[1], request.translate[1]
+                    ),
+                );
                 self.interrupt_events.push((
                     request.normal[0],
                     request.normal[1],
@@ -161,6 +199,7 @@ impl HleService for Dsp {
                         reset: ResetType::OneShot,
                     })
                 });
+                ctx.log(Self::NAME, format!("semaphore event {handle:#x}"));
                 IpcResponse::new(cmd::GET_SEMAPHORE_EVENT_HANDLE, &[ok], &[0, handle])
             }
             // ConvertProcessAddressFromDspDram(DSP word address) -> process address.

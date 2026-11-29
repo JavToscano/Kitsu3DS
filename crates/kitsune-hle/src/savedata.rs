@@ -22,9 +22,9 @@ pub const WRITE_TOO_LARGE: ResultCode = ResultCode(0xE0E0_46D1);
 pub const BAD_POSITION: ResultCode = ResultCode(0xE0E0_46C1);
 /// Invalid path or archive id (documented).
 pub const INVALID_PATH: ResultCode = ResultCode(0xE0E0_46BE);
-/// The archive has not been formatted yet. The pages list no value for this, so the number is an
-/// **assumed placeholder**.
-pub const NOT_FORMATTED: ResultCode = ResultCode(0xC880_4464);
+/// The archive has not been formatted yet (FS module, description 340, "invalid state"). The
+/// pages read list no value for this; the number is from memory and **unverified**.
+pub const NOT_FORMATTED: ResultCode = ResultCode(0xC8A0_4554);
 
 /// Parameters the title passed to `FormatSaveData`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +143,41 @@ impl SaveStorage {
         self.directories
             .retain(|d| d != &path && !d.starts_with(&prefix));
         Ok(())
+    }
+
+    /// Whether a directory exists (the root always does once formatted).
+    pub fn has_directory(&self, path: &str) -> bool {
+        let p = normalize(path);
+        self.format.is_some() && (p == "/" || self.directories.contains(&p))
+    }
+
+    /// Lists a directory: `(name, is_directory, size)` for each direct child, directories first,
+    /// each group sorted by name.
+    pub fn list(&self, path: &str) -> Option<Vec<(String, bool, u64)>> {
+        if !self.has_directory(path) {
+            return None;
+        }
+        let dir = normalize(path);
+        let prefix = if dir == "/" {
+            "/".to_string()
+        } else {
+            format!("{dir}/")
+        };
+        let child = |p: &str| -> Option<String> {
+            let rest = p.strip_prefix(&prefix)?;
+            (!rest.is_empty() && !rest.contains('/')).then(|| rest.to_string())
+        };
+        let mut out: Vec<(String, bool, u64)> = self
+            .directories
+            .iter()
+            .filter_map(|d| child(d).map(|n| (n, true, 0)))
+            .collect();
+        out.extend(
+            self.files
+                .iter()
+                .filter_map(|(f, data)| child(f).map(|n| (n, false, data.len() as u64))),
+        );
+        Some(out)
     }
 
     /// Size of a file.

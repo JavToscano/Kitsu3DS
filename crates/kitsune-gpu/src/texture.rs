@@ -352,7 +352,8 @@ impl Texture {
             };
             c.map(|c| f32::from(c) / 255.0)
         };
-        let (fx, fy) = (u * w as f32, v * h as f32);
+        // Texture memory starts at the bottom row (t = 0), while rows are stored top-first.
+        let (fx, fy) = (u * w as f32, (1.0 - v) * h as f32);
         if !s.linear {
             return fetch(fx.floor() as i64, fy.floor() as i64);
         }
@@ -441,7 +442,8 @@ mod tests {
             linear: false,
             border: [0; 4],
         };
-        let px = |t: &Texture, s: &Sampler, u: f32| t.sample(s, u, 0.0)[0];
+        // v near 1.0 addresses memory row 0 (t = 0 is the bottom row, stored last... see sample()).
+        let px = |t: &Texture, s: &Sampler, u: f32| t.sample(s, u, 1.0 - 0.5 / 8.0)[0];
         assert_eq!(px(&t, &s, 1.5 / 8.0), 200.0 / 255.0);
         s.linear = true;
         let mid = px(&t, &s, 1.0 / 8.0); // halfway between texel 0 and 1 centres

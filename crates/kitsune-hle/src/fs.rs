@@ -28,6 +28,8 @@ mod cmd {
     pub const CLOSE_ARCHIVE: u16 = 0x080E;
     pub const GET_FREE_BYTES: u16 = 0x0812;
     pub const GET_FORMAT_INFO: u16 = 0x0845;
+    pub const CREATE_EXT_SAVE_DATA: u16 = 0x0851;
+    pub const OPEN_DIRECTORY: u16 = 0x080B;
     pub const FORMAT_SAVE_DATA: u16 = 0x084C;
 }
 
@@ -91,7 +93,9 @@ pub struct Fs {
     /// The title's save data.
     save: SharedSave,
     /// Open archives: handle -> archive id.
-    archives: HashMap<u64, u32>,
+    archives: HashMap<u64, SharedSave>,
+    /// Lazily created, pre-formatted stores for ExtSaveData-style archives, by archive id.
+    extra: HashMap<u32, SharedSave>,
     next_archive: u64,
 }
 
@@ -101,10 +105,21 @@ impl Fs {
 
     /// Creates the service. Without a [`RomImage`] the SelfNCCH archive cannot be opened.
     pub fn new(rom: Option<RomImage>) -> Self {
-        Self {
+        let fs = Self {
             rom,
             ..Self::default()
+        };
+        if std::env::var_os("KITSUNE_SAVE_PREFORMAT").is_some()
+            && let Ok(mut s) = fs.save.lock()
+        {
+            s.format(FormatInfo {
+                block_size: 0x200,
+                directories: 0,
+                files: 0,
+                duplicate: false,
+            });
         }
+        fs
     }
 
     /// `OpenFileDirectly(transaction, archive id, archive path type/size, file path type/size,
@@ -255,10 +270,27 @@ impl Fs {
         Ok(match id {
             // GetFormatInfo(archive id, path type, path size) -> total size, directories, files, duplicate
             cmd::GET_FORMAT_INFO if n.len() == 3 && t.len() == 2 => {
-                if n[0] != ARCHIVE_SAVE_DATA {
-                    return Ok(result(savedata::INVALID_PATH));
-                }
-                let info = self.save.lock().map_err(poisoned)?.format_info();
+                let store = match n[0] {
+                    ARCHIVE_SAVE_DATA => self.save.clone(),
+                    6..=8 => {
+                        // ExtSaveData-style archives exist, empty and formatted, once opened.
+                        self.extra.get(&n[0]).cloned().unwrap_or_else(|| {
+                            let s = SharedSave::default();
+                            if let Ok(mut g) = s.lock() {
+                                g.format(FormatInfo {
+                                    block_size: 0x200,
+                                    directories: 0x1000,
+                                    files: 0x1000,
+                                    duplicate: false,
+                                });
+                            }
+                            self.extra.insert(n[0], s.clone());
+                            s
+                        })
+                    }
+                    _ => return Ok(result(savedata::INVALID_PATH)),
+                };
+                let info = store.lock().map_err(poisoned)?.format_info();
                 match info {
                     Some(f) => Some(IpcResponse::new(
                         id,
@@ -307,24 +339,100 @@ impl Fs {
                 }
                 self.next_archive += 1;
                 let handle = self.next_archive;
-                self.archives.insert(handle, ARCHIVE_SAVE_DATA);
+                self.archives.insert(handle, self.save.clone());
                 Some(IpcResponse::new(
                     id,
                     &[ResultCode::SUCCESS.0, handle as u32, (handle >> 32) as u32],
                     &[],
                 ))
             }
-            // OpenArchive of an archive that is not provided here: ExtSaveData (6), shared
-            // ExtSaveData (7), SystemSaveData (8), SDMC (9) and the BOSS ExtSaveData (0x12345678)
-            // do not exist in this environment.
+            // ExtSaveData (6), shared ExtSaveData (7) and SystemSaveData (8): empty, already
+            // formatted stores, one per archive id (the path selecting a particular save is
+            // ignored).
             cmd::OPEN_ARCHIVE
-                if n.len() == 3 && t.len() == 2 && matches!(n[0], 6 | 7 | 8 | 9 | 0x1234_5678) =>
+                if n.len() == 3
+                    && t.len() == 2
+                    && matches!(n[0], 6..=8)
+                    && self.extra.contains_key(&n[0]) =>
+            {
+                let store = self
+                    .extra
+                    .entry(n[0])
+                    .or_insert_with(|| {
+                        let s = SharedSave::default();
+                        if let Ok(mut g) = s.lock() {
+                            g.format(FormatInfo {
+                                block_size: 0x200,
+                                directories: 0x1000,
+                                files: 0x1000,
+                                duplicate: false,
+                            });
+                        }
+                        s
+                    })
+                    .clone();
+                ctx.log(Self::NAME, format!("OpenArchive {:#x}: empty store", n[0]));
+                self.next_archive += 1;
+                let handle = self.next_archive;
+                self.archives.insert(handle, store);
+                Some(IpcResponse::new(
+                    id,
+                    &[ResultCode::SUCCESS.0, handle as u32, (handle >> 32) as u32],
+                    &[],
+                ))
+            }
+            // SDMC (9) and the BOSS ExtSaveData (0x12345678) do not exist in this environment.
+            cmd::OPEN_ARCHIVE
+                if n.len() == 3 && t.len() == 2 && matches!(n[0], 6..=9 | 0x1234_5678) =>
             {
                 ctx.log(
                     Self::NAME,
                     format!("OpenArchive {:#x}: not available", n[0]),
                 );
                 result(NOT_FOUND)
+            }
+            // CreateExtSaveData(info (4 words), directories, files, size limit u64, SMDH size,
+            // SMDH buffer): the extdata (all of them share one store here) now exists and is empty.
+            cmd::CREATE_EXT_SAVE_DATA if n.len() == 9 && t.len() == 2 => {
+                ctx.log(
+                    Self::NAME,
+                    format!(
+                        "CreateExtSaveData media {} id {:#x}:{:#x} dirs {} files {}",
+                        n[0], n[2], n[1], n[4], n[5]
+                    ),
+                );
+                let store = SharedSave::default();
+                if let Ok(mut g) = store.lock() {
+                    g.format(FormatInfo {
+                        block_size: 0x200,
+                        directories: n[4],
+                        files: n[5],
+                        duplicate: false,
+                    });
+                }
+                self.extra.insert(6, store);
+                result(ResultCode::SUCCESS)
+            }
+            // OpenDirectory(handle, path type/size) -> directory session
+            cmd::OPEN_DIRECTORY if n.len() == 4 && t.len() == 2 => {
+                let (Some(h), Some(path)) = (
+                    self.archive_handle(request, 0),
+                    read_path(ctx, n[2], n[3], t[0], t[1]),
+                ) else {
+                    return Ok(None);
+                };
+                let listing = self.archives[&h].lock().map_err(poisoned)?.list(&path);
+                match listing {
+                    None => result(savedata::NOT_FOUND),
+                    Some(entries) => {
+                        let handle = ctx.open_session(Box::new(SaveDirectory { entries, next: 0 }));
+                        Some(IpcResponse::new(
+                            id,
+                            &[ResultCode::SUCCESS.0],
+                            &[0x10, handle],
+                        ))
+                    }
+                }
             }
             // CloseArchive(handle)
             cmd::CLOSE_ARCHIVE if n.len() == 2 && t.is_empty() => {
@@ -359,29 +467,27 @@ impl Fs {
             },
             // CreateFile(transaction, handle, path type/size, attributes, file size u64)
             cmd::CREATE_FILE if n.len() == 8 && t.len() == 2 => {
-                let (Some(_), Some(path)) = (
+                let (Some(h), Some(path)) = (
                     self.archive_handle(request, 1),
                     read_path(ctx, n[3], n[4], t[0], t[1]),
                 ) else {
                     return Ok(None);
                 };
                 let size = u64::from(n[6]) | (u64::from(n[7]) << 32);
-                result(r2c(self
-                    .save
+                result(r2c(self.archives[&h]
                     .lock()
                     .map_err(poisoned)?
                     .create_file(&path, size)))
             }
             // CreateDirectory(transaction, handle, path type/size, attributes)
             cmd::CREATE_DIRECTORY if n.len() == 6 && t.len() == 2 => {
-                let (Some(_), Some(path)) = (
+                let (Some(h), Some(path)) = (
                     self.archive_handle(request, 1),
                     read_path(ctx, n[3], n[4], t[0], t[1]),
                 ) else {
                     return Ok(None);
                 };
-                result(r2c(self
-                    .save
+                result(r2c(self.archives[&h]
                     .lock()
                     .map_err(poisoned)?
                     .create_directory(&path)))
@@ -390,13 +496,13 @@ impl Fs {
             cmd::DELETE_FILE | cmd::DELETE_DIRECTORY | cmd::DELETE_DIRECTORY_RECURSIVELY
                 if n.len() == 5 && t.len() == 2 =>
             {
-                let (Some(_), Some(path)) = (
+                let (Some(h), Some(path)) = (
                     self.archive_handle(request, 1),
                     read_path(ctx, n[3], n[4], t[0], t[1]),
                 ) else {
                     return Ok(None);
                 };
-                let mut save = self.save.lock().map_err(poisoned)?;
+                let mut save = self.archives[&h].lock().map_err(poisoned)?;
                 result(r2c(match id {
                     cmd::DELETE_FILE => save.delete_file(&path),
                     cmd::DELETE_DIRECTORY => save.delete_directory(&path, false),
@@ -405,14 +511,14 @@ impl Fs {
             }
             // OpenFile(transaction, handle, path type/size, flags, attributes) -> file session
             cmd::OPEN_FILE if n.len() == 7 && t.len() == 2 => {
-                let (Some(_), Some(path)) = (
+                let (Some(h), Some(path)) = (
                     self.archive_handle(request, 1),
                     read_path(ctx, n[3], n[4], t[0], t[1]),
                 ) else {
                     return Ok(None);
                 };
                 let flags = n[5];
-                let mut save = self.save.lock().map_err(poisoned)?;
+                let mut save = self.archives[&h].lock().map_err(poisoned)?;
                 if !save.has_file(&path) {
                     // Bit 2 is "create": the file is created empty.
                     if flags & 4 == 0 {
@@ -424,7 +530,7 @@ impl Fs {
                 }
                 drop(save);
                 let handle = ctx.open_session(Box::new(SaveFile {
-                    storage: self.save.clone(),
+                    storage: self.archives[&h].clone(),
                     path,
                 }));
                 Some(IpcResponse::new(
@@ -443,6 +549,57 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> kitsune_errors::KitsuneError {
         kitsune_errors::ErrorKind::InvalidMemoryAccess,
         "save storage lock poisoned",
     )
+}
+
+/// An open directory: a snapshot of its entries.
+struct SaveDirectory {
+    entries: Vec<(String, bool, u64)>,
+    next: usize,
+}
+
+/// Size of one directory entry (3dbrew "DirectoryEntry").
+const DIRECTORY_ENTRY_SIZE: usize = 0x228;
+
+impl HleService for SaveDirectory {
+    fn name(&self) -> &str {
+        "fs:dir"
+    }
+
+    fn dispatch(
+        &mut self,
+        request: &IpcRequest,
+        ctx: &mut ServiceContext<'_>,
+    ) -> Result<IpcResponse> {
+        let (n, t) = (&request.normal, &request.translate);
+        Ok(match request.command_id {
+            // Read(count) with a write-only mapped buffer -> entries read
+            0x0801 if n.len() == 1 && t.len() == 2 => {
+                let want = n[0] as usize;
+                if t[0] != ((want * DIRECTORY_ENTRY_SIZE) as u32) << 4 | 0xC {
+                    return Ok(ctx.unsupported_command("fs:dir", request));
+                }
+                let take = want.min(self.entries.len() - self.next);
+                let mut out = vec![0u8; take * DIRECTORY_ENTRY_SIZE];
+                for (i, (name, is_dir, size)) in
+                    self.entries[self.next..self.next + take].iter().enumerate()
+                {
+                    let e = &mut out[i * DIRECTORY_ENTRY_SIZE..(i + 1) * DIRECTORY_ENTRY_SIZE];
+                    for (k, u) in name.encode_utf16().take(0x105).enumerate() {
+                        e[k * 2..k * 2 + 2].copy_from_slice(&u.to_le_bytes());
+                    }
+                    e[0x21A] = 1;
+                    e[0x21C] = u8::from(*is_dir);
+                    e[0x220..0x228].copy_from_slice(&size.to_le_bytes());
+                }
+                self.next += take;
+                ctx.mem.write_bytes(t[1], &out)?;
+                IpcResponse::new(request.command_id, &[0, take as u32], &[t[0], t[1]])
+            }
+            0x0802 if n.is_empty() => IpcResponse::result(request.command_id, ResultCode::SUCCESS),
+            0x0803 if n.len() == 1 => IpcResponse::result(request.command_id, ResultCode::SUCCESS),
+            _ => ctx.unsupported_command("fs:dir", request),
+        })
+    }
 }
 
 /// An open file in the save archive.
@@ -532,6 +689,15 @@ impl HleService for Fs {
         request: &IpcRequest,
         ctx: &mut ServiceContext<'_>,
     ) -> Result<IpcResponse> {
+        if std::env::var_os("KITSUNE_FS_TRACE").is_some() {
+            ctx.log(
+                Self::NAME,
+                format!(
+                    "cmd {:#06x} normal {:x?} translate {:x?}",
+                    request.command_id, request.normal, request.translate
+                ),
+            );
+        }
         Ok(match request.command_id {
             // InitializeWithSdkVersion(version) + process id header (0x20) and the id.
             cmd::INITIALIZE_WITH_SDK_VERSION
