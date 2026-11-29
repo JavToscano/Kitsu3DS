@@ -9,6 +9,7 @@
 pub mod apt;
 pub mod cfg;
 pub mod dsp;
+pub mod errf;
 pub mod fs;
 pub mod gsp;
 pub mod hid;
@@ -41,6 +42,17 @@ pub fn register_all_with_screens(
     shared_font: Option<Vec<u8>>,
     screens: Option<gsp::SharedFrames>,
 ) {
+    register_all_with_io(kernel, rom, shared_font, screens, None);
+}
+
+/// Like [`register_all_with_screens`], and feeds `input` to the pad every frame.
+pub fn register_all_with_io(
+    kernel: &mut Kernel,
+    rom: Option<RomImage>,
+    shared_font: Option<Vec<u8>>,
+    screens: Option<gsp::SharedFrames>,
+    input: Option<hid::SharedInput>,
+) {
     let mut apt = Apt::new();
     if let Some(font) = shared_font {
         apt.set_shared_font(font);
@@ -52,12 +64,16 @@ pub fn register_all_with_screens(
     kernel.register_service(Box::new(Cfg::new()));
     kernel.register_service(Box::new(Ptm));
     kernel.register_service(Box::new(Fs::new(rom)));
-    kernel.register_service(Box::new(Hid::new()));
+    kernel.register_service(Box::new(match input {
+        Some(i) => Hid::with_input(i),
+        None => Hid::new(),
+    }));
     kernel.register_service(Box::new(match screens {
         Some(sink) => Gsp::with_sink(sink),
         None => Gsp::new(),
     }));
     kernel.register_service(Box::new(Dsp::new()));
+    kernel.register_service(Box::new(errf::ErrF));
     kernel.register_service(Box::new(Ro::new()));
 }
 

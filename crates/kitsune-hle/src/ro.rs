@@ -87,6 +87,10 @@ struct Module {
     named_done: Vec<bool>,
     indexed_done: Vec<bool>,
     anonymous_done: Vec<bool>,
+    /// Name of the module that satisfied each import (same order as the `*_done` vectors).
+    named_src: Vec<Option<String>>,
+    indexed_src: Vec<Option<String>>,
+    anonymous_src: Vec<Option<String>>,
     linked: bool,
     /// Address ranges mapped for this module.
     ranges: Vec<(u32, u32)>,
@@ -178,6 +182,9 @@ impl Module {
             named_done: Vec::new(),
             indexed_done: Vec::new(),
             anonymous_done: Vec::new(),
+            named_src: Vec::new(),
+            indexed_src: Vec::new(),
+            anonymous_src: Vec::new(),
             linked: false,
             ranges: Vec::new(),
         };
@@ -254,6 +261,9 @@ impl Module {
         m.named_done = vec![false; m.named_imports.len()];
         m.indexed_done = vec![false; m.indexed_imports.len()];
         m.anonymous_done = vec![false; m.anonymous_imports.len()];
+        m.named_src = vec![None; m.named_imports.len()];
+        m.indexed_src = vec![None; m.indexed_imports.len()];
+        m.anonymous_src = vec![None; m.anonymous_imports.len()];
 
         // The image software sees: every offset becomes an address, tags become addresses.
         let mut img = file[..header.file_size as usize].to_vec();
@@ -269,12 +279,8 @@ impl Module {
         ] {
             add(&mut img, field);
         }
-        for field in [0xA0, 0xA4, 0xA8, 0xAC] {
-            let tag = rd(file, field);
-            if let Some(addr) = m.tag_address(tag) {
-                put(&mut img, field, addr);
-            }
-        }
+        // The control object and the OnLoad / OnExit / OnUnresolved fields stay segment tags:
+        // software decodes them itself through the (rebased) segment table.
         for (i, s) in m.segment_base.iter().enumerate() {
             if let Some(at) = header.segments.entry(i as u32) {
                 put(&mut img, at, *s);
@@ -420,6 +426,57 @@ impl Ro {
         Ok(())
     }
 
+    /// Points every import other modules resolved against `modules[idx]` back at the static
+    /// module's OnUnresolved handler, and marks `modules[idx]` unlinked.
+    fn unlink(
+        &mut self,
+        mem: &mut AddressSpace,
+        idx: usize,
+    ) -> std::result::Result<(), ResultCode> {
+        let name = self.modules[idx].name.clone();
+        let handler = self
+            .modules
+            .iter()
+            .find_map(|m| m.is_crs.then_some(m.on_unresolved).flatten());
+        for other in 0..self.modules.len() {
+            if other == idx {
+                continue;
+            }
+            for k in 0..self.modules[other].named_imports.len() {
+                if self.modules[other].named_src[k].as_deref() == Some(&name) {
+                    let start = self.modules[other].named_imports[k].1;
+                    if let Some(h) = handler {
+                        self.apply_list(mem, other, start, h)?;
+                    }
+                    self.modules[other].named_done[k] = false;
+                    self.modules[other].named_src[k] = None;
+                }
+            }
+            for k in 0..self.modules[other].indexed_imports.len() {
+                if self.modules[other].indexed_src[k].as_deref() == Some(&name) {
+                    let start = self.modules[other].indexed_imports[k].1;
+                    if let Some(h) = handler {
+                        self.apply_list(mem, other, start, h)?;
+                    }
+                    self.modules[other].indexed_done[k] = false;
+                    self.modules[other].indexed_src[k] = None;
+                }
+            }
+            for k in 0..self.modules[other].anonymous_imports.len() {
+                if self.modules[other].anonymous_src[k].as_deref() == Some(&name) {
+                    let start = self.modules[other].anonymous_imports[k].1;
+                    if let Some(h) = handler {
+                        self.apply_list(mem, other, start, h)?;
+                    }
+                    self.modules[other].anonymous_done[k] = false;
+                    self.modules[other].anonymous_src[k] = None;
+                }
+            }
+        }
+        self.modules[idx].linked = false;
+        Ok(())
+    }
+
     fn find(&self, name: &str) -> Option<usize> {
         self.modules.iter().position(|m| m.name == name)
     }
@@ -443,6 +500,7 @@ impl Ro {
                 if let Some(addr) = tag.and_then(|t| self.modules[target].tag_address(*t)) {
                     self.apply_list(mem, idx, start, addr)?;
                     self.modules[idx].indexed_done[k] = true;
+                    self.modules[idx].indexed_src[k] = Some(self.modules[target].name.clone());
                 }
             }
             for k in im.anonymous.clone() {
@@ -450,6 +508,7 @@ impl Ro {
                 if let Some(addr) = self.modules[target].tag_address(tag) {
                     self.apply_list(mem, idx, start, addr)?;
                     self.modules[idx].anonymous_done[k] = true;
+                    self.modules[idx].anonymous_src[k] = Some(self.modules[target].name.clone());
                 }
             }
         }
@@ -460,10 +519,11 @@ impl Ro {
                 .iter()
                 .enumerate()
                 .filter(|(i, m)| *i != idx && (m.linked || m.is_crs))
-                .find_map(|(_, m)| m.export_address(&name));
-            if let Some(addr) = found {
+                .find_map(|(_, m)| m.export_address(&name).map(|a| (a, m.name.clone())));
+            if let Some((addr, provider)) = found {
                 self.apply_list(mem, idx, start, addr)?;
                 self.modules[idx].named_done[k] = true;
+                self.modules[idx].named_src[k] = Some(provider);
             }
         }
         // Anything still unresolved calls the static module's OnUnresolved handler.
@@ -489,6 +549,7 @@ impl Ro {
                     if let Some(addr) = tag.and_then(|t| self.modules[idx].tag_address(*t)) {
                         self.apply_list(mem, other, start, addr)?;
                         self.modules[other].indexed_done[k] = true;
+                        self.modules[other].indexed_src[k] = Some(name.clone());
                     }
                 }
                 for k in im.anonymous.clone() {
@@ -496,6 +557,7 @@ impl Ro {
                     if let Some(addr) = self.modules[idx].tag_address(tag) {
                         self.apply_list(mem, other, start, addr)?;
                         self.modules[other].anonymous_done[k] = true;
+                        self.modules[other].anonymous_src[k] = Some(name.clone());
                     }
                 }
             }
@@ -507,6 +569,7 @@ impl Ro {
                 if let Some(addr) = self.modules[idx].export_address(&nm) {
                     self.apply_list(mem, other, start, addr)?;
                     self.modules[other].named_done[k] = true;
+                    self.modules[other].named_src[k] = Some(name.clone());
                 }
             }
         }
@@ -758,9 +821,38 @@ impl HleService for Ro {
                 self.initialized = false;
                 Ok(IpcResponse::result(cmd::SHUTDOWN, ResultCode::SUCCESS))
             }
-            cmd::UNLOAD_CRO | cmd::UNLINK_CRO | cmd::LOAD_CRO_NEW => {
-                Ok(ctx.unsupported_command(Self::NAME, request))
+            // UnlinkCRO(address) and UnloadCRO(address, <zero>, buffer).
+            cmd::UNLINK_CRO if n == 1 && t == 2 => {
+                match self
+                    .modules
+                    .iter()
+                    .position(|m| m.base == request.normal[0] && !m.is_crs)
+                {
+                    Some(i) => self
+                        .unlink(ctx.mem, i)
+                        .map(|()| IpcResponse::result(cmd::UNLINK_CRO, ResultCode::SUCCESS)),
+                    None => Err(ERR_MODULE_STATE),
+                }
             }
+            cmd::UNLOAD_CRO if n == 3 && t == 2 => {
+                match self
+                    .modules
+                    .iter()
+                    .position(|m| m.base == request.normal[0] && !m.is_crs)
+                {
+                    Some(i) => (|| {
+                        self.unlink(ctx.mem, i)?;
+                        let m = self.modules.remove(i);
+                        for (addr, size) in m.ranges {
+                            let _ = ctx.mem.unmap(addr, size);
+                        }
+                        ctx.log(Self::NAME, format!("unloaded \"{}\"", m.name));
+                        Ok(IpcResponse::result(cmd::UNLOAD_CRO, ResultCode::SUCCESS))
+                    })(),
+                    None => Err(ERR_MODULE_STATE),
+                }
+            }
+            cmd::LOAD_CRO_NEW => Ok(ctx.unsupported_command(Self::NAME, request)),
             _ => Ok(ctx.unsupported_command(Self::NAME, request)),
         };
         Ok(match reply {

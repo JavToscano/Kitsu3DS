@@ -9,6 +9,8 @@ use kitsune_errors::Result;
 use kitsune_kernel::{
     HleService, IpcRequest, IpcResponse, Object, ResetType, ResultCode, ServiceContext,
 };
+use kitsune_memory::Memory;
+use std::sync::{Arc, Mutex};
 
 mod cmd {
     pub const GET_IPC_HANDLES: u16 = 0x000A;
@@ -45,9 +47,81 @@ pub struct IpcHandles {
     pub events: [u32; 5],
 }
 
+/// Button bits of the pad state words (3dbrew "HID Shared Memory").
+pub mod button {
+    /// A.
+    pub const A: u32 = 1 << 0;
+    /// B.
+    pub const B: u32 = 1 << 1;
+    /// Select.
+    pub const SELECT: u32 = 1 << 2;
+    /// Start.
+    pub const START: u32 = 1 << 3;
+    /// D-pad right.
+    pub const RIGHT: u32 = 1 << 4;
+    /// D-pad left.
+    pub const LEFT: u32 = 1 << 5;
+    /// D-pad up.
+    pub const UP: u32 = 1 << 6;
+    /// D-pad down.
+    pub const DOWN: u32 = 1 << 7;
+    /// R.
+    pub const R: u32 = 1 << 8;
+    /// L.
+    pub const L: u32 = 1 << 9;
+    /// X.
+    pub const X: u32 = 1 << 10;
+    /// Y.
+    pub const Y: u32 = 1 << 11;
+
+    /// Parses a button name (`a`, `b`, `start`, `up`, ...), case-insensitively.
+    pub fn from_name(name: &str) -> Option<u32> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "a" => A,
+            "b" => B,
+            "select" => SELECT,
+            "start" => START,
+            "right" => RIGHT,
+            "left" => LEFT,
+            "up" => UP,
+            "down" => DOWN,
+            "r" => R,
+            "l" => L,
+            "x" => X,
+            "y" => Y,
+            _ => return None,
+        })
+    }
+}
+
+/// Scripted button presses: `(first frame, number of frames, button mask)`, in 60 Hz frames.
+#[derive(Debug, Default, Clone)]
+pub struct InputScript {
+    /// The presses.
+    pub presses: Vec<(u64, u64, u32)>,
+}
+
+impl InputScript {
+    /// Buttons held during `frame`.
+    pub fn held(&self, frame: u64) -> u32 {
+        self.presses
+            .iter()
+            .filter(|(start, len, _)| frame >= *start && frame < start + len)
+            .fold(0, |m, (_, _, b)| m | b)
+    }
+}
+
+/// Shared handle to an [`InputScript`].
+pub type SharedInput = Arc<Mutex<InputScript>>;
+
 /// The input service.
 #[derive(Debug, Default)]
 pub struct Hid {
+    input: Option<SharedInput>,
+    next_update: u64,
+    last_pad: u32,
+    index: u32,
+    started: bool,
     handles: Option<IpcHandles>,
     /// Whether the accelerometer is enabled.
     pub accelerometer: bool,
@@ -64,6 +138,14 @@ impl Hid {
         Self::default()
     }
 
+    /// Creates the service, taking button states from `input` once per frame.
+    pub fn with_input(input: SharedInput) -> Self {
+        Self {
+            input: Some(input),
+            ..Self::default()
+        }
+    }
+
     /// The handles given to the process, once it has asked for them.
     pub fn ipc_handles(&self) -> Option<IpcHandles> {
         self.handles
@@ -73,6 +155,56 @@ impl Hid {
 impl HleService for Hid {
     fn name(&self) -> &str {
         Self::NAME
+    }
+
+    fn next_poll(&self) -> Option<u64> {
+        self.handles.map(|_| self.next_update)
+    }
+
+    /// Once per frame: appends a pad entry to the ring in shared memory and signals the pad
+    /// events. Only the pad section is maintained (touch, motion sensors and the circle pad stay
+    /// zero).
+    fn poll(&mut self, now: u64, ctx: &mut ServiceContext<'_>) -> Result<()> {
+        self.next_update = now + crate::gsp::TICKS_PER_FRAME;
+        let Some(h) = self.handles else {
+            return Ok(());
+        };
+        let Some(base) = ctx.shared_mapping(h.shared_memory) else {
+            return Ok(());
+        };
+        let frame = now / crate::gsp::TICKS_PER_FRAME;
+        let pad = self
+            .input
+            .as_ref()
+            .and_then(|i| i.lock().ok().map(|s| s.held(frame)))
+            .unwrap_or(0);
+        let (pressed, released) = (pad & !self.last_pad, self.last_pad & !pad);
+        let (prev_tick_lo, prev_tick_hi) = (ctx.mem.read_u32(base)?, ctx.mem.read_u32(base + 4)?);
+        ctx.mem
+            .kernel_write(base + 8, &prev_tick_lo.to_le_bytes())?;
+        ctx.mem
+            .kernel_write(base + 12, &prev_tick_hi.to_le_bytes())?;
+        ctx.mem.kernel_write(base, &(now as u32).to_le_bytes())?;
+        ctx.mem
+            .kernel_write(base + 4, &((now >> 32) as u32).to_le_bytes())?;
+        self.index = if self.started {
+            (self.index + 1) % 8
+        } else {
+            0
+        };
+        self.started = true;
+        ctx.mem
+            .kernel_write(base + 0x10, &self.index.to_le_bytes())?;
+        ctx.mem.kernel_write(base + 0x1C, &pad.to_le_bytes())?;
+        let entry = base + 0x28 + self.index * 0x10;
+        for (i, v) in [pad, pressed, released, 0].iter().enumerate() {
+            ctx.mem
+                .kernel_write(entry + i as u32 * 4, &v.to_le_bytes())?;
+        }
+        self.last_pad = pad;
+        ctx.signal_event(h.events[0]);
+        ctx.signal_event(h.events[1]);
+        Ok(())
     }
 
     fn dispatch(

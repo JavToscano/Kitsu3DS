@@ -666,6 +666,16 @@ impl HleService for SaveFile {
                     Err(c) => IpcResponse::result(id, c),
                 }
             }
+            // OpenLinkFile() -> another session on the same file.
+            0x080C if n.is_empty() => {
+                let link = SaveFile {
+                    storage: self.storage.clone(),
+                    path: self.path.clone(),
+                };
+                drop(save);
+                let handle = ctx.open_session(Box::new(link));
+                IpcResponse::new(id, &[0], &[0x10, handle])
+            }
             // Close(), Flush(), SetPriority(priority)
             file_cmd::CLOSE | 0x0809 if n.is_empty() => {
                 IpcResponse::result(id, ResultCode::SUCCESS)
@@ -773,6 +783,13 @@ impl HleService for RomFsFile {
                     ctx.mem.write_bytes(ptr, &data)?;
                 }
                 IpcResponse::new(file_cmd::READ, &[ResultCode::SUCCESS.0, count as u32], &[])
+            }
+            // OpenLinkFile() -> another session on the same file.
+            0x080C if request.normal.is_empty() => {
+                let handle = ctx.open_session(Box::new(RomFsFile {
+                    image: self.image.clone(),
+                }));
+                IpcResponse::new(0x080C, &[ResultCode::SUCCESS.0], &[0x10, handle])
             }
             file_cmd::CLOSE if request.normal.is_empty() => {
                 IpcResponse::result(file_cmd::CLOSE, ResultCode::SUCCESS)

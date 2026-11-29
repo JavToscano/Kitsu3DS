@@ -90,11 +90,31 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned();
     let frames_sink = kitsune_hle::gsp::SharedFrames::default();
-    kitsune_hle::register_all_with_screens(
+    // `--press <button>@<first frame>[:<frames>]` holds a button (default 6 frames); repeatable.
+    let mut script = kitsune_hle::hid::InputScript::default();
+    for spec in args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--press")
+        .filter_map(|(i, _)| args.get(i + 1))
+    {
+        let (name, when) = spec
+            .split_once('@')
+            .expect("--press <button>@<frame>[:<frames>]");
+        let (start, len) = when.split_once(':').unwrap_or((when, "6"));
+        script.presses.push((
+            start.parse().expect("frame number"),
+            len.parse().expect("frame count"),
+            kitsune_hle::hid::button::from_name(name).expect("button name"),
+        ));
+    }
+    let input = std::sync::Arc::new(std::sync::Mutex::new(script));
+    kitsune_hle::register_all_with_io(
         &mut kernel,
         rom,
         shared_font,
         screens_prefix.as_ref().map(|_| frames_sink.clone()),
+        Some(input),
     );
     kernel.install(&mut memory).unwrap();
     kernel
@@ -121,7 +141,43 @@ fn main() {
             }
         }
     } else {
-        kernel.run(&mut memory, max_steps)
+        // `--snap N` saves the screens every N frames (needs `--screens <prefix>`).
+        let snap: Option<u64> = args
+            .iter()
+            .position(|a| a == "--snap")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse().ok());
+        match (snap, &screens_prefix) {
+            (Some(every), Some(prefix)) => {
+                let end = frames * kitsune_hle::gsp::TICKS_PER_FRAME;
+                let mut next = every * kitsune_hle::gsp::TICKS_PER_FRAME;
+                loop {
+                    kernel.tick_limit = Some(next.min(end));
+                    let r = kernel.run(&mut memory, max_steps);
+                    if let Ok(sink) = frames_sink.lock() {
+                        let at = next.min(end) / kitsune_hle::gsp::TICKS_PER_FRAME;
+                        for (name, img) in [("top", &sink.top), ("bottom", &sink.bottom)] {
+                            if let Some(img) = img {
+                                let png = kitsune_formats::png::encode_rgba(
+                                    img.width as u32,
+                                    img.height as u32,
+                                    &img.rgba,
+                                );
+                                let _ =
+                                    std::fs::write(format!("{prefix}-f{at:05}-{name}.png"), png);
+                            }
+                        }
+                    }
+                    match r {
+                        Ok(RunOutcome::TickLimit) if next < end => {
+                            next += every * kitsune_hle::gsp::TICKS_PER_FRAME
+                        }
+                        other => break other,
+                    }
+                }
+            }
+            _ => kernel.run(&mut memory, max_steps),
+        }
     };
     if !profile.is_empty() {
         let mut v: Vec<_> = profile.into_iter().collect();
