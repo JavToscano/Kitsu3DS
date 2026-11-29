@@ -25,6 +25,19 @@ En la introducción (tras Start, texto "Hi! Sorry to keep you waiting!") la pant
 debería mostrar el fondo gris con degradado amarillo, el foco elíptico y el sprite de Birch.
 Nosotros mostramos solo el cuadro de diálogo sobre negro.
 
+Reproducción (el título tarda en aceptar Start, por eso se pulsa varias veces):
+
+```bash
+cargo run --release -p kitsune-hle --example boot -- tests/local/omega-ruby-usa-rev2.3ds \
+  --frames 5200 --max-steps 3500000000 --shared-font tests/local/shared_font.bin \
+  --press A@600 --press A@1100 --press start@2500 --press start@3000 --press start@3500 \
+  --press start@4000 --press start@4500
+```
+
+`DllSangoIntro` se carga hacia el final de esa secuencia (en esta ejecución en `0x718000`,
+`nnroControlObject_` en `0x71ef74`); el diálogo aparece sobre negro. Con `--max-steps`
+por defecto (200 M) la ejecución no llega a la intro y el resultado es una pantalla negra.
+
 Lo observado:
 
 - El juego rellena cada fotograma un buffer fuera de pantalla (`0x180fd000`, color
@@ -49,21 +62,36 @@ Lo observado:
   independiente. Los objetos dinámicos que parecían candidatos se crean entre los fotogramas
   2580 y 2640 desde `DllLangSelect` y se desactivan deliberadamente; no pertenecen a Birch.
 - `DllSangoIntro` sí se carga y ejecuta su actualización cada dos fotogramas. Activa los dos
-  objetos persistentes anteriores en el fotograma 2650 y estos producen las cinco entradas del
-  bucket 0. Sin embargo, sus dos cabezas de callbacks (`objeto+0x144` y `objeto+0x148`) se
-  inicializan a cero en los fotogramas 2542/2544 y nunca reciben otra escritura. En
-  `0x39b338`, las cinco entradas encuentran ambas listas vacías, así que configuran estado pero
-  no tienen ningún callback de escena que emita dibujos. Forzar el bit de activación de todos
-  los demás render paths no cambia la imagen. La primera acción ausente confirmada es, por
-  tanto, el registro de callbacks internos de la escena, no la activación de sus render paths.
-  Esto es deducción a partir de desensamblado y trazas, sin símbolos; **no confirmado**.
+  objetos persistentes anteriores y estos producen las cinco entradas del bucket 0. Sin embargo,
+  sus dos cabezas de callbacks (`objeto+0x144` y `objeto+0x148`) se inicializan a cero y nunca
+  reciben otra escritura. En `0x39b338`, las cinco entradas encuentran ambas listas vacías, así
+  que configuran estado pero no tienen ningún callback de escena que emita dibujos. Forzar el
+  bit de activación de todos los demás render paths no cambia la imagen. La primera acción
+  ausente confirmada es, por tanto, el registro de callbacks internos de la escena, no la
+  activación de sus render paths. Esto es deducción a partir de desensamblado y trazas, sin
+  símbolos; **no confirmado**.
+- Detalle nuevo (2026-11-29): el constructor que pone esos campos a cero es `0x39b818`, que
+  llama a `0x39b740`; este escribe cero en `objeto+0x13c`..`objeto+0x14c`, incluidos `+0x144` y
+  `+0x148` (`0x39b7ac`..`0x39b7bc`). Con la secuencia de reproducción de arriba, el borrado se
+  observa en los fotogramas 3242 (objeto `0x082859f8`) y 3244 (objeto `0x0828708c`). Los números
+  de fotograma dependen del momento exacto del Start.
+- Los mismos dos objetos ya habían tenido valores no nulos en esos campos durante
+  `DllLangSelect` (fotograma 1205), escritos por la rutina que empieza en `0x1289ec`
+  (`str` en `0x128b74`, `0x128b94` y `0x128bb4`). Es decir, los objetos se reutilizan entre
+  escenas y la ruta que sí los rellena se ejecutó antes, pero no después de construir los de la
+  intro.
+- Con `--watch` en `0x08285b3c`, `0x08285b40`, `0x082871d0` y `0x082871d4` no hay ninguna
+  escritura entre los fotogramas 3244 y 5200 (22 eventos en total, todos en los fotogramas 7,
+  1205, 3242 y 3244). El registro ausente no ocurre más tarde: falta desde el principio.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: seguir la inicialización única de `DllSangoIntro` hasta las llamadas
-que deberían insertar nodos en `0x08285b3c/0x08285b40` y `0x082871d0/0x082871d4`, y localizar
-el primer retorno nulo o branch omitido que impide ese registro. Después se podrá asociar esa
-condición con una carga de recurso, servicio HLE o semántica de CPU concreta.
+Siguiente paso propuesto: localizar el llamador de `0x39b818` y comprobar si, tras construir la
+escena de la intro, se vuelve a llamar a la ruta `0x1289ec` que sí rellena `+0x144`/`+0x148`
+(como ocurre en `DllLangSelect`) o si esa ruta se ejecuta con una lista vacía. Eso separa un
+registro omitido de una carga de recurso fallida. Para las trazas, `--watch` ahora imprime también
+la dirección de inicio de la escritura (`at ...`), porque una escritura más ancha que la palabra
+vigilada empieza antes de la dirección observada.
 
 ## Otros problemas conocidos
 

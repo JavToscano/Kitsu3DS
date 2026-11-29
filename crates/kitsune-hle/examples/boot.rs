@@ -541,6 +541,7 @@ fn main() {
                 lr,
                 stack,
                 watched,
+                address,
                 bytes,
             } => {
                 let frame = tick / kitsune_hle::gsp::TICKS_PER_FRAME;
@@ -550,7 +551,7 @@ fn main() {
                     );
                 } else {
                     println!(
-                        "  watch {watched:#010x}: frame {frame} tick {tick} thread {thread} pc={pc:#010x} wrote {bytes:02x?} lr={lr:#x} stack={:x?}",
+                        "  watch {watched:#010x}: frame {frame} tick {tick} thread {thread} pc={pc:#010x} wrote {bytes:02x?} at {address:#010x} lr={lr:#x} stack={:x?}",
                         stack
                     )
                 }

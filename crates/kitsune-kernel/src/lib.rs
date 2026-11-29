@@ -128,7 +128,10 @@ pub enum KernelEvent {
         stack: Vec<u32>,
         /// The watched address.
         watched: u32,
-        /// Bytes written.
+        /// Start of the write that covered the watched address. When the write is wider than the
+        /// watched word, `bytes` starts here, not at `watched`.
+        address: u32,
+        /// Bytes written, starting at `address`.
         bytes: Vec<u8>,
     },
     /// A requested instruction address was about to execute.

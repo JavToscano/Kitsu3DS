@@ -520,6 +520,7 @@ impl Kernel {
                             lr: cpu.regs[14],
                             stack,
                             watched: hit.watched,
+                            address: hit.address,
                             bytes: hit.bytes,
                         });
                     }
