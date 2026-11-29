@@ -121,6 +121,21 @@ impl ServiceContext<'_> {
         }))
     }
 
+    /// The first guest address a shared memory block is mapped at, if it is mapped.
+    pub fn shared_mapping(&self, handle: u32) -> Option<u32> {
+        match self.handles.get(handle) {
+            Some(crate::Object::SharedMemory { mappings, .. }) => mappings.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// Signals the event behind `handle` (ignored if it is not an event).
+    pub fn signal_event(&mut self, handle: u32) {
+        if let Some(crate::Object::Event { signaled, .. }) = self.handles.get_mut(handle) {
+            *signaled = true;
+        }
+    }
+
     /// Writes `data` at the start of `buffer`, failing if it does not fit.
     pub fn write_buffer(&mut self, buffer: GuestBuffer, data: &[u8]) -> Result<()> {
         if data.len() as u64 > u64::from(buffer.size) {
@@ -151,6 +166,14 @@ impl ServiceContext<'_> {
 }
 
 impl ServiceContext<'_> {
+    /// Records a message from `service` in the kernel's diagnostic log.
+    pub fn log(&mut self, service: &str, message: String) {
+        self.events.push(KernelEvent::ServiceLog {
+            service: service.to_string(),
+            message,
+        });
+    }
+
     /// Creates a new client session served by `service` (for example an open file) and returns
     /// its handle. The service lives as long as the kernel.
     pub fn open_session(&mut self, service: Box<dyn HleService>) -> u32 {
@@ -190,4 +213,16 @@ pub trait HleService {
         request: &IpcRequest,
         ctx: &mut ServiceContext<'_>,
     ) -> Result<IpcResponse>;
+
+    /// The virtual tick at which [`poll`](Self::poll) should next run (`None` for services that
+    /// only react to requests). The kernel never lets time pass beyond this tick without polling.
+    fn next_poll(&self) -> Option<u64> {
+        None
+    }
+
+    /// Called when virtual time reaches [`next_poll`](Self::next_poll): the place for work that
+    /// happens on its own, such as the display's vertical blank.
+    fn poll(&mut self, _now: u64, _ctx: &mut ServiceContext<'_>) -> Result<()> {
+        Ok(())
+    }
 }

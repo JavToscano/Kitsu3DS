@@ -1,0 +1,546 @@
+//! `gsp::Gpu`, the graphics service: shared memory, interrupts, rendering rights and the GX
+//! command queue.
+//!
+//! Layouts follow the public 3dbrew pages "GSP Services", "GSP Shared Memory" and the
+//! `GSPGPU:*` command pages. **Scope**: the service delivers V-blank interrupts at 60 Hz, keeps the
+//! interrupt queues and processes the GX command queue, but it does **not execute** GX commands
+//! (no memory fills, DMA, display transfers or 3D rendering yet): each command is recorded in
+//! [`Gsp::commands`] and acknowledged with its completion interrupt.
+
+use kitsune_errors::Result;
+use kitsune_kernel::{HleService, IpcRequest, IpcResponse, Object, ResultCode, ServiceContext};
+use kitsune_memory::{Memory, Perm};
+
+mod cmd {
+    pub const SET_LCD_FORCE_BLACK: u16 = 0x000B;
+    pub const TRIGGER_CMD_REQ_QUEUE: u16 = 0x000C;
+    pub const FLUSH_DATA_CACHE: u16 = 0x0008;
+    pub const INVALIDATE_DATA_CACHE: u16 = 0x0009;
+    pub const REGISTER_INTERRUPT_RELAY_QUEUE: u16 = 0x0013;
+    pub const TRY_ACQUIRE_RIGHT: u16 = 0x0015;
+    pub const ACQUIRE_RIGHT: u16 = 0x0016;
+    pub const RELEASE_RIGHT: u16 = 0x0017;
+}
+
+/// Address the shared memory block is mapped at when the process asks for the default.
+pub const SHARED_MEMORY_ADDRESS: u32 = 0x1000_2000;
+/// Size of the shared memory block.
+pub const SHARED_MEMORY_SIZE: usize = 0x1000;
+/// VRAM, mapped into the process when it first registers with the GPU.
+pub const VRAM_BASE: u32 = 0x1F00_0000;
+/// Size of VRAM.
+pub const VRAM_SIZE: u32 = 0x0060_0000;
+/// Virtual ticks per display frame (ARM11 clock / 60 Hz).
+pub const TICKS_PER_FRAME: u64 = 268_111_856 / 60;
+/// Most GSP clients (processes) at once.
+const MAX_CLIENTS: usize = 4;
+/// Entries in a client's GX command queue.
+const QUEUE_ENTRIES: u32 = 15;
+
+/// GSP interrupt ids, as stored in the interrupt queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interrupt {
+    /// Memory fill, first unit.
+    Psc0 = 0,
+    /// Memory fill, second unit.
+    Psc1 = 1,
+    /// Top screen vertical blank.
+    Pdc0 = 2,
+    /// Bottom screen vertical blank.
+    Pdc1 = 3,
+    /// Display transfer or texture copy finished.
+    Ppf = 4,
+    /// Command list (3D) finished.
+    P3d = 5,
+    /// DMA finished.
+    Dma = 6,
+}
+
+impl Interrupt {
+    fn is_pdc(self) -> bool {
+        matches!(self, Interrupt::Pdc0 | Interrupt::Pdc1)
+    }
+}
+
+/// A GX command taken from a client's queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GxCommand {
+    /// Client (thread index) that queued it.
+    pub client: usize,
+    /// The eight command words, header first.
+    pub words: [u32; 8],
+}
+
+impl GxCommand {
+    /// The command id (low byte of the header).
+    pub fn id(&self) -> u8 {
+        self.words[0] as u8
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Client {
+    event: u32,
+    flags: u32,
+}
+
+/// The graphics service.
+#[derive(Debug, Default)]
+pub struct Gsp {
+    shared: Option<u32>,
+    clients: Vec<Client>,
+    /// Whether rendering rights are held (acquired before or after registering a client).
+    rights: bool,
+    next_vblank: u64,
+    pending: Vec<(usize, Interrupt)>,
+    /// Every GX command received so far, oldest first (capped).
+    pub commands: Vec<GxCommand>,
+    /// Value of the last `SetLcdForceBlack`.
+    pub lcd_force_black: Option<u32>,
+}
+
+const MAX_RECORDED: usize = 200_000;
+
+impl Gsp {
+    /// Service name.
+    pub const NAME: &'static str = "gsp::Gpu";
+
+    /// Creates the service.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The client index that holds the rendering rights, if any.
+    pub fn rights_holder(&self) -> Option<usize> {
+        if self.rights {
+            self.clients.len().checked_sub(1)
+        } else {
+            None
+        }
+    }
+
+    fn queue_base(shared: u32, client: usize) -> u32 {
+        shared + 0x800 + client as u32 * 0x200
+    }
+
+    /// Appends `interrupt` to a client's queue in shared memory and signals its event.
+    fn deliver(
+        &self,
+        ctx: &mut ServiceContext<'_>,
+        client: usize,
+        interrupt: Interrupt,
+    ) -> Result<bool> {
+        let Some(shared) = self.shared.and_then(|h| ctx.shared_mapping(h)) else {
+            return Ok(false); // not mapped yet; retry later
+        };
+        let base = shared + client as u32 * 0x40;
+        let (offset, count) = (ctx.mem.read_u8(base)?, ctx.mem.read_u8(base + 1)?);
+        let max = if interrupt.is_pdc() { 0x20 } else { 0x34 };
+        // Bit 0 of the flags given at registration: the client does not want PDC interrupts.
+        if interrupt.is_pdc() && self.clients[client].flags & 1 != 0 {
+            return Ok(true); // the client asked to skip PDC interrupts
+        }
+        if count >= max {
+            // Queue full: record the miss instead of the interrupt.
+            if interrupt.is_pdc() {
+                let at = base + if interrupt == Interrupt::Pdc0 { 4 } else { 8 };
+                let missed = ctx.mem.read_u32(at)?.wrapping_add(1);
+                ctx.mem.kernel_write(at, &missed.to_le_bytes())?;
+            } else {
+                ctx.mem.kernel_write(base + 2, &[1])?;
+            }
+        } else {
+            let slot = (u32::from(offset) + u32::from(count)) % 0x34;
+            ctx.mem
+                .kernel_write(base + 0xC + slot, &[interrupt as u8])?;
+            ctx.mem.kernel_write(base + 1, &[count + 1])?;
+        }
+        if !interrupt.is_pdc() {
+            ctx.log(
+                Self::NAME,
+                format!("interrupt {interrupt:?} delivered to client {client}"),
+            );
+        }
+        ctx.signal_event(self.clients[client].event);
+        Ok(true)
+    }
+
+    /// Takes commands out of a client's queue, recording each and scheduling its completion.
+    fn process_queue(&mut self, ctx: &mut ServiceContext<'_>, client: usize) -> Result<()> {
+        let Some(shared) = self.shared.and_then(|h| ctx.shared_mapping(h)) else {
+            return Ok(());
+        };
+        let base = Self::queue_base(shared, client);
+        loop {
+            let (index, total, _status, flags) = (
+                u32::from(ctx.mem.read_u8(base)?),
+                ctx.mem.read_u8(base + 1)?,
+                ctx.mem.read_u8(base + 2)?,
+                ctx.mem.read_u8(base + 3)?,
+            );
+            if flags & 1 != 0 || total == 0 {
+                return Ok(());
+            }
+            // `index` is the entry to take; it advances as the command is taken.
+            let next = (index + 1) % QUEUE_ENTRIES;
+            ctx.mem.kernel_write(base, &[next as u8])?;
+            ctx.mem.kernel_write(base + 1, &[total - 1])?;
+            let entry = base + 0x20 + index * 0x20;
+            let mut words = [0u32; 8];
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = ctx.mem.read_u32(entry + i as u32 * 4)?;
+            }
+            let command = GxCommand { client, words };
+            if self.commands.len() < 400 {
+                ctx.log(
+                    Self::NAME,
+                    format!("GX command {:#04x} {:x?}", command.id(), words),
+                );
+            }
+            // The completion interrupt each command raises (the command effects themselves are
+            // not executed yet). MemoryFill raises PSC0, or PSC1 when only buffer 1 is used.
+            let done = match command.id() {
+                0 => Some(Interrupt::Dma),
+                1 => Some(Interrupt::P3d),
+                2 if words[1] != 0 => Some(Interrupt::Psc0),
+                2 if words[4] != 0 => Some(Interrupt::Psc1),
+                3 | 4 => Some(Interrupt::Ppf),
+                _ => None,
+            };
+            if let Some(i) = done {
+                self.pending.push((client, i));
+            }
+            if self.commands.len() < MAX_RECORDED {
+                self.commands.push(command);
+            }
+            // Bit 0 of the header's third byte: stop after this command.
+            if words[0] >> 16 & 1 != 0 {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl HleService for Gsp {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    fn next_poll(&self) -> Option<u64> {
+        if self.clients.is_empty() {
+            None
+        } else if self.pending.is_empty() {
+            Some(self.next_vblank)
+        } else {
+            Some(0)
+        }
+    }
+
+    fn poll(&mut self, now: u64, ctx: &mut ServiceContext<'_>) -> Result<()> {
+        // Completion interrupts go to the process with the rendering rights.
+        let mut still = Vec::new();
+        for (client, interrupt) in std::mem::take(&mut self.pending) {
+            if !self.deliver(ctx, client, interrupt)? {
+                still.push((client, interrupt));
+            }
+        }
+        // If shared memory is not mapped yet, wait for the next frame rather than spinning.
+        let retry_later = !still.is_empty();
+        self.pending = still;
+        if now >= self.next_vblank {
+            for client in 0..self.clients.len() {
+                self.deliver(ctx, client, Interrupt::Pdc0)?;
+                self.deliver(ctx, client, Interrupt::Pdc1)?;
+            }
+            self.next_vblank = now + TICKS_PER_FRAME;
+        } else if retry_later {
+            self.next_vblank = self.next_vblank.min(now + TICKS_PER_FRAME);
+        }
+        Ok(())
+    }
+
+    fn dispatch(
+        &mut self,
+        request: &IpcRequest,
+        ctx: &mut ServiceContext<'_>,
+    ) -> Result<IpcResponse> {
+        let ok = ResultCode::SUCCESS;
+        Ok(match request.command_id {
+            // RegisterInterruptRelayQueue(flags) + event handle -> client index, shared memory handle.
+            cmd::REGISTER_INTERRUPT_RELAY_QUEUE
+                if request.normal.len() == 1 && request.translate.len() == 2 =>
+            {
+                if self.clients.len() >= MAX_CLIENTS {
+                    return Ok(ctx.unsupported_command(Self::NAME, request));
+                }
+                let shared = *self.shared.get_or_insert_with(|| {
+                    ctx.handles.insert(Object::SharedMemory {
+                        data: vec![0; SHARED_MEMORY_SIZE],
+                        mappings: Vec::new(),
+                        default_address: SHARED_MEMORY_ADDRESS,
+                    })
+                });
+                // The process may use VRAM for framebuffers from now on.
+                if ctx.mem.query(VRAM_BASE).2.is_none() {
+                    ctx.mem.map_zeroed(VRAM_BASE, VRAM_SIZE, Perm::RW)?;
+                }
+                let index = self.clients.len();
+                self.clients.push(Client {
+                    event: request.translate[1],
+                    flags: request.normal[0],
+                });
+                if index == 0 {
+                    self.next_vblank = 0;
+                }
+                IpcResponse::new(
+                    cmd::REGISTER_INTERRUPT_RELAY_QUEUE,
+                    &[ok.0, index as u32],
+                    &[0, shared],
+                )
+            }
+            // AcquireRight(flag) + process handle: one process at a time holds the rights.
+            id @ (cmd::ACQUIRE_RIGHT | cmd::TRY_ACQUIRE_RIGHT) if request.translate.len() == 2 => {
+                self.rights = true;
+                IpcResponse::result(id, ok)
+            }
+            cmd::RELEASE_RIGHT if request.normal.is_empty() => {
+                self.rights = false;
+                IpcResponse::result(cmd::RELEASE_RIGHT, ok)
+            }
+            // TriggerCmdReqQueue(): without rendering rights the commands are left alone.
+            cmd::TRIGGER_CMD_REQ_QUEUE if request.normal.is_empty() => {
+                if let Some(client) = self.rights_holder() {
+                    self.process_queue(ctx, client)?;
+                }
+                IpcResponse::result(cmd::TRIGGER_CMD_REQ_QUEUE, ok)
+            }
+            cmd::SET_LCD_FORCE_BLACK if request.normal.len() == 1 => {
+                self.lcd_force_black = Some(request.normal[0]);
+                IpcResponse::result(cmd::SET_LCD_FORCE_BLACK, ok)
+            }
+            // Flush/InvalidateDataCache(address, size) + process handle: there is no host cache
+            // to maintain, so these only acknowledge.
+            id @ (cmd::FLUSH_DATA_CACHE | cmd::INVALIDATE_DATA_CACHE)
+                if request.normal.len() == 2 && request.translate.len() == 2 =>
+            {
+                IpcResponse::result(id, ok)
+            }
+            _ => ctx.unsupported_command(Self::NAME, request),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testbed::TestBed;
+    use kitsune_kernel::ResetType;
+
+    const SHARED: u32 = 0x1000_2000;
+
+    fn event(bed: &mut TestBed) -> u32 {
+        bed.handles.insert(Object::Event {
+            signaled: false,
+            reset: ResetType::OneShot,
+        })
+    }
+
+    /// Registers a client and maps its shared block the way the guest would.
+    fn register(gsp: &mut Gsp, bed: &mut TestBed, flags: u32) -> (u32, u32, IpcResponse) {
+        let ev = event(bed);
+        let r = bed.call_words(gsp, &[0x0013_0042, flags, 0, ev]);
+        let shared = r.words()[4];
+        if bed.mem.query(SHARED).2.is_none() {
+            bed.mem.map_zeroed(SHARED, 0x1000, Perm::RW).unwrap();
+            if let Some(Object::SharedMemory { mappings, .. }) = bed.handles.get_mut(shared) {
+                mappings.push(SHARED);
+            }
+        }
+        (ev, shared, r)
+    }
+
+    fn signaled(bed: &TestBed, ev: u32) -> bool {
+        matches!(
+            bed.handles.get(ev),
+            Some(Object::Event { signaled: true, .. })
+        )
+    }
+
+    #[test]
+    fn registering_returns_the_client_index_and_a_shared_block() {
+        let (mut gsp, mut bed) = (Gsp::new(), TestBed::new());
+        let (_, shared, r) = register(&mut gsp, &mut bed, 0);
+        assert_eq!(
+            &r.words()[..4],
+            &[0x0013_0082, 0, 0, 0],
+            "result, client 0, copy-handle descriptor"
+        );
+        match bed.handles.get(shared) {
+            Some(Object::SharedMemory {
+                data,
+                default_address,
+                ..
+            }) => {
+                assert_eq!(
+                    (data.len(), *default_address),
+                    (0x1000, SHARED_MEMORY_ADDRESS)
+                );
+            }
+            other => panic!("expected shared memory, got {other:?}"),
+        }
+        assert!(
+            bed.mem.query(VRAM_BASE).2.is_some(),
+            "VRAM is mapped for the process"
+        );
+        let (_, shared2, r2) = register(&mut gsp, &mut bed, 0);
+        assert_eq!(
+            (shared2, r2.words()[2]),
+            (shared, 1),
+            "second client, same block"
+        );
+        assert_eq!(
+            gsp.next_poll(),
+            Some(0),
+            "the first frame is due immediately"
+        );
+    }
+
+    #[test]
+    fn vblank_interrupts_are_queued_and_signalled_every_frame() {
+        let (mut gsp, mut bed) = (Gsp::new(), TestBed::new());
+        let (ev, _, _) = register(&mut gsp, &mut bed, 0);
+        bed.poll(&mut gsp, 0);
+        assert!(signaled(&bed, ev));
+        // Queue header: offset 0, count 2, list [PDC0, PDC1].
+        assert_eq!(
+            bed.mem.read_bytes(SHARED, 0xE).unwrap(),
+            [0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3]
+        );
+        assert_eq!(gsp.next_poll(), Some(TICKS_PER_FRAME));
+        bed.poll(&mut gsp, TICKS_PER_FRAME);
+        assert_eq!(bed.mem.read_u8(SHARED + 1).unwrap(), 4, "two more entries");
+    }
+
+    #[test]
+    fn a_full_queue_counts_missed_pdc_interrupts() {
+        let (mut gsp, mut bed) = (Gsp::new(), TestBed::new());
+        register(&mut gsp, &mut bed, 0);
+        for frame in 0..20u64 {
+            bed.poll(&mut gsp, frame * TICKS_PER_FRAME);
+        }
+        // 16 frames fill the 0x20-entry PDC limit; the remaining 4 frames miss 4 of each.
+        assert_eq!(bed.mem.read_u8(SHARED + 1).unwrap(), 0x20);
+        assert_eq!(bed.mem.read_u32(SHARED + 4).unwrap(), 4, "missed PDC0");
+        assert_eq!(bed.mem.read_u32(SHARED + 8).unwrap(), 4, "missed PDC1");
+    }
+
+    #[test]
+    fn clients_can_opt_out_of_pdc_interrupts() {
+        let (mut gsp, mut bed) = (Gsp::new(), TestBed::new());
+        register(&mut gsp, &mut bed, 1);
+        bed.poll(&mut gsp, 0);
+        assert_eq!(bed.mem.read_u8(SHARED + 1).unwrap(), 0);
+    }
+
+    fn queue_command(bed: &mut TestBed, words: [u32; 8]) {
+        let q = SHARED + 0x800;
+        let (index, total) = (bed.mem.read_u8(q).unwrap(), bed.mem.read_u8(q + 1).unwrap());
+        let slot = (u32::from(index) + u32::from(total)) % 15;
+        for (i, w) in words.iter().enumerate() {
+            bed.mem
+                .write_u32(q + 0x20 + slot * 0x20 + i as u32 * 4, *w)
+                .unwrap();
+        }
+        bed.mem.write_u8(q + 1, total + 1).unwrap();
+    }
+
+    #[test]
+    fn gx_commands_need_rights_and_complete_with_interrupts() {
+        let (mut gsp, mut bed) = (Gsp::new(), TestBed::new());
+        let (ev, _, _) = register(&mut gsp, &mut bed, 1); // no PDC noise
+        // MemoryFill into buffer 0, then a DisplayTransfer.
+        queue_command(&mut bed, [2, 0x1F00_0000, 0, 0x1F00_1000, 0, 0, 0, 0x201]);
+        queue_command(&mut bed, [3, 0x1F00_0000, 0x1400_0000, 0, 0, 0, 0, 0]);
+
+        // Without rendering rights, triggering does nothing.
+        assert_eq!(
+            bed.call_words(&mut gsp, &[0x000C_0000]).words(),
+            &[0x000C_0040, 0]
+        );
+        assert!(gsp.commands.is_empty());
+        assert_eq!(
+            bed.mem.read_u8(SHARED + 0x801).unwrap(),
+            2,
+            "commands still queued"
+        );
+
+        assert_eq!(
+            bed.call_words(&mut gsp, &[0x0016_0042, 0, 0, 0xFFFF_8001])
+                .words(),
+            &[0x0016_0040, 0]
+        );
+        assert_eq!(gsp.rights_holder(), Some(0));
+        bed.call_words(&mut gsp, &[0x000C_0000]);
+        assert_eq!(
+            gsp.commands.iter().map(GxCommand::id).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(bed.mem.read_u8(SHARED + 0x801).unwrap(), 0, "queue drained");
+        assert_eq!(
+            bed.mem.read_u8(SHARED + 0x800).unwrap(),
+            2,
+            "index advanced past the two commands taken"
+        );
+
+        assert!(!signaled(&bed, ev));
+        bed.poll(&mut gsp, 1);
+        assert!(signaled(&bed, ev));
+        // PSC0 for the fill, PPF for the display transfer.
+        assert_eq!(bed.mem.read_bytes(SHARED + 0xC, 2).unwrap(), [0, 4]);
+    }
+
+    #[test]
+    fn halted_queues_and_stop_bits_are_respected() {
+        let (mut gsp, mut bed) = (Gsp::new(), TestBed::new());
+        register(&mut gsp, &mut bed, 1);
+        bed.call_words(&mut gsp, &[0x0016_0042, 0, 0, 0xFFFF_8001]);
+        // First command has the "stop after this one" bit set in its header.
+        queue_command(&mut bed, [0x0001_0005, 0x1F00_0000, 0x100, 0, 0, 0, 0, 0]);
+        queue_command(&mut bed, [5, 0, 0, 0, 0, 0, 0, 0]);
+        bed.call_words(&mut gsp, &[0x000C_0000]);
+        assert_eq!(gsp.commands.len(), 1, "stopped after the first command");
+        assert_eq!(bed.mem.read_u8(SHARED + 0x801).unwrap(), 1);
+        // A halted queue is left alone.
+        bed.mem.write_u8(SHARED + 0x803, 1).unwrap();
+        bed.call_words(&mut gsp, &[0x000C_0000]);
+        assert_eq!(gsp.commands.len(), 1);
+    }
+
+    #[test]
+    fn small_commands_acknowledge_and_unknown_ones_are_reported() {
+        let (mut gsp, mut bed) = (Gsp::new(), TestBed::new());
+        register(&mut gsp, &mut bed, 0);
+        assert_eq!(
+            bed.call_words(&mut gsp, &[0x000B_0040, 1]).words(),
+            &[0x000B_0040, 0]
+        );
+        assert_eq!(gsp.lcd_force_black, Some(1));
+        assert_eq!(
+            bed.call_words(&mut gsp, &[0x0008_0082, 0x1400_0000, 0x100, 0, 0xFFFF_8001])
+                .words(),
+            &[0x0008_0040, 0]
+        );
+        assert_eq!(
+            bed.call_words(&mut gsp, &[0x0017_0000]).words(),
+            &[0x0017_0040, 0]
+        );
+        assert_eq!(gsp.rights_holder(), None);
+        let r = bed.call_words(&mut gsp, &[0x0001_0082, 0x1EB0_0000, 4, 0, 0]);
+        assert_eq!(
+            r.words()[1],
+            ResultCode::INVALID_COMMAND_HEADER.0,
+            "WriteHWRegs is not implemented"
+        );
+        assert_eq!(bed.events.len(), 1);
+    }
+}

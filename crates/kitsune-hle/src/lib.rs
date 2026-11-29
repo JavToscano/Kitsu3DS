@@ -9,6 +9,7 @@
 pub mod apt;
 pub mod cfg;
 pub mod fs;
+pub mod gsp;
 pub mod hid;
 pub mod ndm;
 pub mod ptm;
@@ -16,6 +17,7 @@ pub mod ptm;
 pub use apt::Apt;
 pub use cfg::Cfg;
 pub use fs::{Fs, RomImage};
+pub use gsp::Gsp;
 pub use hid::Hid;
 pub use ndm::Ndm;
 pub use ptm::Ptm;
@@ -36,6 +38,7 @@ pub fn register_all(kernel: &mut Kernel, rom: Option<RomImage>, shared_font: Opt
     kernel.register_service(Box::new(Ptm));
     kernel.register_service(Box::new(Fs::new(rom)));
     kernel.register_service(Box::new(Hid::new()));
+    kernel.register_service(Box::new(Gsp::new()));
 }
 
 /// Shared harness for service unit tests: a handle table, diagnostics, and an address space with
@@ -93,6 +96,19 @@ pub(crate) mod testbed {
             let mut words = vec![header];
             words.extend_from_slice(normal);
             self.call_words(service, &words)
+        }
+
+        /// Polls a service as the kernel would at virtual tick `now`.
+        pub fn poll(&mut self, service: &mut dyn HleService, now: u64) {
+            let mut ctx = ServiceContext {
+                handles: &mut self.handles,
+                events: &mut self.events,
+                mem: &mut self.mem,
+                tls: TLS,
+                new_services: &mut self.new_services,
+                next_session: &mut self.next_session,
+            };
+            service.poll(now, &mut ctx).unwrap();
         }
 
         /// Sends a complete command buffer (header first).

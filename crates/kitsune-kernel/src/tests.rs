@@ -693,3 +693,65 @@ fn mapping_with_address_zero_uses_the_blocks_default_address() {
         "no default address to fall back on"
     );
 }
+
+/// A service that signals an event at a given virtual tick.
+struct Ticker {
+    event: u32,
+    at: Option<u64>,
+    polled_at: Vec<u64>,
+}
+
+impl HleService for Ticker {
+    fn name(&self) -> &str {
+        "ticker"
+    }
+    fn dispatch(&mut self, req: &IpcRequest, ctx: &mut ServiceContext<'_>) -> Result<IpcResponse> {
+        Ok(ctx.unsupported_command("ticker", req))
+    }
+    fn next_poll(&self) -> Option<u64> {
+        self.at
+    }
+    fn poll(&mut self, now: u64, ctx: &mut ServiceContext<'_>) -> Result<()> {
+        self.polled_at.push(now);
+        if let Some(Object::Event { signaled, .. }) = ctx.handles.get_mut(self.event) {
+            *signaled = true;
+        }
+        self.at = None;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_service_event_wakes_threads_even_when_everything_is_blocked() {
+    // mvn r2,#0; mvn r3,#0; mov r0,#0x100; svc 0x24 (wait forever); mov r4,#0x200000;
+    // mov r1,#0x55; str r1,[r4]; svc 3
+    let program = [
+        0xE3E0_2000,
+        0xE3E0_3000,
+        0xE3A0_0C01,
+        0xEF00_0024,
+        0xE3A0_4602,
+        0xE3A0_1055,
+        0xE584_1000,
+        0xEF00_0003,
+    ];
+    let (mut k, mut mem) = boot(&program);
+    let event = k.handles.insert(Object::Event {
+        signaled: false,
+        reset: ResetType::OneShot,
+    });
+    assert_eq!(event, 0x100, "the program waits on the first handle");
+    k.register_service(Box::new(Ticker {
+        event,
+        at: Some(5_000_000),
+        polled_at: vec![],
+    }));
+    // Without the service this would be a deadlock; the idle clock jumps to its wake-up instead.
+    assert_eq!(k.run(&mut mem, 1_000_000).unwrap(), RunOutcome::ProcessExit);
+    assert_eq!(mem.read_u32(DATA).unwrap(), 0x55);
+    assert!(
+        k.ticks >= 5_000_000,
+        "time advanced to the poll: {}",
+        k.ticks
+    );
+}

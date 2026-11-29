@@ -1,7 +1,7 @@
 //! Runs a decrypted dump's executable on the interpreter with this kernel until the process
 //! exits, breaks, hits an unsupported SVC or instruction, deadlocks, or the step limit is reached.
 //!
-//! Usage: `boot <dump.3ds> [--max-steps N] [--trace-svcs] [--shared-font <file> | --dummy-shared-font]`
+//! Usage: `boot <dump.3ds> [--max-steps N] [--frames N] [--trace-svcs] [--shared-font <file> | --dummy-shared-font]`
 
 #[path = "../../kitsune-arm/tests/common/mod.rs"]
 mod common;
@@ -46,6 +46,14 @@ fn main() {
         romfs.level3_size,
     ));
     let mut kernel = Kernel::new(KernelConfig::old3ds(system_mode).expect("system mode"));
+    // Virtual time limit in 60 Hz frames (default 120 = two seconds of game time).
+    let frames: u64 = args
+        .iter()
+        .position(|a| a == "--frames")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120);
+    kernel.tick_limit = Some(frames * kitsune_hle::gsp::TICKS_PER_FRAME);
     kernel.trace_svcs = args.iter().any(|a| a == "--trace-svcs");
     // Optional: the system shared font image from your own console, `--shared-font <file>`.
     let mut shared_font = args
@@ -75,6 +83,7 @@ fn main() {
     let stop = match kernel.run(&mut memory, max_steps) {
         Ok(RunOutcome::ProcessExit) => "process exited".to_string(),
         Ok(RunOutcome::Break(r)) => format!("Break({r})"),
+        Ok(RunOutcome::TickLimit) => format!("virtual time limit reached ({} frames)", frames),
         Ok(RunOutcome::StepLimit) => format!("step limit ({max_steps}) reached"),
         Err(e) => format!("stopped: {e}"),
     };
@@ -108,6 +117,7 @@ fn main() {
             }
             KernelEvent::DebugString(s) => println!("  debug: {s}"),
             KernelEvent::Svc { number, args } => println!("  svc {number:#04x} {args:x?}"),
+            KernelEvent::ServiceLog { service, message } => println!("  [{service}] {message}"),
             KernelEvent::ThreadSwitch { from, to } => println!("  switch {from} -> {to}"),
         }
     }

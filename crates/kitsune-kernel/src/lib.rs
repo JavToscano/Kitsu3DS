@@ -107,6 +107,13 @@ pub enum KernelEvent {
     },
     /// Text from `OutputDebugString`.
     DebugString(String),
+    /// A message a service chose to record (for example each GX command received).
+    ServiceLog {
+        /// Service name.
+        service: String,
+        /// Message.
+        message: String,
+    },
     /// The scheduler switched threads.
     ThreadSwitch {
         /// Previous thread id.
@@ -143,6 +150,9 @@ pub struct Kernel {
     pub trace_svcs: bool,
     /// Instructions a thread may run before equal-priority threads get a turn.
     pub quantum: u64,
+    /// Stop [`Kernel::run`] once virtual time reaches this tick (useful because idle time is
+    /// skipped and does not count as steps).
+    pub tick_limit: Option<u64>,
     /// All threads ever created, including exited ones.
     pub threads: Vec<Thread>,
     pub(crate) services: HashMap<String, Box<dyn HleService>>,
@@ -168,6 +178,7 @@ impl Kernel {
             events: Vec::new(),
             trace_svcs: false,
             quantum: 100_000,
+            tick_limit: None,
             threads: Vec::new(),
             services: HashMap::new(),
             aliases: HashMap::new(),

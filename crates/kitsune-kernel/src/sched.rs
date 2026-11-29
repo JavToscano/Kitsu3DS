@@ -85,6 +85,8 @@ pub enum RunOutcome {
     Break(u32),
     /// The instruction budget was used up.
     StepLimit,
+    /// Virtual time reached [`Kernel::tick_limit`].
+    TickLimit,
 }
 
 pub(crate) fn ns_to_ticks(ns: u64) -> u64 {
@@ -369,6 +371,44 @@ impl Kernel {
         }
     }
 
+    /// The earliest tick at which a service wants to be polled.
+    fn service_wakeup(&self) -> Option<u64> {
+        self.services.values().filter_map(|s| s.next_poll()).min()
+    }
+
+    /// Polls every service whose time has come.
+    fn poll_services(&mut self, mem: &mut AddressSpace) -> Result<()> {
+        let now = self.ticks;
+        let due: Vec<String> = self
+            .services
+            .iter()
+            .filter(|(_, s)| s.next_poll().is_some_and(|t| t <= now))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let tls = self.threads.get(self.current).map_or(0, |t| t.tls);
+        for name in due {
+            let Some(mut service) = self.services.remove(&name) else {
+                continue;
+            };
+            let mut created = Vec::new();
+            let result = service.poll(
+                now,
+                &mut crate::ServiceContext {
+                    handles: &mut self.handles,
+                    events: &mut self.events,
+                    mem: &mut *mem,
+                    tls,
+                    new_services: &mut created,
+                    next_session: &mut self.next_session,
+                },
+            );
+            self.services.insert(name, service);
+            self.services.extend(created);
+            result?;
+        }
+        Ok(())
+    }
+
     fn next_deadline(&self) -> Option<u64> {
         self.threads
             .iter()
@@ -406,12 +446,21 @@ impl Kernel {
     pub fn run(&mut self, mem: &mut AddressSpace, max_steps: u64) -> Result<RunOutcome> {
         let mut steps = 0u64;
         loop {
+            if self.tick_limit.is_some_and(|limit| self.ticks >= limit) {
+                return Ok(RunOutcome::TickLimit);
+            }
+            self.poll_services(mem)?;
             self.update_waiters();
             let Some(t) = self.pick() else {
                 if self.threads.iter().all(|t| t.state == ThreadState::Exited) {
                     return Ok(RunOutcome::ProcessExit);
                 }
-                match self.next_deadline() {
+                // Idle: jump to the next timeout or service event, whichever comes first.
+                match [self.next_deadline(), self.service_wakeup()]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                {
                     Some(d) => {
                         self.ticks = self.ticks.max(d);
                         continue;
