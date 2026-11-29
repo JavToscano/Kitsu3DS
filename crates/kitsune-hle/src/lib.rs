@@ -8,6 +8,7 @@
 
 pub mod apt;
 pub mod cfg;
+pub mod dsp;
 pub mod fs;
 pub mod gsp;
 pub mod hid;
@@ -16,6 +17,7 @@ pub mod ptm;
 
 pub use apt::Apt;
 pub use cfg::Cfg;
+pub use dsp::Dsp;
 pub use fs::{Fs, RomImage};
 pub use gsp::Gsp;
 pub use hid::Hid;
@@ -39,6 +41,7 @@ pub fn register_all(kernel: &mut Kernel, rom: Option<RomImage>, shared_font: Opt
     kernel.register_service(Box::new(Fs::new(rom)));
     kernel.register_service(Box::new(Hid::new()));
     kernel.register_service(Box::new(Gsp::new()));
+    kernel.register_service(Box::new(Dsp::new()));
 }
 
 /// Shared harness for service unit tests: a handle table, diagnostics, and an address space with

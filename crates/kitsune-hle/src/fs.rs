@@ -35,6 +35,11 @@ const PATH_BINARY: u32 = 2;
 const OPEN_READ: u32 = 1;
 /// Error documented for opening SelfNCCH with the file-path access types 1 and 3.
 const SELF_NCCH_ACCESS_ERROR: ResultCode = ResultCode(0xE0E0_46BE);
+/// Archive id of "Title access": NCCH contents of any installed title (by program id).
+pub const ARCHIVE_TITLE_ACCESS: u32 = 0x2345_678A;
+/// Returned when a requested title, file or archive does not exist. The pages list no value for
+/// this, so the number is an **assumed placeholder**.
+pub const NOT_FOUND: ResultCode = ResultCode(0xC880_4478);
 /// Largest read served in one request.
 const MAX_READ: u32 = 64 << 20;
 
@@ -131,7 +136,27 @@ impl Fs {
                     _ => return Ok(ctx.unsupported_command(Self::NAME, request)),
                 }
             }
-            _ => return Ok(ctx.unsupported_command(Self::NAME, request)),
+            // No other titles are installed, so title access always misses.
+            (ARCHIVE_TITLE_ACCESS, PATH_BINARY, PATH_BINARY, _) => {
+                let program = _archive_path
+                    .get(..8)
+                    .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
+                ctx.log(
+                    Self::NAME,
+                    format!("title access to {program:016x}: not installed"),
+                );
+                return Ok(IpcResponse::result(id, NOT_FOUND));
+            }
+            _ => {
+                ctx.log(
+                    Self::NAME,
+                    format!(
+                        "OpenFileDirectly archive {archive:#x} (path type {archive_path_type}) {:02x?} file (path type {file_path_type}) {file_path:02x?} flags {flags:#x}",
+                        _archive_path
+                    ),
+                );
+                return Ok(ctx.unsupported_command(Self::NAME, request));
+            }
         };
         let handle = ctx.open_session(Box::new(RomFsFile { image }));
         // Reply: result, "move one handle" descriptor, file session handle.

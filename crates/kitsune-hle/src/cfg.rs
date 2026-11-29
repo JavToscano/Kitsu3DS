@@ -12,6 +12,8 @@ use std::collections::HashMap;
 mod cmd {
     pub const GET_CONFIG_INFO_BLK2: u16 = 0x0001;
     pub const GET_REGION: u16 = 0x0002;
+    pub const GEN_HASH_CONSOLE_UNIQUE: u16 = 0x0003;
+    pub const GET_SYSTEM_MODEL: u16 = 0x0005;
 }
 
 /// Console region ids (`SecureInfo` region byte).
@@ -40,6 +42,10 @@ pub mod blk {
     pub const LANGUAGE: u32 = 0x000A_0002;
     /// Stereo display settings (0x20 bytes, eight f32 values hard-coded by the real cfg module).
     pub const STEREO_DISPLAY: u32 = 0x0005_0005;
+    /// User time offset (u64, displayed timestamp minus RTC timestamp).
+    pub const USER_TIME_OFFSET: u32 = 0x0003_0001;
+    /// Sound output mode (u8: mono 0, stereo 1, surround 2).
+    pub const SOUND_OUTPUT_MODE: u32 = 0x0007_0001;
 }
 
 /// System language ids.
@@ -94,6 +100,8 @@ impl Cfg {
         let stereo: [f32; 8] = [62.0, 289.0, 76.80, 46.08, 10.0, 5.0, 55.58, 21.57];
         let bytes: Vec<u8> = stereo.iter().flat_map(|v| v.to_le_bytes()).collect();
         cfg.set_block(blk::STEREO_DISPLAY, bytes);
+        cfg.set_block(blk::SOUND_OUTPUT_MODE, vec![1]);
+        cfg.set_block(blk::USER_TIME_OFFSET, vec![0; 8]);
         cfg
     }
 
@@ -139,6 +147,25 @@ impl HleService for Cfg {
                     _ => ctx.unsupported_command(Self::NAME, request),
                 }
             }
+            // GenHashConsoleUnique(salt) -> u64. The real value derives from the console's
+            // LocalFriendCodeSeed; there is none here, so this is a **synthetic** stable value
+            // (a mix of the salt) that identifies no real console.
+            cmd::GEN_HASH_CONSOLE_UNIQUE if request.normal.len() == 1 => {
+                let mut z = u64::from(request.normal[0]).wrapping_add(0x9E37_79B9_7F4A_7C15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                IpcResponse::new(
+                    cmd::GEN_HASH_CONSOLE_UNIQUE,
+                    &[0, z as u32, (z >> 32) as u32],
+                    &[],
+                )
+            }
+            // GetSystemModel() -> model byte; 0 is the original Nintendo 3DS (the id table is
+            // from memory, unverified).
+            cmd::GET_SYSTEM_MODEL if request.normal.is_empty() => {
+                IpcResponse::new(cmd::GET_SYSTEM_MODEL, &[0, 0], &[])
+            }
             // GetRegion() -> region byte (the reply layout follows from the header).
             cmd::GET_REGION if request.normal.is_empty() => IpcResponse::new(
                 cmd::GET_REGION,
@@ -155,7 +182,7 @@ mod tests {
     use super::*;
     use crate::testbed::TestBed;
     use kitsune_kernel::KernelEvent;
-    use kitsune_memory::Perm;
+    use kitsune_memory::{Memory, Perm};
 
     const OUT: u32 = 0x0030_0000;
 
@@ -203,6 +230,30 @@ mod tests {
             .take_while(|&u| u != 0)
             .collect();
         assert_eq!(String::from_utf16(&units).unwrap(), "Kitsu");
+    }
+
+    #[test]
+    fn console_hash_is_stable_per_salt_and_model_is_original() {
+        let (mut cfg, mut bed) = (Cfg::new(), bed());
+        let a = bed.call(&mut cfg, 0x0003_0040, &[0x55D]);
+        let b = bed.call(&mut cfg, 0x0003_0040, &[0x55D]);
+        let c = bed.call(&mut cfg, 0x0003_0040, &[0x55E]);
+        assert_eq!(a.words(), b.words());
+        assert_ne!(a.words()[2..], c.words()[2..]);
+        assert_eq!(bed.call(&mut cfg, 0x0005_0000, &[]).words()[2], 0);
+    }
+
+    #[test]
+    fn display_and_sound_blocks_exist_with_documented_sizes() {
+        let (mut cfg, mut bed) = (Cfg::new(), bed());
+        assert_eq!(get(&mut cfg, &mut bed, 0x20, 0x0005_0005).words()[1], 0);
+        assert_eq!(
+            bed.mem.read_u32(OUT).unwrap(),
+            62.0f32.to_bits(),
+            "first stereo setting is 62.0"
+        );
+        assert_eq!(get(&mut cfg, &mut bed, 1, 0x0007_0001).words()[1], 0);
+        assert_eq!(get(&mut cfg, &mut bed, 8, 0x0003_0001).words()[1], 0);
     }
 
     #[test]
