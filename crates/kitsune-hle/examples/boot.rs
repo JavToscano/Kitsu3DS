@@ -133,6 +133,34 @@ fn main() {
             .collect();
         println!("  memory at {addr:#010x}: {}", words.join(" "));
     }
+    if args.iter().any(|a| a == "--regions") {
+        for r in memory.regions() {
+            println!(
+                "  region {:#010x}..{:#010x} {:?}",
+                r.start,
+                u64::from(r.start) + r.size,
+                r.perm
+            );
+        }
+    }
+    // `--find <hex value>` lists every aligned word in mapped memory holding that value.
+    if let Some(value) = args
+        .iter()
+        .position(|a| a == "--find")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+    {
+        for r in memory.regions() {
+            let mut a = r.start;
+            let end = u64::from(r.start) + r.size;
+            while u64::from(a) + 4 <= end {
+                if memory.read_u32(a).ok() == Some(value) {
+                    println!("  found {value:#x} at {a:#010x}");
+                }
+                a += 4;
+            }
+        }
+    }
     for e in &kernel.events {
         match e {
             KernelEvent::UnsupportedService { name } => {

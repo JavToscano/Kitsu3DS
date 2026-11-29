@@ -35,7 +35,9 @@ pub const COMMAND_WAKEUP: u32 = 1;
 /// error is returned but not its value, so this number is an **assumed placeholder**.
 pub const NO_PARAMETER: ResultCode = ResultCode(0xC880_CFFA);
 /// Address the shared font block is to be mapped at (the "map address" of `GetSharedFont`).
-pub const SHARED_FONT_ADDRESS: u32 = 0x1800_0000;
+/// The font's internal pointers are absolute and built for this base (e.g. the FINF glyph-info
+/// pointer reads 0x1BC000BC for the data at file offset 0xBC), and software dereferences them as is.
+pub const SHARED_FONT_ADDRESS: u32 = 0x1BC0_0000;
 /// Largest parameter the interface carries.
 const MAX_PARAMETER: u32 = 0x1000;
 

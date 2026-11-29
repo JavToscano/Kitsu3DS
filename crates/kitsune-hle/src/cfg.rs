@@ -38,6 +38,8 @@ pub mod blk {
     pub const BIRTHDAY: u32 = 0x000A_0001;
     /// Language (u8).
     pub const LANGUAGE: u32 = 0x000A_0002;
+    /// Stereo display settings (0x20 bytes, eight f32 values hard-coded by the real cfg module).
+    pub const STEREO_DISPLAY: u32 = 0x0005_0005;
 }
 
 /// System language ids.
@@ -87,6 +89,11 @@ impl Cfg {
         cfg.set_block(blk::USER_NAME, name);
         cfg.set_block(blk::BIRTHDAY, vec![1, 1]);
         cfg.set_block(blk::LANGUAGE, vec![language::ENGLISH]);
+        // Values listed on 3dbrew's Config Savegame page for block 0x50005 (assumed pupillary
+        // distance, eye distance, upper screen width/height, then four more).
+        let stereo: [f32; 8] = [62.0, 289.0, 76.80, 46.08, 10.0, 5.0, 55.58, 21.57];
+        let bytes: Vec<u8> = stereo.iter().flat_map(|v| v.to_le_bytes()).collect();
+        cfg.set_block(blk::STEREO_DISPLAY, bytes);
         cfg
     }
 
