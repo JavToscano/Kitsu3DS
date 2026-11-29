@@ -576,6 +576,24 @@ impl Ro {
             }
         }
         self.modules[idx].linked = true;
+        if std::env::var_os("KITSUNE_RO_IMPORTS").is_some() {
+            let m = &self.modules[idx];
+            let mut names = Vec::new();
+            for im in &m.import_modules {
+                if let Some(t) = self.find(&im.name) {
+                    for k in im.anonymous.clone() {
+                        let tag = m.anonymous_imports[k].0;
+                        let hit = self.modules[t].exports.iter().find(|(_, tg)| *tg == tag);
+                        names.push(match hit {
+                            Some((n, _)) => n.clone(),
+                            None => format!("{}+{tag:#x}", im.name),
+                        });
+                    }
+                }
+            }
+            self.pending_log
+                .push(format!("\"{}\" imports: {}", m.name, names.join(", ")));
+        }
         let m = &self.modules[idx];
         let missing: Vec<&str> = m
             .named_imports

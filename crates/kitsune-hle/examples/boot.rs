@@ -182,7 +182,7 @@ fn main() {
                 .iter()
                 .filter(|t| t.state == ThreadState::Ready && kernel.ticks() >= from)
             {
-                *profile.entry(t.cpu.regs[15] & !0x3F).or_default() += 1;
+                *profile.entry(t.cpu.regs[15] & !0x3).or_default() += 1;
             }
             left -= slice;
             match r {
@@ -232,7 +232,7 @@ fn main() {
     if !profile.is_empty() {
         let mut v: Vec<_> = profile.into_iter().collect();
         v.sort_by_key(|e| std::cmp::Reverse(e.1));
-        for (pc, n) in v.iter().take(12) {
+        for (pc, n) in v.iter().take(40) {
             println!("  profile {pc:#010x} {n}");
         }
     }

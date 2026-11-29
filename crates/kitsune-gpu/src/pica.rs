@@ -725,7 +725,7 @@ impl Pica {
         });
     }
 
-    fn texture(&mut self, mem: &AddressSpace, unit: usize) -> Option<(Arc<Texture>, Sampler)> {
+    fn texture(&mut self, mem: &mut AddressSpace, unit: usize) -> Option<(Arc<Texture>, Sampler)> {
         let (dim_r, param_r, addr_r, type_r, border_r) = match unit {
             0 => (0x82, 0x83, 0x85, 0x8E, 0x81),
             1 => (0x92, 0x93, 0x95, 0x96, 0x91),
@@ -749,6 +749,25 @@ impl Pica {
         if width == 0 || height == 0 {
             return None;
         }
+        // A texture that overlaps the render targets must see the draws still queued for them.
+        let len = format.byte_size(width, height) as u32;
+        let overlaps = |addr: u32, bytes: usize| {
+            let (a, b) = (phys, phys.wrapping_add(len));
+            addr < b && a < addr.wrapping_add(bytes as u32)
+        };
+        let hit = self
+            .target
+            .as_ref()
+            .is_some_and(|t| overlaps(t.addr, t.width * t.height * t.format.bytes()))
+            || self.depth.as_ref().is_some_and(|d| {
+                overlaps(
+                    d.addr,
+                    d.width * d.height * if d.bits == 16 { 2 } else { 4 },
+                )
+            });
+        if hit {
+            let _ = self.sync(mem);
+        }
         let data = mem.read_bytes(base, format.byte_size(width, height)).ok()?;
         // The memory may have changed since the texture was last decoded: reuse the decoded copy
         // only if its source bytes are identical.
@@ -764,6 +783,8 @@ impl Pica {
 
     fn draw(&mut self, mem: &mut AddressSpace, indexed: bool) -> Result<()> {
         self.stats.draws += 1;
+        // Textures first: reading one may have to write the render targets back (and drop them).
+        let units = self.texture_units(mem);
         if !self.load_target(mem) {
             self.stats.skipped += 1;
             self.note("draw skipped: unusable colour buffer".to_string());
@@ -841,7 +862,6 @@ impl Pica {
                 }
             }
         }
-        let units = self.texture_units(mem);
         if self.trace {
             let r = &self.regs;
             let msg = format!(
@@ -875,6 +895,16 @@ impl Pica {
                 r[0x101]
             );
             self.note(msg);
+        }
+        if self.trace {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.vs.shader.code[..256].hash(&mut h);
+            let key = 0x1_0000_0000u64 | (h.finish() & 0xFFFF_FFFF);
+            *self
+                .reg_hits
+                .entry((key & 0xFFFF_FFFF) as u32 ^ 0x5000_0000)
+                .or_default() += 1;
         }
         let before = self.stats.triangles;
         let (tw, th) = self.target.as_ref().map_or((0, 0), |t| (t.width, t.height));
@@ -911,7 +941,7 @@ impl Pica {
         Ok(())
     }
 
-    fn texture_units(&mut self, mem: &AddressSpace) -> [Option<(Arc<Texture>, Sampler)>; 3] {
+    fn texture_units(&mut self, mem: &mut AddressSpace) -> [Option<(Arc<Texture>, Sampler)>; 3] {
         let cfg = self.regs[0x80];
         [0, 1, 2].map(|u| {
             if cfg & (1 << u) != 0 {
