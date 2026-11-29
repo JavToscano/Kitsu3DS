@@ -10,6 +10,7 @@
 
 use kitsune_errors::Result;
 use kitsune_gpu::PixelFormat;
+use kitsune_gpu::pica::Pica;
 use kitsune_gpu::screen::{BOTTOM_WIDTH, Image, TOP_WIDTH, decode_framebuffer};
 use kitsune_gpu::transfer::{self, DisplayTransfer};
 use kitsune_kernel::{HleService, IpcRequest, IpcResponse, Object, ResultCode, ServiceContext};
@@ -98,6 +99,10 @@ pub struct FrameSink {
     pub bottom: Option<Image>,
     /// How many times the screens were captured.
     pub captures: u64,
+    /// 3D pipeline counters.
+    pub gpu: kitsune_gpu::pica::Stats,
+    /// Notes the 3D pipeline recorded about skipped work.
+    pub gpu_notes: Vec<String>,
 }
 
 /// Shared handle to a [`FrameSink`].
@@ -106,6 +111,7 @@ pub type SharedFrames = Arc<Mutex<FrameSink>>;
 /// The graphics service.
 #[derive(Debug, Default)]
 pub struct Gsp {
+    pica: Pica,
     sink: Option<SharedFrames>,
     dirty: bool,
     shared: Option<u32>,
@@ -128,14 +134,21 @@ impl Gsp {
 
     /// Creates the service.
     pub fn new() -> Self {
-        Self::default()
+        let mut gsp = Self::default();
+        gsp.pica.trace = std::env::var_os("KITSUNE_GPU_TRACE").is_some();
+        gsp
+    }
+
+    /// Turns per-draw tracing of the 3D pipeline on or off.
+    pub fn set_gpu_trace(&mut self, on: bool) {
+        self.pica.trace = on;
     }
 
     /// Creates the service, publishing the screens into `sink` at V-blank.
     pub fn with_sink(sink: SharedFrames) -> Self {
         Self {
             sink: Some(sink),
-            ..Self::default()
+            ..Self::new()
         }
     }
 
@@ -180,6 +193,7 @@ impl Gsp {
                 }
                 r
             }
+            1 => self.pica.run_list(ctx.mem, w[1], w[2]),
             3 => {
                 self.dirty = true;
                 transfer::display_transfer(
@@ -357,6 +371,8 @@ impl HleService for Gsp {
                     s.top = top.or(s.top.take());
                     s.bottom = bottom.or(s.bottom.take());
                     s.captures += 1;
+                    s.gpu = self.pica.stats.clone();
+                    s.gpu_notes = self.pica.notes.clone();
                 }
                 self.dirty = false;
             }

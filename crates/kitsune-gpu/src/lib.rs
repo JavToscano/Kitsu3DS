@@ -6,7 +6,10 @@
 //! LCD framebuffers into RGBA images. 3D rendering is not implemented yet.
 
 pub mod format;
+pub mod pica;
 pub mod screen;
+pub mod shader;
+pub mod texture;
 pub mod transfer;
 
 pub use format::PixelFormat;

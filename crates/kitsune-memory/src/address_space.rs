@@ -249,9 +249,13 @@ impl AddressSpace {
 
     /// Reads `len` bytes (read permission required on every page touched).
     pub fn read_bytes(&self, address: u32, len: usize) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(len.min(1 << 20));
-        for i in 0..len {
-            out.push(self.read_u8(address.wrapping_add(i as u32))?);
+        let mut out = Vec::with_capacity(len);
+        let mut a = address;
+        while out.len() < len {
+            let off = (a % PAGE_SIZE) as usize;
+            let n = (PAGE - off).min(len - out.len());
+            out.extend_from_slice(&self.page(a, Perm::R, "read")?.data[off..off + n]);
+            a = a.wrapping_add(n as u32);
         }
         Ok(out)
     }
@@ -267,17 +271,26 @@ impl AddressSpace {
     /// Writes bytes ignoring page permissions (kernel-side writes into read-only pages). Every
     /// page must be mapped; nothing is written if one is not.
     pub fn kernel_write(&mut self, address: u32, data: &[u8]) -> Result<()> {
-        for i in 0..data.len() {
-            let a = address.wrapping_add(i as u32);
+        // Check every page first so a fault writes nothing.
+        let mut a = address;
+        let mut left = data.len();
+        while left > 0 {
             if self.pages[(a / PAGE_SIZE) as usize].is_none() {
                 return Err(fault("kernel write of unmapped memory", a));
             }
+            let n = (PAGE - (a % PAGE_SIZE) as usize).min(left);
+            a = a.wrapping_add(n as u32);
+            left -= n;
         }
-        for (i, b) in data.iter().enumerate() {
-            let a = address.wrapping_add(i as u32);
+        let (mut a, mut done) = (address, 0usize);
+        while done < data.len() {
+            let off = (a % PAGE_SIZE) as usize;
+            let n = (PAGE - off).min(data.len() - done);
             if let Some(p) = &mut self.pages[(a / PAGE_SIZE) as usize] {
-                p.data[(a % PAGE_SIZE) as usize] = *b;
+                p.data[off..off + n].copy_from_slice(&data[done..done + n]);
             }
+            a = a.wrapping_add(n as u32);
+            done += n;
         }
         Ok(())
     }

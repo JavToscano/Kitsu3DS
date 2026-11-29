@@ -25,7 +25,7 @@ pub struct Image {
 /// Decodes a screen of `width` x 240 pixels from framebuffer memory at `address`.
 ///
 /// The LCD scans its framebuffer from left to right, so memory is column-major: each stored
-/// "line" is one screen column of 240 pixels with the screen's bottom pixel first. `stride` is
+/// "line" is one screen column of 240 pixels. `stride` is
 /// the distance in bytes between two stored lines.
 pub fn decode_framebuffer(
     mem: &AddressSpace,
@@ -43,8 +43,8 @@ pub fn decode_framebuffer(
             SCREEN_HEIGHT * bpp,
         )?;
         for y in 0..SCREEN_HEIGHT {
-            // Memory runs bottom to top; the image's row 0 is the top of the screen.
-            let src = (SCREEN_HEIGHT - 1 - y) * bpp;
+            // Observed with real renders: memory runs top to bottom within a column.
+            let src = y * bpp;
             let px = format.read(&column[src..src + bpp]);
             let dst = (y * width + x) * 4;
             rgba[dst..dst + 4].copy_from_slice(&px);
@@ -63,21 +63,21 @@ mod tests {
     use kitsune_memory::Perm;
 
     #[test]
-    fn framebuffer_memory_is_column_major_bottom_first() {
+    fn framebuffer_memory_is_column_major_top_first() {
         let mut m = AddressSpace::new();
         m.map_zeroed(0x1F00_0000, 0x10_0000, Perm::RW).unwrap();
-        // RGB8 (stored B, G, R): the first stored pixel of column 0 is the screen's bottom-left.
+        // RGB8 (stored B, G, R): the first stored pixel of column 0 is the screen's top-left.
         m.kernel_write(0x1F00_0000, &[0, 0, 255]).unwrap();
-        // First stored pixel of column 1 is the bottom of the second column.
+        // First stored pixel of column 1 is the top of the second column.
         m.kernel_write(0x1F00_0000 + 240 * 3, &[0, 255, 0]).unwrap();
         let img = decode_framebuffer(&m, 0x1F00_0000, 400, 240 * 3, PixelFormat::Rgb8).unwrap();
         let px = |x: usize, y: usize| {
             let o = (y * img.width + x) * 4;
             [img.rgba[o], img.rgba[o + 1], img.rgba[o + 2]]
         };
-        assert_eq!(px(0, 239), [255, 0, 0]);
-        assert_eq!(px(1, 239), [0, 255, 0]);
-        assert_eq!(px(0, 0), [0, 0, 0]);
+        assert_eq!(px(0, 0), [255, 0, 0]);
+        assert_eq!(px(1, 0), [0, 255, 0]);
+        assert_eq!(px(0, 239), [0, 0, 0]);
         assert_eq!((img.width, img.height), (400, 240));
     }
 }

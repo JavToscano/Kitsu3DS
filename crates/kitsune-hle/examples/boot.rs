@@ -116,14 +116,30 @@ fn main() {
         && let Ok(sink) = frames_sink.lock()
     {
         println!("screens captured {} time(s)", sink.captures);
+        println!("gpu: {:?}", sink.gpu);
+        for n in sink.gpu_notes.iter().rev().take(30).rev() {
+            println!("  gpu note: {n}");
+        }
         for (name, img) in [("top", &sink.top), ("bottom", &sink.bottom)] {
             if let Some(img) = img {
                 let file = format!("{prefix}-{name}.png");
-                let png = kitsune_formats::png::encode_rgba(
-                    img.width as u32,
-                    img.height as u32,
-                    &img.rgba,
-                );
+                // `--scale N` enlarges the screenshots with nearest-neighbour sampling.
+                let k: usize = args
+                    .iter()
+                    .position(|a| a == "--scale")
+                    .and_then(|i| args.get(i + 1))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let (w, h) = (img.width * k, img.height * k);
+                let mut big = Vec::with_capacity(w * h * 4);
+                for y in 0..h {
+                    for x in 0..w {
+                        let o = ((y / k) * img.width + x / k) * 4;
+                        big.extend_from_slice(&img.rgba[o..o + 4]);
+                    }
+                }
+                let png = kitsune_formats::png::encode_rgba(w as u32, h as u32, &big);
                 std::fs::write(&file, png).expect("cannot write screen PNG");
                 println!("wrote {file} ({}x{})", img.width, img.height);
             }
@@ -189,6 +205,32 @@ fn main() {
                 a += 4;
             }
         }
+    }
+    // `--dump-tiled <hex addr> <w> <h> <format id> <file>` untiles an image from guest memory
+    // (debugging aid for render targets).
+    if let Some(i) = args.iter().position(|a| a == "--dump-tiled") {
+        let (addr, w, h, fmt, file) = (
+            u32::from_str_radix(args[i + 1].trim_start_matches("0x"), 16).unwrap(),
+            args[i + 2].parse::<usize>().unwrap(),
+            args[i + 3].parse::<usize>().unwrap(),
+            args[i + 4].parse::<u32>().unwrap(),
+            &args[i + 5],
+        );
+        let fmt = kitsune_gpu::PixelFormat::from_id(fmt).expect("format id");
+        let bpp = fmt.bytes();
+        let raw = memory
+            .read_bytes(addr, w * h * bpp)
+            .expect("unmapped target");
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let at = kitsune_gpu::format::tiled_offset(x, y, w, bpp);
+                rgba.extend_from_slice(&fmt.read(&raw[at..at + bpp]));
+            }
+        }
+        let png = kitsune_formats::png::encode_rgba(w as u32, h as u32, &rgba);
+        std::fs::write(file, png).expect("cannot write dump");
+        println!("wrote {file}");
     }
     for e in &kernel.events {
         match e {
