@@ -211,26 +211,30 @@ Lo observado:
   `0x1F300000` y `--watch-read` no ve **ninguna** lectura de las texturas del bosque
   (`0x1F17E000`, `0x1F22F000`, `0x1F255000`), aunque esos bytes existen en VRAM. Es decir, la
   composición que produce el buffer final y que muestrea el bosque no ocurre en nuestro emulador.
-- **Pista GSP/PICA (2026-11-29).** Nuestro GSP trata los comandos GX `0x01` (lista), `0x02`
-  (fill), `0x03` (transferencia) y `0x04` (texture copy); el `0x05`, que aparece 149 veces y va
-  emparejado 1:1 con un `0x01` de la misma dirección/tamaño, se **ignora** (`_ => Ok(())`). No hay
+- **Pista GSP/PICA (2026-11-29).** Nuestro GSP trata los comandos GX `0x01` (ProcessCommandList),
+  `0x02` (fill), `0x03` (transferencia) y `0x04` (texture copy); el `0x05` es
+  **FlushCacheRegions** según 3dbrew (GSP Shared Memory), así que ignorarlo es correcto. No hay
   fallos de GX ni de PICA en la ejecución. La lista grande de escena (`0x1651abf0`) se ejecuta sin
   error pero no referencia las texturas del bosque, que siguen sin muestrearse.
 - **Framebuffer de scanout (2026-11-29).** Con `KITSUNE_GSP_DEBUG`, la memoria compartida del GSP
   está en `0x10002000` y la descripción superior apunta a `left = 0x1F300000`, stride `0x2D0`,
-  formato `Rgb8` (id 1). En el fotograma 6500 ese buffer tiene 1091 colores RGB distintos (sobre
-  todo cuadro de diálogo blanco/negro y naranjas de UI) y solo 406 píxeles verdosos; en Azahar el
-  mismo buffer `0x1F300000` es el bosque (20 070 colores). Es decir, nuestro buffer de scanout
-  tiene la UI pero le falta el bosque.
+  formato `Rgb8` (id 1). En Azahar la memoria compartida está en la **misma** dirección
+  `0x10002000` con la misma descripción (`left = 0x1F300000`, stride `0x2D0`), así que la cola de
+  comandos GX (`0x10002800`) es comparable entre ambos. En el fotograma 6500 nuestro
+  `0x1F300000` tiene 1091 colores RGB distintos (sobre todo cuadro de diálogo blanco/negro y
+  naranjas de UI) y solo 406 píxeles verdosos; en Azahar el mismo buffer es el bosque (20 070
+  colores). Nuestro scanout tiene la UI pero no el bosque.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: comparar una **lista de comandos concreta** entre Azahar y nosotros en el
-mismo fotograma (leer la misma dirección de invitado con el RPC de Azahar y con `--dump-bytes` o
-`KITSUNE_LIST_DUMP`) para decidir si el juego construye el dibujo del bosque y es la GPU la que no
-lo interpreta, o si el juego no lo construye. En paralelo, verificar en documentación pública qué es
-el comando GX `0x05` que ignoramos (va emparejado con el `0x01` de la misma lista) y si su omisión
-cambia la cola de dibujo.
+Siguiente paso propuesto: leer la **cola de comandos GX** en `0x10002800` (base compartida común) en
+Azahar y en nosotros durante la escena, recoger las direcciones/tamaños de `ProcessCommandList`
+(`0x01`) y comparar esas listas (mismas direcciones de invitado) buscando referencias a texturas
+físicas `0x18100000..0x1826FFFF` (bosque). Si Azahar referencia el bosque y nosotros no, la
+divergencia está en la lista que construye la CPU (o en cómo la leemos); si ambos la referencian,
+el fallo está en la interpretación de la GPU. El comando `0x05` ya está descartado (es
+FlushCacheRegions). Nota operativa: tras muchas ejecuciones el Azahar local dejó de arrancar el ROM
+(log vacío); conviene reiniciarlo/reiniciar su config antes de la próxima captura.
 
 ## Otros problemas conocidos
 
