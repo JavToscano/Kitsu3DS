@@ -75,23 +75,40 @@ Lo observado:
   `+0x148` (`0x39b7ac`..`0x39b7bc`). Con la secuencia de reproducción de arriba, el borrado se
   observa en los fotogramas 3242 (objeto `0x082859f8`) y 3244 (objeto `0x0828708c`). Los números
   de fotograma dependen del momento exacto del Start.
-- Los mismos dos objetos ya habían tenido valores no nulos en esos campos durante
-  `DllLangSelect` (fotograma 1205), escritos por la rutina que empieza en `0x1289ec`
-  (`str` en `0x128b74`, `0x128b94` y `0x128bb4`). Es decir, los objetos se reutilizan entre
-  escenas y la ruta que sí los rellena se ejecutó antes, pero no después de construir los de la
-  intro.
-- Con `--watch` en `0x08285b3c`, `0x08285b40`, `0x082871d0` y `0x082871d4` no hay ninguna
-  escritura entre los fotogramas 3244 y 5200 (22 eventos en total, todos en los fotogramas 7,
-  1205, 3242 y 3244). El registro ausente no ocurre más tarde: falta desde el principio.
+- `at` = dirección vigilada en todas las escrituras observadas (son `str` alineados), así que los
+  valores del fotograma 1205 (`0x109c4cdc` y `0x00001210` en un objeto, `0x00044ca9` y
+  `0x138eac0c` en el otro) son válidos como palabras, pero no como punteros. Los dos objetos se
+  construyen **una sola vez** en toda la ejecución, justo al entrar en la intro (fotogramas
+  3242/3244), así que esas escrituras previas son memoria estática reutilizada por otra escena,
+  no el registro de callbacks. El registro de la intro empieza de cero.
+- El constructor lo invoca `DllSequence` en `0x6f9b90` a través del ayudante genérico `0x48225c`
+  (que llama a `0x39b818`); es decir, la escena de la intro la monta `DllSequence`, no el código
+  propio de `DllSangoIntro`.
+- `DllSangoIntro` no tiene ningún `str` directo a `[objeto+0x144]`/`[objeto+0x148]`; el registro
+  debe hacerse llamando a una API del módulo principal o de `DllSequence`. En `DllSequence` hay
+  un candidato claro: la función `0x6f45ac` guarda `[r4+0x2c]` en `[r1+0x144]` y pone el byte
+  `[r1+0x148]` a `1` (`0x6f45ec` y `0x6f4604`), que es justo la forma de "registrar callback".
+  Hay además dos rutas de reinicio que ponen `+0x144 = -1` y `+0x148 = 0` (`0x6f8e4c`/`0x706f1c`).
+- Con `--cover` (granularidad normal) sobre los fotogramas 3150–3350, que incluyen la
+  construcción de la escena: el código de `DllSangoIntro` se ejecuta mucho (2791 direcciones,
+  ~10 700 instrucciones) y su `nnroControlObject_` (`0x71ef74`) se ejecuta; `SetIsCallDraw`
+  (`0x71ee5c`) no. En esa ventana la ruta de reinicio `0x6f8e4c` sí se ejecuta (2 veces) y el
+  candidato de registro `0x6f45ac` **no**. Con `--watch`/`--trace-pc` tampoco se vio ninguna
+  escritura a los campos tras el fotograma 3244.
+- Aviso de herramienta: `--watch` y `--trace-pc` hacen que el kernel ejecute de una en una
+  instrucción (`sched.rs`: `chunk = 1`), lo que puede cambiar el orden de conmutación de hilos y
+  por tanto qué código se ejecuta. `--cover` corre a granularidad normal y es el modo fiable para
+  "qué se ejecuta"; `--watch`/`--trace-pc` sirven para "quién escribe" pero con esa cautela. La
+  discrepancia observada (`0x6f8e4c` sale en `--cover` y no en `--trace-pc`) apunta a ese efecto.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: localizar el llamador de `0x39b818` y comprobar si, tras construir la
-escena de la intro, se vuelve a llamar a la ruta `0x1289ec` que sí rellena `+0x144`/`+0x148`
-(como ocurre en `DllLangSelect`) o si esa ruta se ejecuta con una lista vacía. Eso separa un
-registro omitido de una carga de recurso fallida. Para las trazas, `--watch` ahora imprime también
-la dirección de inicio de la escritura (`at ...`), porque una escritura más ancha que la palabra
-vigilada empieza antes de la dirección observada.
+Siguiente paso propuesto: identificar quién llama a `0x6f45ac` (y a la ruta de reinicio
+`0x6f8e4c`/`0x706f1c`) y por qué la primera no se invoca en el montaje de la intro. Como las
+ramas internas de un CRO se recolocan, el escaneo estático de `bl` sobre el `.cro` no es fiable;
+conviene usar `--cover` a granularidad normal sobre ventanas más tardías (p. ej. 4700–4900, cuando
+ya se ve el diálogo) para localizar el punto exacto en que debería registrarse el callback, y
+comparar con una escena que sí dibuje.
 
 ## Otros problemas conocidos
 
@@ -107,7 +124,8 @@ vigilada empieza antes de la dirección observada.
 
 `boot` (en `crates/kitsune-hle/examples/boot.rs`): `--frames`, `--screens`, `--snap`,
 `--press`, `--touch`, `--trace-svcs`, `--profile`, `--cover desde:fotogramas:archivo`,
-`--watch` (con fotograma, tick, `lr` y pila), `--watch-from`, `--trace-pc`, `--trace-pc-from`,
+`--watch` (con fotograma, tick, `lr`, pila, bytes y dirección de inicio de la escritura; fuerza
+ejecución instrucción a instrucción), `--watch-from`, `--trace-pc`, `--trace-pc-from`,
 `--or-u32-at fotograma:dirección:máscara`,
 `--dump-bytes dirección longitud archivo`, `--find`, `--peek`. El ejemplo `disasm` de
 `kitsune-arm` decodifica un intervalo de `.text` o una imagen raw relocada con operandos.
