@@ -191,17 +191,22 @@ Lo observado:
   0x71b39c` (módulo), que llaman a los getters de `DllSequence` `0x706e34`/`0x706ca0` a través de
   los trampolines `0x7181d8`/`0x7181e8`. El código `0x71b200..` es el bucle de actualización; todavía
   no se ha localizado dentro de él la construcción/envío de la lista de comandos de contenido.
+- **Diferencial de GPU (2026-11-29).** En la escena real, `KITSUNE_GPU_TRACE` muestra los dibujos
+  de composición: quads de pantalla completa que muestrean texturas en `0x180fd000`/`0x18419800`
+  (físicas) sobre un target 256×512 RGBA8, y `KITSUNE_DRAW_TARGETS` solo ve `0x18070800`/`0x18256a00`
+  (`taddr == cached` en los 105 últimos dibujos). Comparado con Azahar en la misma escena: los
+  buffers `0x1F070800` (todo negro `00 00 00 ff`) y `0x1F0FD000` (todo `80 80 00 ff`) son
+  **idénticos en ambos**, así que no contienen el bosque. El contenido se arma desde otro buffer o
+  pase, y el fallo está en la composición/render, no en estos dos.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: con la referencia de Azahar como oráculo, hacer una comparación
-diferencial en un punto equivalente (misma línea de diálogo/escena). El estado de escena ya coincide
-(vtable y `+0x144`), así que hay que comparar (a) los buffers de comandos GX que el juego deja en
-memoria y (b) el estado de RAM relevante para el render, para hallar la primera divergencia. Si la
-CPU coincide, el fallo está en `kitsune-gpu`/`gsp` (render a textura, formato, shader o composición);
-si no, en un servicio HLE. `KITSUNE_DRAW_TARGETS` en nuestra ejecución solo ve los dos buffers de
-pantalla, así que el punto a explicar es por qué el juego no emite los dibujos de contenido que sí
-emite en Azahar.
+Siguiente paso propuesto: localizar en Azahar **dónde está el bosque en memoria** (buscar por los
+colores del bosque en VRAM `0x1F000000..0x1F600000` y en el heap lineal `0x14000000..0x16B48000`),
+y comparar esos mismos buffers con nuestra ejecución en el mismo punto. El buffer que en Azahar
+tiene el bosque y en nosotros no dirá si falla la subida de textura (display transfer/copy), el
+shader/combinador o la composición. Los dos candidatos obvios (`0x1F070800`, `0x1F0FD000`) ya
+coinciden en ambos y no son el contenido.
 
 ## Otros problemas conocidos
 

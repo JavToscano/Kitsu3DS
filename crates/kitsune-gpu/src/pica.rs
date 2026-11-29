@@ -898,8 +898,9 @@ impl Pica {
         }
         if self.trace {
             let r = &self.regs;
+            let cached_target = self.target.as_ref().map_or(0, |t| t.addr);
             let msg = format!(
-                "draw #{} {} verts mode {} gs {} indexed {} target {}x{} fmt {} regs {:#x} {:#x} {:#x} {:#x} {:#x} vp {:#x}/{:#x} off {:#x} scissor {:#x} {:#x} {:#x} cull {} depth {:#x} units {:?} blend {:#x}/{:#x} tex {:#x} {:#x} {:#x}",
+                "draw #{} {} verts mode {} gs {} indexed {} target {}x{} fmt {} taddr {:#x} cached {:#x} regs {:#x} {:#x} {:#x} {:#x} {:#x} vp {:#x}/{:#x} off {:#x} scissor {:#x} {:#x} {:#x} cull {} depth {:#x} units {:?} blend {:#x}/{:#x} tex {:#x} {:#x} {:#x}",
                 self.stats.draws,
                 indices.len(),
                 mode,
@@ -908,6 +909,8 @@ impl Pica {
                 dim(r[0x11E]).0,
                 dim(r[0x11E]).1,
                 (r[0x117] >> 16) & 7,
+                r[0x11D] << 3,
+                cached_target,
                 r[0x11E],
                 r[0x11C],
                 r[0x11D],
