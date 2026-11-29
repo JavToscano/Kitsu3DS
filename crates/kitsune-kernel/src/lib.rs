@@ -129,6 +129,15 @@ pub enum KernelEvent {
         /// Bytes written.
         bytes: Vec<u8>,
     },
+    /// A requested instruction address was about to execute.
+    TracePc {
+        /// Thread executing the instruction.
+        thread: u32,
+        /// Program counter of the instruction.
+        pc: u32,
+        /// General-purpose registers on entry to the instruction.
+        regs: [u32; 16],
+    },
     /// The scheduler switched threads.
     ThreadSwitch {
         /// Previous thread id.
@@ -165,6 +174,10 @@ pub struct Kernel {
     pub trace_svcs: bool,
     /// Only trace supervisor calls once virtual time has reached this tick.
     pub trace_from_tick: u64,
+    /// Instruction addresses whose register state should be recorded when executed.
+    pub trace_pcs: Vec<u32>,
+    /// Only trace instruction addresses once virtual time has reached this tick.
+    pub trace_pc_from_tick: u64,
     /// Instructions a thread may run before equal-priority threads get a turn.
     pub quantum: u64,
     /// Stop [`Kernel::run`] once virtual time reaches this tick (useful because idle time is
@@ -216,6 +229,8 @@ impl Kernel {
             events: Vec::new(),
             trace_svcs: false,
             trace_from_tick: 0,
+            trace_pcs: Vec::new(),
+            trace_pc_from_tick: 0,
             quantum: 100_000,
             tick_limit: None,
             decode_cache: None,

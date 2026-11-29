@@ -484,12 +484,21 @@ impl Kernel {
                 }
                 // Watched writes are attributed to the instruction that made them, so a
                 // watched run goes one instruction at a time.
-                let chunk = if mem.is_watching() {
+                let tracing_pc =
+                    self.ticks >= self.trace_pc_from_tick && !self.trace_pcs.is_empty();
+                let chunk = if mem.is_watching() || tracing_pc {
                     1
                 } else {
                     quantum.min(max_steps - steps)
                 };
                 let pc_before = cpu.regs[15];
+                if tracing_pc && self.trace_pcs.contains(&pc_before) {
+                    self.record(KernelEvent::TracePc {
+                        thread: self.threads[t].id,
+                        pc: pc_before,
+                        regs: cpu.regs,
+                    });
+                }
                 let (done, outcome) = cpu.run_steps(mem, &mut dcache, chunk);
                 steps += done;
                 self.ticks += done;

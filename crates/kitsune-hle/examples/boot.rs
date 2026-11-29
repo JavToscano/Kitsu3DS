@@ -55,14 +55,21 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(120);
     // `--watch <hex address>` records every guest write to that address (debugging aid).
-    for w in args
+    let watched_addresses: Vec<u32> = args
         .iter()
         .enumerate()
         .filter(|(_, a)| *a == "--watch")
         .filter_map(|(i, _)| args.get(i + 1))
-    {
-        if let Ok(addr) = u32::from_str_radix(w.trim_start_matches("0x"), 16) {
-            memory.watch(addr);
+        .filter_map(|value| u32::from_str_radix(value.trim_start_matches("0x"), 16).ok())
+        .collect();
+    let watch_from = args
+        .iter()
+        .position(|arg| arg == "--watch-from")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|value| value.parse::<u64>().ok());
+    if watch_from.is_none() {
+        for &address in &watched_addresses {
+            memory.watch(address);
         }
     }
     // `--watch-read <hex address>` logs the pc of every guest read of that address.
@@ -84,6 +91,21 @@ fn main() {
         .position(|a| a == "--trace-from")
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        * kitsune_hle::gsp::TICKS_PER_FRAME;
+    // `--trace-pc <hex address>` records registers whenever that instruction executes.
+    kernel.trace_pcs = args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| *arg == "--trace-pc")
+        .filter_map(|(i, _)| args.get(i + 1))
+        .filter_map(|value| u32::from_str_radix(value.trim_start_matches("0x"), 16).ok())
+        .collect();
+    kernel.trace_pc_from_tick = args
+        .iter()
+        .position(|arg| arg == "--trace-pc-from")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0)
         * kitsune_hle::gsp::TICKS_PER_FRAME;
     // Optional: the system shared font image from your own console, `--shared-font <file>`.
@@ -162,6 +184,20 @@ fn main() {
     println!(
         "{name} ({program_id:016x}), system mode {system_mode}, main thread priority {priority:#x}"
     );
+    let mut preliminary_outcome = None;
+    if let Some(from) = watch_from {
+        let final_limit = kernel.tick_limit;
+        kernel.tick_limit = Some(from * kitsune_hle::gsp::TICKS_PER_FRAME);
+        match kernel.run(&mut memory, max_steps) {
+            Ok(RunOutcome::TickLimit) => {
+                for address in watched_addresses {
+                    memory.watch(address);
+                }
+                kernel.tick_limit = final_limit;
+            }
+            outcome => preliminary_outcome = Some(outcome),
+        }
+    }
     // `--profile` runs in short slices and prints where thread 1 was found (a sampling profiler).
     let mut profile: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
     // `--cover <from frame>:<frames>:<out file>` runs to `from`, then records every executed
@@ -202,7 +238,9 @@ fn main() {
         }
         let _ = saved;
     }
-    let outcome = if let Some(o) = cover_outcome {
+    let outcome = if let Some(outcome) = preliminary_outcome {
+        outcome
+    } else if let Some(o) = cover_outcome {
         o
     } else if args.iter().any(|a| a == "--profile") {
         let mut left = max_steps;
@@ -471,6 +509,9 @@ fn main() {
                         stack
                     )
                 }
+            }
+            KernelEvent::TracePc { thread, pc, regs } => {
+                println!("  trace-pc: thread {thread} pc={pc:#010x} regs={regs:x?}")
             }
             KernelEvent::ServiceLog { service, message } => println!("  [{service}] {message}"),
             KernelEvent::ThreadSwitch { from, to } => println!("  switch {from} -> {to}"),

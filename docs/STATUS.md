@@ -34,14 +34,28 @@ Lo observado:
   profundidad, y dan negro.
 - No es un fallo de la GPU emulada: no hay dibujos omitidos ni escrituras de atributos en
   modo inmediato.
-- La pasada la arma la función en `0x375ea8` (16 llamadas en 4 fotogramas); en 12 de ellas el
-  recorrido de elementos (`0x54dd58`) deja un estado que no es 1 ni 2 y no se emite nada.
-  Esto es deducción a partir de desensamblado y cobertura, sin símbolos; **no confirmado**.
+- La pasada la arma la función en `0x375ea8`. El recorrido de elementos (`0x54dd58`) recibe
+  ocho buckets por fotograma: seis están vacíos; los otros dos contienen cinco y tres entradas.
+  El campo `end` de cada bucket se reinicia a `begin` en `0x3895f8`. Los buckets poblados se
+  llenan en `0x39b10c` y `0x5413d8`; los seis vacíos no reciben ninguna escritura posterior al
+  reinicio. Por tanto, el problema está antes de emitir comandos: en el registro o filtrado de
+  objetos de escena del recorrido que comienza alrededor de `0x389560`. Sí hay objetos en el
+  recorrido de los buckets vacíos, y los observados llegan a `0x3898a4` con el bit 1 de su campo
+  de flags activado (`2`). Las dos llamadas virtuales posteriores comparten destino para todos
+  los objetos observados: el slot `+0x44` llama a `0x4ccb58` y devuelve el bit 1 de
+  `[objeto+0xe4]`; el slot `+0x4c` llama a `0x4cde60` y devuelve el bit 0 del mismo campo. Solo
+  dos objetos persistentes (`0x082859f8` y `0x0828708c`) tienen ambos bits activados. La máscara
+  por bucket que sigue solo los admite en el bucket 0; el bucket 2 se llena por una ruta
+  independiente. Por tanto, los seis buckets vacíos son coherentes con los flags actuales de
+  los objetos: falta averiguar por qué los objetos de la escena no activan el bit 0 o 1 que les
+  corresponde. Esto es deducción a partir de desensamblado y trazas, sin símbolos;
+  **no confirmado**.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: averiguar quién escribe los elementos de esa lista (qué bit de
-`[r8]`/`[r8+4]` decide el estado) con `--watch` y por qué los de Birch no se registran.
+Siguiente paso propuesto: vigilar las escrituras a `[objeto+0xe4]` durante la creación y
+activación de la escena, empezando por los objetos dinámicos que mantienen el valor `2`, para
+encontrar qué inicialización debería activar el bit 0 y qué dependencia HLE impide que ocurra.
 
 ## Otros problemas conocidos
 
@@ -57,7 +71,9 @@ Siguiente paso propuesto: averiguar quién escribe los elementos de esa lista (q
 
 `boot` (en `crates/kitsune-hle/examples/boot.rs`): `--frames`, `--screens`, `--snap`,
 `--press`, `--touch`, `--trace-svcs`, `--profile`, `--cover desde:fotogramas:archivo`,
-`--watch` (con `lr` y pila), `--dump-bytes dirección longitud archivo`, `--find`, `--peek`.
+`--watch` (con `lr` y pila), `--watch-from`, `--trace-pc`, `--trace-pc-from`,
+`--dump-bytes dirección longitud archivo`, `--find`, `--peek`. El ejemplo `disasm` de
+`kitsune-arm` decodifica un intervalo de `.text` con operandos.
 Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRACE`,
 `KITSUNE_LIST_TRACE`, `KITSUNE_LIST_DUMP=<dirección>`, `KITSUNE_NO_GPU`, `KITSUNE_FS_TRACE`,
 `KITSUNE_RO_IMPORTS`.
