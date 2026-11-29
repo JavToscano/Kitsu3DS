@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 kitsune-errors = { path = "../kitsune-errors" }
 kitsune-formats = { path = "../kitsune-formats" }
+kitsune-gpu = { path = "../kitsune-gpu" }
 kitsune-kernel = { path = "../kitsune-kernel" }
 kitsune-memory = { path = "../kitsune-memory" }
 

@@ -83,7 +83,19 @@ fn main() {
         block[8..12].copy_from_slice(&(0x33_2000u32 - 0x80).to_le_bytes());
         shared_font = Some(block);
     }
-    kitsune_hle::register_all(&mut kernel, rom, shared_font);
+    // `--screens <prefix>` writes `<prefix>-top.png` and `<prefix>-bottom.png` at the end.
+    let screens_prefix = args
+        .iter()
+        .position(|a| a == "--screens")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let frames_sink = kitsune_hle::gsp::SharedFrames::default();
+    kitsune_hle::register_all_with_screens(
+        &mut kernel,
+        rom,
+        shared_font,
+        screens_prefix.as_ref().map(|_| frames_sink.clone()),
+    );
     kernel.install(&mut memory).unwrap();
     kernel
         .create_main_thread(&mut memory, entry, STACK_TOP, priority)
@@ -100,6 +112,23 @@ fn main() {
         Err(e) => format!("stopped: {e}"),
     };
     println!("{stop}");
+    if let Some(prefix) = &screens_prefix
+        && let Ok(sink) = frames_sink.lock()
+    {
+        println!("screens captured {} time(s)", sink.captures);
+        for (name, img) in [("top", &sink.top), ("bottom", &sink.bottom)] {
+            if let Some(img) = img {
+                let file = format!("{prefix}-{name}.png");
+                let png = kitsune_formats::png::encode_rgba(
+                    img.width as u32,
+                    img.height as u32,
+                    &img.rgba,
+                );
+                std::fs::write(&file, png).expect("cannot write screen PNG");
+                println!("wrote {file} ({}x{})", img.width, img.height);
+            }
+        }
+    }
     println!("open handles: {}", kernel.handles.len());
     for t in &kernel.threads {
         let state = match &t.state {

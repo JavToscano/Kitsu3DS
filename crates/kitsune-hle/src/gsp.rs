@@ -3,13 +3,18 @@
 //!
 //! Layouts follow the public 3dbrew pages "GSP Services", "GSP Shared Memory" and the
 //! `GSPGPU:*` command pages. **Scope**: the service delivers V-blank interrupts at 60 Hz, keeps the
-//! interrupt queues and processes the GX command queue, but it does **not execute** GX commands
-//! (no memory fills, DMA, display transfers or 3D rendering yet): each command is recorded in
-//! [`Gsp::commands`] and acknowledged with its completion interrupt.
+//! interrupt queues and processes the GX command queue. It executes DMA requests, memory fills,
+//! display transfers and texture copies (through `kitsune-gpu`); command lists (3D rendering) are
+//! recorded and acknowledged but not executed yet. Each command is also recorded in
+//! [`Gsp::commands`].
 
 use kitsune_errors::Result;
+use kitsune_gpu::PixelFormat;
+use kitsune_gpu::screen::{BOTTOM_WIDTH, Image, TOP_WIDTH, decode_framebuffer};
+use kitsune_gpu::transfer::{self, DisplayTransfer};
 use kitsune_kernel::{HleService, IpcRequest, IpcResponse, Object, ResultCode, ServiceContext};
 use kitsune_memory::{Memory, Perm};
+use std::sync::{Arc, Mutex};
 
 mod cmd {
     pub const SET_LCD_FORCE_BLACK: u16 = 0x000B;
@@ -83,9 +88,26 @@ struct Client {
     event: u32,
 }
 
+/// The most recent contents of the two LCDs, shared with whoever wants to look at them (a
+/// screenshot tool, a window). Updated at V-blank whenever a display transfer has run.
+#[derive(Debug, Default)]
+pub struct FrameSink {
+    /// Top screen (400x240).
+    pub top: Option<Image>,
+    /// Bottom screen (320x240).
+    pub bottom: Option<Image>,
+    /// How many times the screens were captured.
+    pub captures: u64,
+}
+
+/// Shared handle to a [`FrameSink`].
+pub type SharedFrames = Arc<Mutex<FrameSink>>;
+
 /// The graphics service.
 #[derive(Debug, Default)]
 pub struct Gsp {
+    sink: Option<SharedFrames>,
+    dirty: bool,
     shared: Option<u32>,
     clients: Vec<Client>,
     /// Whether rendering rights are held (acquired before or after registering a client).
@@ -107,6 +129,82 @@ impl Gsp {
     /// Creates the service.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates the service, publishing the screens into `sink` at V-blank.
+    pub fn with_sink(sink: SharedFrames) -> Self {
+        Self {
+            sink: Some(sink),
+            ..Self::default()
+        }
+    }
+
+    /// Reads the newest framebuffer description of a screen from shared memory and decodes it.
+    fn capture_screen(
+        &self,
+        ctx: &mut ServiceContext<'_>,
+        client: usize,
+        bottom: bool,
+    ) -> Result<Option<Image>> {
+        let Some(shared) = self.shared.and_then(|h| ctx.shared_mapping(h)) else {
+            return Ok(None);
+        };
+        let header = shared + if bottom { 0x240 } else { 0x200 } + client as u32 * 0x80;
+        let index = u32::from(ctx.mem.read_u8(header)?) & 1;
+        let entry = header + 4 + index * 0x1C;
+        let (left, stride, format) = (
+            ctx.mem.read_u32(entry + 4)?,
+            ctx.mem.read_u32(entry + 12)?,
+            ctx.mem.read_u32(entry + 16)? & 7,
+        );
+        let Some(format) = PixelFormat::from_id(format) else {
+            return Ok(None);
+        };
+        let width = if bottom { BOTTOM_WIDTH } else { TOP_WIDTH };
+        Ok(decode_framebuffer(ctx.mem, left, width, stride, format).ok())
+    }
+
+    /// Executes the memory-side effects of a GX command, logging (not failing on) errors.
+    fn execute(&mut self, ctx: &mut ServiceContext<'_>, w: &[u32; 8]) {
+        let result = match w[0] as u8 {
+            0 => transfer::dma(ctx.mem, w[1], w[2], w[3]),
+            2 => {
+                let mut r = Ok(());
+                for (start, value, end, control) in [
+                    (w[1], w[2], w[3], w[7] & 0xFFFF),
+                    (w[4], w[5], w[6], w[7] >> 16),
+                ] {
+                    if start != 0 && r.is_ok() {
+                        r = transfer::memory_fill(ctx.mem, start, end, value, control);
+                    }
+                }
+                r
+            }
+            3 => {
+                self.dirty = true;
+                transfer::display_transfer(
+                    ctx.mem,
+                    DisplayTransfer {
+                        src: w[1],
+                        dst: w[2],
+                        in_dim: w[3],
+                        out_dim: w[4],
+                        flags: w[5],
+                    },
+                )
+            }
+            4 => {
+                self.dirty = true;
+                transfer::texture_copy(ctx.mem, w[1], w[2], w[3], w[4], w[5])
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = result {
+            ctx.log(
+                Self::NAME,
+                format!("GX command {:#04x} failed: {e}", w[0] as u8),
+            );
+        }
     }
 
     /// The client index that holds the rendering rights, if any.
@@ -198,8 +296,9 @@ impl Gsp {
                     format!("GX command {:#04x} {:x?}", command.id(), words),
                 );
             }
-            // The completion interrupt each command raises (the command effects themselves are
-            // not executed yet). MemoryFill raises PSC0, or PSC1 when only buffer 1 is used.
+            self.execute(ctx, &words);
+            // The completion interrupt each command raises. MemoryFill raises PSC0, or PSC1 when
+            // only buffer 1 is used.
             let done = match command.id() {
                 0 => Some(Interrupt::Dma),
                 1 => Some(Interrupt::P3d),
@@ -249,6 +348,18 @@ impl HleService for Gsp {
         let retry_later = !still.is_empty();
         self.pending = still;
         if now >= self.next_vblank {
+            if self.dirty
+                && let (Some(sink), Some(client)) = (self.sink.clone(), self.rights_holder())
+            {
+                let top = self.capture_screen(ctx, client, false)?;
+                let bottom = self.capture_screen(ctx, client, true)?;
+                if let Ok(mut s) = sink.lock() {
+                    s.top = top.or(s.top.take());
+                    s.bottom = bottom.or(s.bottom.take());
+                    s.captures += 1;
+                }
+                self.dirty = false;
+            }
             for client in 0..self.clients.len() {
                 self.deliver(ctx, client, Interrupt::Pdc0)?;
                 self.deliver(ctx, client, Interrupt::Pdc1)?;

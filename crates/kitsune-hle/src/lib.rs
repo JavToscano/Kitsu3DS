@@ -31,6 +31,16 @@ use kitsune_kernel::Kernel;
 
 /// Registers the services implemented so far.
 pub fn register_all(kernel: &mut Kernel, rom: Option<RomImage>, shared_font: Option<Vec<u8>>) {
+    register_all_with_screens(kernel, rom, shared_font, None);
+}
+
+/// Like [`register_all`], and publishes the LCD contents into `screens` as the game updates them.
+pub fn register_all_with_screens(
+    kernel: &mut Kernel,
+    rom: Option<RomImage>,
+    shared_font: Option<Vec<u8>>,
+    screens: Option<gsp::SharedFrames>,
+) {
     let mut apt = Apt::new();
     if let Some(font) = shared_font {
         apt.set_shared_font(font);
@@ -43,7 +53,10 @@ pub fn register_all(kernel: &mut Kernel, rom: Option<RomImage>, shared_font: Opt
     kernel.register_service(Box::new(Ptm));
     kernel.register_service(Box::new(Fs::new(rom)));
     kernel.register_service(Box::new(Hid::new()));
-    kernel.register_service(Box::new(Gsp::new()));
+    kernel.register_service(Box::new(match screens {
+        Some(sink) => Gsp::with_sink(sink),
+        None => Gsp::new(),
+    }));
     kernel.register_service(Box::new(Dsp::new()));
     kernel.register_service(Box::new(Ro::new()));
 }
