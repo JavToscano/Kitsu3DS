@@ -404,7 +404,7 @@ impl Pica {
     }
 
     fn run_list_at(&mut self, mem: &mut AddressSpace, addr: u32, size: u32) -> Result<()> {
-        if self.trace && self.stats.lists % 500 == 0 {
+        if self.trace && self.stats.lists.is_multiple_of(500) {
             self.note_hits();
         }
         let words = mem.read_bytes(addr, (size & !7) as usize)?;
