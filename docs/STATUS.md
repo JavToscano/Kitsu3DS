@@ -125,6 +125,13 @@ Lo observado:
 - Tras construir cada global, `DllSequence` (`0x6f9bd4`) llama al método virtual de su vtable en
   `+0x104` = `0x4820e4` (19 veces en la ventana). Ese init tampoco escribe `+0x144`/`+0x148`, así
   que el adjunto del callback es un paso posterior y específico de la escena.
+- El módulo **no está muerto**: sobre los fotogramas 4700–5000 su código ejecuta ~107 000
+  instrucciones y llama a `DllSequence` por los trampolines del inicio del CRO (`0x7181d8` →
+  `0x706e34`, 150 veces, es decir cada 2 fotogramas; `0x7181e8` → `0x706ca0`, 900 veces; ...). Su
+  `nnroControlObject_` (`0x71ef74`) recibe cmd `1` (guarda el contexto `0x723594` en `0x723528`) y
+  cmd `0/3/4` (consultas); los punteros que devuelve (`0x719660`, `0x719380`) no se llaman, así
+  que el motor conduce el módulo por los punteros de sus nodos de escena. Falta el adjunto por una
+  condición/dato del montaje, no por código que no corre.
 - Con `--watch-read` en los cuatro campos, desde el fotograma 3351 (cada 2 fotogramas) el pase de
   escena lee `+0x144` desde `0x39b38c` y `0x39b438` (625 + 625 lecturas hasta el 3600). El
   consumidor está activo y encuentra el campo a 0: no es que el pase no llegue, es que no hay
