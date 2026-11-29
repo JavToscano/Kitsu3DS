@@ -310,15 +310,81 @@ fn worker_main(rx: std::sync::mpsc::Receiver<WorkerMsg>) {
     }
 }
 
-/// The GPU state machine.
-pub struct Pica {
-    regs: Box<[u32; REG_COUNT]>,
-    vs: Shader,
+/// One programmable shader unit's configuration: its program, uniforms and upload cursors.
+#[derive(Default)]
+struct ShaderUnit {
+    shader: Shader,
     float_index: usize,
     float_words: Vec<u32>,
     float_f32: bool,
     code_index: usize,
     desc_index: usize,
+}
+
+impl ShaderUnit {
+    /// Handles a write to the register at `offset` from this unit's register block (the vertex
+    /// shader block starts at 0x2B0, the geometry shader block at 0x280).
+    fn write(&mut self, offset: usize, v: u32, value: u32) {
+        match offset {
+            0x00 => self.shader.bool_uniforms = v as u16,
+            0x01..=0x04 => {
+                self.shader.int_uniforms[offset - 1] =
+                    [v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8];
+            }
+            0x0A => self.shader.entry = (v & 0xFFFF) as usize,
+            0x10 => {
+                self.float_index = (v & 0xFF) as usize;
+                self.float_f32 = v >> 31 != 0;
+                self.float_words.clear();
+            }
+            0x11..=0x18 => self.uniform_word(value),
+            0x1B => self.code_index = (v & 0x1FF) as usize,
+            0x1C..=0x23 => {
+                if self.code_index < self.shader.code.len() {
+                    self.shader.code[self.code_index] = value;
+                }
+                self.code_index += 1;
+            }
+            0x25 => self.desc_index = (v & 0x7F) as usize,
+            0x26..=0x2D => {
+                if self.desc_index < self.shader.desc.len() {
+                    self.shader.desc[self.desc_index] = value;
+                }
+                self.desc_index += 1;
+            }
+            _ => {}
+        }
+    }
+
+    fn uniform_word(&mut self, value: u32) {
+        self.float_words.push(value);
+        let need = if self.float_f32 { 4 } else { 3 };
+        if self.float_words.len() == need {
+            let w = std::mem::take(&mut self.float_words);
+            let comps = if self.float_f32 {
+                // Words arrive as w, z, y, x.
+                [
+                    f32::from_bits(w[3]),
+                    f32::from_bits(w[2]),
+                    f32::from_bits(w[1]),
+                    f32::from_bits(w[0]),
+                ]
+            } else {
+                unpack_f24x4(&w)
+            };
+            if self.float_index < crate::shader::FLOAT_UNIFORMS {
+                self.shader.float_uniforms[self.float_index] = comps;
+            }
+            self.float_index += 1;
+        }
+    }
+}
+
+/// The GPU state machine.
+pub struct Pica {
+    regs: Box<[u32; REG_COUNT]>,
+    vs: ShaderUnit,
+    gs: ShaderUnit,
     fixed_index: usize,
     fixed_words: Vec<u32>,
     fixed: [[f32; 4]; 12],
@@ -358,12 +424,8 @@ impl Pica {
     pub fn new() -> Self {
         Self {
             regs: Box::new([0; REG_COUNT]),
-            vs: Shader::default(),
-            float_index: 0,
-            float_words: Vec::new(),
-            float_f32: false,
-            code_index: 0,
-            desc_index: 0,
+            vs: ShaderUnit::default(),
+            gs: ShaderUnit::default(),
             fixed_index: 0,
             fixed_words: Vec::new(),
             fixed: [[0.0, 0.0, 0.0, 1.0]; 12],
@@ -532,32 +594,8 @@ impl Pica {
                 self.target = None;
                 self.depth = None;
             }
-            0x2B0 => self.vs.bool_uniforms = v as u16,
-            0x2B1..=0x2B4 => {
-                self.vs.int_uniforms[id - 0x2B1] =
-                    [v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8];
-            }
-            0x2BA => self.vs.entry = (v & 0xFFFF) as usize,
-            0x2C0 => {
-                self.float_index = (v & 0xFF) as usize;
-                self.float_f32 = v >> 31 != 0;
-                self.float_words.clear();
-            }
-            0x2C1..=0x2C8 => self.uniform_word(value),
-            0x2CB => self.code_index = (v & 0x1FF) as usize,
-            0x2CC..=0x2D3 => {
-                if self.code_index < self.vs.code.len() {
-                    self.vs.code[self.code_index] = value;
-                }
-                self.code_index += 1;
-            }
-            0x2D5 => self.desc_index = (v & 0x7F) as usize,
-            0x2D6..=0x2DD => {
-                if self.desc_index < self.vs.desc.len() {
-                    self.vs.desc[self.desc_index] = value;
-                }
-                self.desc_index += 1;
-            }
+            0x280..=0x2AF => self.gs.write(id - 0x280, v, value),
+            0x2B0..=0x2DF => self.vs.write(id - 0x2B0, v, value),
             0x232 => {
                 self.fixed_index = (v & 0xF) as usize;
                 self.fixed_words.clear();
@@ -593,29 +631,6 @@ impl Pica {
             _ => {}
         }
         Ok(())
-    }
-
-    fn uniform_word(&mut self, value: u32) {
-        self.float_words.push(value);
-        let need = if self.float_f32 { 4 } else { 3 };
-        if self.float_words.len() == need {
-            let w = std::mem::take(&mut self.float_words);
-            let comps = if self.float_f32 {
-                // Words arrive as w, z, y, x.
-                [
-                    f32::from_bits(w[3]),
-                    f32::from_bits(w[2]),
-                    f32::from_bits(w[1]),
-                    f32::from_bits(w[0]),
-                ]
-            } else {
-                unpack_f24x4(&w)
-            };
-            if self.float_index < crate::shader::FLOAT_UNIFORMS {
-                self.vs.float_uniforms[self.float_index] = comps;
-            }
-            self.float_index += 1;
-        }
     }
 
     fn load_target(&mut self, mem: &AddressSpace) -> bool {
@@ -785,38 +800,44 @@ impl Pica {
             (first..first + count).collect()
         };
         // Vertex shader per unique vertex.
-        let mut cache: HashMap<usize, Vertex> = HashMap::new();
-        let mut verts = Vec::with_capacity(indices.len());
+        let mut cache: HashMap<usize, [[f32; 4]; 16]> = HashMap::new();
+        let mut raws = Vec::with_capacity(indices.len());
         for &ix in &indices {
-            let v = if let Some(v) = cache.get(&ix) {
-                *v
+            let r = if let Some(r) = cache.get(&ix) {
+                *r
             } else {
-                let v = self.shade_vertex(mem, ix);
-                cache.insert(ix, v);
-                v
+                let r = self.shade_raw(mem, ix);
+                cache.insert(ix, r);
+                r
             };
-            verts.push(v);
+            raws.push(r);
         }
         let mode = (self.regs[0x25E] >> 8) & 3;
+        let geometry = self.regs[0x229] & 3 == 2;
         let mut tris: Vec<[Vertex; 3]> = Vec::new();
-        match mode {
-            1 => {
-                for i in 2..verts.len() {
-                    tris.push(if i % 2 == 0 {
-                        [verts[i - 2], verts[i - 1], verts[i]]
-                    } else {
-                        [verts[i - 1], verts[i - 2], verts[i]]
-                    });
+        if geometry {
+            tris = self.run_geometry(&raws);
+        } else {
+            let verts: Vec<Vertex> = raws.iter().map(|r| self.decode_outputs(r)).collect();
+            match mode {
+                1 => {
+                    for i in 2..verts.len() {
+                        tris.push(if i % 2 == 0 {
+                            [verts[i - 2], verts[i - 1], verts[i]]
+                        } else {
+                            [verts[i - 1], verts[i - 2], verts[i]]
+                        });
+                    }
                 }
-            }
-            2 => {
-                for i in 2..verts.len() {
-                    tris.push([verts[0], verts[i - 1], verts[i]]);
+                2 => {
+                    for i in 2..verts.len() {
+                        tris.push([verts[0], verts[i - 1], verts[i]]);
+                    }
                 }
-            }
-            _ => {
-                for c in verts.as_chunks::<3>().0 {
-                    tris.push([c[0], c[1], c[2]]);
+                _ => {
+                    for c in verts.as_chunks::<3>().0 {
+                        tris.push([c[0], c[1], c[2]]);
+                    }
                 }
             }
         }
@@ -824,10 +845,11 @@ impl Pica {
         if self.trace {
             let r = &self.regs;
             let msg = format!(
-                "draw #{} {} verts mode {} indexed {} target {}x{} fmt {} regs {:#x} {:#x} {:#x} {:#x} {:#x} vp {:#x}/{:#x} off {:#x} scissor {:#x} {:#x} {:#x} cull {} depth {:#x} units {:?} blend {:#x}/{:#x}",
+                "draw #{} {} verts mode {} gs {} indexed {} target {}x{} fmt {} regs {:#x} {:#x} {:#x} {:#x} {:#x} vp {:#x}/{:#x} off {:#x} scissor {:#x} {:#x} {:#x} cull {} depth {:#x} units {:?} blend {:#x}/{:#x}",
                 self.stats.draws,
                 indices.len(),
                 mode,
+                geometry,
                 indexed,
                 dim(r[0x11E]).0,
                 dim(r[0x11E]).1,
@@ -902,7 +924,7 @@ impl Pica {
 
     /// Fetches the attributes of vertex `index` from the attribute buffers, runs the vertex
     /// shader, and maps its outputs through the output map.
-    fn shade_vertex(&mut self, mem: &AddressSpace, index: usize) -> Vertex {
+    fn shade_raw(&mut self, mem: &AddressSpace, index: usize) -> [[f32; 4]; 16] {
         let base = (self.regs[0x200] & 0x0FFF_FFFF) << 3;
         let fmt_low = u64::from(self.regs[0x201]);
         let fmt_high = u64::from(self.regs[0x202]);
@@ -958,15 +980,20 @@ impl Pica {
                 at += (size * cnt) as u32;
             }
         }
-        self.vs.run(&mut regs);
-        // Output map: which semantic each output register component carries.
+        self.vs.shader.run(&mut regs);
+        regs.output
+    }
+
+    /// Maps shader output registers through the output map (which semantic each output register
+    /// component carries) into a vertex.
+    fn decode_outputs(&self, out: &[[f32; 4]; 16]) -> Vertex {
         let mut v = Vertex::default();
         v.attr[0..4].copy_from_slice(&[1.0; 4]);
         for o in 0..7usize {
             let word = self.regs[0x50 + o];
             for c in 0..4 {
                 let sem = (word >> (8 * c)) & 0x1F;
-                let val = regs.output[o][c];
+                let val = out[o][c];
                 match sem {
                     0..=3 => v.pos[sem as usize] = val,
                     8..=11 => v.attr[(sem - 8) as usize] = val,
@@ -982,6 +1009,37 @@ impl Pica {
             }
         }
         v
+    }
+
+    /// Runs the geometry shader over groups of vertex shader outputs, returning the triangles it
+    /// emits. Each invocation takes as many consecutive vertices as the input buffer config
+    /// implies (attributes in the input buffer divided by vertex shader outputs per vertex).
+    fn run_geometry(&self, raw: &[[[f32; 4]; 16]]) -> Vec<[Vertex; 3]> {
+        let n_attr = ((self.regs[0x289] & 0xF) + 1) as usize;
+        let vs_outputs = ((self.regs[0x24A] & 0xF) + 1) as usize;
+        let per_call = (n_attr / vs_outputs.max(1)).max(1);
+        let perm = u64::from(self.regs[0x28B]) | (u64::from(self.regs[0x28C]) << 32);
+        let mut tris = Vec::new();
+        for group in raw.chunks(per_call) {
+            if group.len() < per_call {
+                break;
+            }
+            let mut regs = Registers::default();
+            for k in 0..n_attr {
+                let (vtx, out) = (k / vs_outputs, k % vs_outputs);
+                let dst = ((perm >> (4 * k)) & 0xF) as usize;
+                regs.input[dst] = group[vtx][out];
+            }
+            self.gs.shader.run(&mut regs);
+            for t in &regs.emitted {
+                tris.push([
+                    self.decode_outputs(&t[0]),
+                    self.decode_outputs(&t[1]),
+                    self.decode_outputs(&t[2]),
+                ]);
+            }
+        }
+        tris
     }
 
     fn draw_state(

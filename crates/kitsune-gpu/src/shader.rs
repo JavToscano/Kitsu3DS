@@ -89,6 +89,12 @@ pub struct Registers {
     a: [i32; 2],
     al: i32,
     cmp: [bool; 2],
+    /// Geometry shaders: the four output-vertex slots filled by `EMIT`.
+    emit_slots: [[[f32; 4]; 16]; 4],
+    /// Geometry shaders: the `SETEMIT` state for the next `EMIT`: vertex id, winding, primitive.
+    setemit: (usize, bool, bool),
+    /// Geometry shaders: triangles emitted so far, as three full sets of output registers.
+    pub emitted: Vec<[[[f32; 4]; 16]; 3]>,
 }
 
 fn clean(v: f32) -> f32 {
@@ -194,6 +200,29 @@ impl Machine<'_> {
             let num = (w & 0xFF) as usize;
             match op {
                 0x21 => {}
+                // SETEMIT(vertex id, winding flag, primitive-emit flag)
+                0x2B => {
+                    self.r.setemit = (
+                        ((w >> 24) & 3) as usize,
+                        (w >> 22) & 1 != 0,
+                        (w >> 23) & 1 != 0,
+                    );
+                }
+                // EMIT: copy the output registers to the chosen slot; with the primitive flag, a
+                // triangle of slots 0, 1, 2 is complete (winding swaps the first two).
+                0x2A => {
+                    let (id, winding, prim) = self.r.setemit;
+                    self.r.emit_slots[id & 3] = self.r.output;
+                    if prim {
+                        let s = &self.r.emit_slots;
+                        let tri = if winding {
+                            [s[1], s[0], s[2]]
+                        } else {
+                            [s[0], s[1], s[2]]
+                        };
+                        self.r.emitted.push(tri);
+                    }
+                }
                 0x22 => self.ended = true,
                 0x20 => self.breaking = true,
                 0x23 => {
