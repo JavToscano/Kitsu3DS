@@ -383,7 +383,12 @@ impl Texture {
         // Texture memory starts at the bottom row (t = 0), while rows are stored top-first.
         let (fx, fy) = (u * w as f32, (1.0 - v) * h as f32);
         if !s.linear {
-            return fetch(fx.floor() as i64, fy.floor() as i64);
+            let (xi, yi) = (fx.floor() as i64, fy.floor() as i64);
+            if (0..w).contains(&xi) && (0..h).contains(&yi) {
+                return self.decoded[yi as usize * self.width + xi as usize]
+                    .map(|c| f32::from(c) * (1.0 / 255.0));
+            }
+            return fetch(xi, yi);
         }
         let (fx, fy) = (fx - 0.5, fy - 0.5);
         let (x0, y0) = (fx.floor(), fy.floor());
