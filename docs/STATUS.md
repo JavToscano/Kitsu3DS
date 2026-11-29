@@ -216,6 +216,12 @@ Lo observado:
   emparejado 1:1 con un `0x01` de la misma dirección/tamaño, se **ignora** (`_ => Ok(())`). No hay
   fallos de GX ni de PICA en la ejecución. La lista grande de escena (`0x1651abf0`) se ejecuta sin
   error pero no referencia las texturas del bosque, que siguen sin muestrearse.
+- **Framebuffer de scanout (2026-11-29).** Con `KITSUNE_GSP_DEBUG`, la memoria compartida del GSP
+  está en `0x10002000` y la descripción superior apunta a `left = 0x1F300000`, stride `0x2D0`,
+  formato `Rgb8` (id 1). En el fotograma 6500 ese buffer tiene 1091 colores RGB distintos (sobre
+  todo cuadro de diálogo blanco/negro y naranjas de UI) y solo 406 píxeles verdosos; en Azahar el
+  mismo buffer `0x1F300000` es el bosque (20 070 colores). Es decir, nuestro buffer de scanout
+  tiene la UI pero le falta el bosque.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
@@ -250,7 +256,7 @@ granularidad),
 Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRACE`,
 `KITSUNE_DRAW_TARGETS` (imprime una vez cada destino de color que recibe dibujos),
 `KITSUNE_LIST_TRACE`, `KITSUNE_LIST_DUMP=<dirección>`, `KITSUNE_NO_GPU`, `KITSUNE_FS_TRACE`,
-`KITSUNE_RO_IMPORTS`.
+`KITSUNE_GSP_DEBUG` (memoria compartida del GSP y framebuffer de scanout), `KITSUNE_RO_IMPORTS`.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC
 (`scripting/AzaharRPC.py`, UDP 45987) para leer memoria, enviar entradas y capturar pantalla. Se

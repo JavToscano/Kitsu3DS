@@ -170,6 +170,16 @@ impl Gsp {
             ctx.mem.read_u32(entry + 12)?,
             ctx.mem.read_u32(entry + 16)? & 7,
         );
+        if std::env::var_os("KITSUNE_GSP_DEBUG").is_some() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static PRINTED: AtomicBool = AtomicBool::new(false);
+            if !PRINTED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "gsp shared {shared:#x} {} left {left:#x} stride {stride:#x} format {format}",
+                    if bottom { "bottom" } else { "top" }
+                );
+            }
+        }
         let Some(format) = PixelFormat::from_id(format) else {
             return Ok(None);
         };
