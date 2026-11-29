@@ -15,7 +15,7 @@ use crate::shader::{Registers, Shader, f24_to_f32};
 use crate::texture::{Sampler, Texture, TextureFormat, Wrap};
 use kitsune_errors::Result;
 use kitsune_memory::AddressSpace;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Converts a physical address (VRAM or FCRAM) to the guest virtual address the emulator maps.
@@ -400,6 +400,8 @@ pub struct Pica {
     pub trace: bool,
     /// Counts of writes to selected trigger registers (when tracing).
     pub reg_hits: HashMap<u32, u64>,
+    /// Colour targets already reported by `KITSUNE_DRAW_TARGETS`.
+    reported_targets: HashSet<u32>,
     jump_depth: u32,
 }
 
@@ -437,6 +439,7 @@ impl Pica {
             notes: Vec::new(),
             trace: false,
             reg_hits: HashMap::new(),
+            reported_targets: HashSet::new(),
             jump_depth: 0,
         }
     }
@@ -814,6 +817,14 @@ impl Pica {
             return Ok(());
         }
         self.load_depth(mem);
+        if std::env::var_os("KITSUNE_DRAW_TARGETS").is_some()
+            && let Some(t) = &self.target
+        {
+            let (addr, width, height, format) = (t.addr, t.width, t.height, t.format);
+            if self.reported_targets.insert(addr) {
+                eprintln!("draw target {addr:#010x} {width}x{height} {format:?}");
+            }
+        }
         let count = self.regs[0x228] as usize;
         if self.trace && count == 0 {
             *self.reg_hits.entry(0x2280).or_default() += 1;

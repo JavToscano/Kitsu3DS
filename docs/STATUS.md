@@ -171,6 +171,11 @@ Lo observado:
   3262/3268/3272/3322; las otras 15, **incluidos los dos globales**, solo tienen ceros del
   constructor. Y esas cuatro no se despachan después. En la intro no se registra ningún callback
   de contenido en estas instancias.
+- Nueva sonda `KITSUNE_DRAW_TARGETS`: sobre 0–5100 solo hay **dos destinos de dibujo** en toda la
+  ejecución, `0x18070800` y `0x18256a00` (256×512 RGBA8), que son los buffers de pantalla. No hay
+  ningún destino fuera de pantalla: los dibujos de contenido de Birch nunca se envían a la GPU.
+  (Además, `0x180fd000` no está mapeado en nuestras ejecuciones, así que la dirección que constaba
+  en este documento no aplica a esta secuencia.)
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
@@ -204,5 +209,6 @@ granularidad),
 `--dump-bytes dirección longitud archivo`, `--find`, `--peek`. El ejemplo `disasm` de
 `kitsune-arm` decodifica un intervalo de `.text` o una imagen raw relocada con operandos.
 Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRACE`,
+`KITSUNE_DRAW_TARGETS` (imprime una vez cada destino de color que recibe dibujos),
 `KITSUNE_LIST_TRACE`, `KITSUNE_LIST_DUMP=<dirección>`, `KITSUNE_NO_GPU`, `KITSUNE_FS_TRACE`,
 `KITSUNE_RO_IMPORTS`.
