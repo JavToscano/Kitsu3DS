@@ -329,7 +329,7 @@ impl Wrap {
     }
 
     /// Maps integer texel coordinate `i` onto `0..n`, or `None` for the border.
-    #[inline]
+    #[inline(always)]
     fn apply(self, i: i64, n: i64) -> Option<usize> {
         if (0..n).contains(&i) {
             return Some(i as usize);
@@ -343,6 +343,7 @@ impl Wrap {
                     return None;
                 }
             }
+            Self::Repeat if n & (n - 1) == 0 => (i & (n - 1)) as usize,
             Self::Repeat => i.rem_euclid(n) as usize,
             Self::MirroredRepeat => {
                 let m = i.rem_euclid(2 * n);
@@ -392,13 +393,20 @@ impl Texture {
         }
         let (fx, fy) = (fx - 0.5, fy - 0.5);
         let (x0, y0) = (fx.floor(), fy.floor());
-        let (tx, ty) = (fx - x0, fy - y0);
+        // The filter weights have 8 fractional bits.
+        let (tx, ty) = (
+            ((fx - x0) * 256.0).round() / 256.0,
+            ((fy - y0) * 256.0).round() / 256.0,
+        );
         let (x0, y0) = (x0 as i64, y0 as i64);
         let c255 = 1.0 / 255.0;
         if x0 >= 0 && y0 >= 0 && x0 + 1 < w && y0 + 1 < h {
             // Fully inside the texture: no wrapping needed.
             let (w, x0, y0) = (self.width, x0 as usize, y0 as usize);
             let px = |x: usize, y: usize| self.decoded[y * w + x].map(|c| f32::from(c) * c255);
+            if tx == 0.0 && ty == 0.0 {
+                return px(x0, y0);
+            }
             let (a, b, c, d) = (
                 px(x0, y0),
                 px(x0 + 1, y0),

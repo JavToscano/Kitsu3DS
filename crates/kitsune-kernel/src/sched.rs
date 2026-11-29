@@ -8,7 +8,7 @@
 use crate::handles::{ObjId, Object, ResetType};
 use crate::result::ResultCode;
 use crate::{Kernel, KernelEvent};
-use kitsune_arm::{Cpu, StepEvent};
+use kitsune_arm::Cpu;
 use kitsune_errors::{ErrorKind, KitsuneError, Result};
 use kitsune_memory::{AddressSpace, Perm};
 
@@ -482,36 +482,42 @@ impl Kernel {
                 if steps >= max_steps {
                     break Ok(Some(RunOutcome::StepLimit));
                 }
+                // Watched writes are attributed to the instruction that made them, so a
+                // watched run goes one instruction at a time.
+                let chunk = if mem.is_watching() {
+                    1
+                } else {
+                    quantum.min(max_steps - steps)
+                };
                 let pc_before = cpu.regs[15];
-                match cpu.step_with(mem, &mut dcache) {
-                    Ok(StepEvent::Executed) => {
-                        if mem.has_watch_hits() {
-                            let thread = self.threads[t].id;
-                            for hit in mem.take_watch_hits() {
-                                self.record(KernelEvent::Watch {
-                                    thread,
-                                    pc: pc_before,
-                                    watched: hit.watched,
-                                    bytes: hit.bytes,
-                                });
-                            }
-                        }
-                        steps += 1;
-                        self.ticks += 1;
-                        quantum -= 1;
-                        if quantum == 0 {
-                            break Ok(None);
-                        }
+                let (done, outcome) = cpu.run_steps(mem, &mut dcache, chunk);
+                steps += done;
+                self.ticks += done;
+                quantum = quantum.saturating_sub(done);
+                if mem.has_watch_hits() {
+                    let thread = self.threads[t].id;
+                    for hit in mem.take_watch_hits() {
+                        self.record(KernelEvent::Watch {
+                            thread,
+                            pc: pc_before,
+                            watched: hit.watched,
+                            bytes: hit.bytes,
+                        });
                     }
-                    Ok(StepEvent::Svc(n)) => {
-                        steps += 1;
-                        self.ticks += 1;
+                }
+                match outcome {
+                    Ok(Some(n)) => {
                         break match self.svc(n, &mut cpu, mem) {
                             Ok(crate::SvcOutcome::Exit) => Ok(Some(RunOutcome::ProcessExit)),
                             Ok(crate::SvcOutcome::Break(r)) => Ok(Some(RunOutcome::Break(r))),
                             Ok(_) => Ok(None),
                             Err(e) => Err(e),
                         };
+                    }
+                    Ok(None) => {
+                        if quantum == 0 {
+                            break Ok(None);
+                        }
                     }
                     Err(e) => break Err(e),
                 }

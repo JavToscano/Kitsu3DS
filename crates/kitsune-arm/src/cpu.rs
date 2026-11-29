@@ -67,15 +67,22 @@ fn add_with_carry(a: u32, b: u32, carry_in: bool) -> (u32, bool, bool) {
 pub struct DecodeCache {
     arm: Vec<Option<(u32, Decoded)>>,
     thumb: Vec<Option<(u64, (Decoded, u8))>>,
+    /// Instructions by address (tag: address | Thumb bit), valid while the memory's code epoch is
+    /// `epoch`; saves fetching and hashing the instruction word.
+    by_pc: Vec<Option<(u32, Decoded, u8)>>,
+    epoch: u64,
 }
 
 const DECODE_CACHE: usize = 1 << 14;
+const PC_CACHE: usize = 1 << 15;
 
 impl Default for DecodeCache {
     fn default() -> Self {
         Self {
             arm: vec![None; DECODE_CACHE],
             thumb: vec![None; DECODE_CACHE],
+            by_pc: vec![None; PC_CACHE],
+            epoch: u64::MAX,
         }
     }
 }
@@ -221,6 +228,26 @@ impl Cpu {
         SHARED.with(|c| self.step_with(mem, &mut c.borrow_mut()))
     }
 
+    /// Executes up to `limit` instructions, stopping early after a supervisor call. Returns the
+    /// number of instructions executed (a supervisor call counts as one) and the call's number if
+    /// that is why it stopped.
+    pub fn run_steps<M: Memory + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        cache: &mut DecodeCache,
+        limit: u64,
+    ) -> (u64, Result<Option<u32>>) {
+        let mut done = 0;
+        while done < limit {
+            match self.step_with(mem, cache) {
+                Ok(StepEvent::Executed) => done += 1,
+                Ok(StepEvent::Svc(n)) => return (done + 1, Ok(Some(n))),
+                Err(e) => return (done, Err(e)),
+            }
+        }
+        (done, Ok(None))
+    }
+
     /// Like [`Cpu::step`], decoding through `cache`.
     pub fn step_with<M: Memory + ?Sized>(
         &mut self,
@@ -228,6 +255,19 @@ impl Cpu {
         cache: &mut DecodeCache,
     ) -> Result<StepEvent> {
         let pc = self.regs[15];
+        let epoch = mem.code_epoch();
+        let tag = pc | u32::from(self.thumb);
+        let pc_slot = ((pc >> 1) as usize) & (PC_CACHE - 1);
+        if let Some(e) = epoch {
+            if cache.epoch != e {
+                cache.by_pc.fill(None);
+                cache.epoch = e;
+            } else if let Some((t, d, sz)) = cache.by_pc[pc_slot]
+                && t == tag
+            {
+                return self.execute(mem, pc, d, sz);
+            }
+        }
         let (decoded, size) = if self.thumb {
             let hw = mem.fetch_u16(pc)?;
             let second = if crate::thumb::is_pair_prefix(hw) {
@@ -261,6 +301,21 @@ impl Cpu {
                 }
             }
         };
+        if epoch.is_some() {
+            cache.by_pc[pc_slot] = Some((tag, decoded, size));
+        }
+        self.execute(mem, pc, decoded, size)
+    }
+
+    /// Executes one already-decoded instruction that was fetched from `pc`.
+    #[inline(always)]
+    fn execute<M: Memory + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        pc: u32,
+        decoded: Decoded,
+        size: u8,
+    ) -> Result<StepEvent> {
         let size = u32::from(size);
         if !self.passes(decoded.cond) {
             self.regs[15] = pc.wrapping_add(size);

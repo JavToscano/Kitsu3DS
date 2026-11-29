@@ -35,6 +35,12 @@ pub trait Memory {
     fn fetch_u32(&self, address: u32) -> Result<u32> {
         self.read_u32(address)
     }
+    /// A counter that changes whenever executable memory may have changed (a write to an
+    /// executable page, or any mapping, unmapping or permission change), or `None` if the
+    /// implementation cannot tell. Callers may cache decoded instructions while it is unchanged.
+    fn code_epoch(&self) -> Option<u64> {
+        None
+    }
     /// Fetches a Thumb instruction halfword. Implementations with permissions require execute access.
     fn fetch_u16(&self, address: u32) -> Result<u16> {
         self.read_u16(address)

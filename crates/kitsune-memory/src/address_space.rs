@@ -70,6 +70,7 @@ pub struct AddressSpace {
     pages: Vec<Option<Page>>,
     watched: Vec<u32>,
     watch_log: Vec<WatchHit>,
+    code_epoch: u64,
 }
 
 /// A write that touched a watched address (a debugging aid).
@@ -119,6 +120,7 @@ impl AddressSpace {
             pages,
             watched: Vec::new(),
             watch_log: Vec::new(),
+            code_epoch: 0,
         }
     }
 
@@ -126,6 +128,11 @@ impl AddressSpace {
     /// [`take_watch_hits`](Self::take_watch_hits)).
     pub fn watch(&mut self, address: u32) {
         self.watched.push(address);
+    }
+
+    /// Whether any address is being watched.
+    pub fn is_watching(&self) -> bool {
+        !self.watched.is_empty()
     }
 
     /// Whether any write to a watched address is waiting to be collected.
@@ -167,6 +174,7 @@ impl AddressSpace {
 
     /// Maps `size` zero-filled bytes at `address`.
     pub fn map_zeroed(&mut self, address: u32, size: u32, perm: Perm) -> Result<()> {
+        self.code_epoch += 1;
         let (first, end) = Self::check_range(address, size)?;
         if self.pages[first..end].iter().any(Option::is_some) {
             return Err(api_error("mapping overlaps an existing mapping")
@@ -183,6 +191,7 @@ impl AddressSpace {
 
     /// Maps `size` bytes at `address`, initialised from `bytes` and zero-padded.
     pub fn map_bytes(&mut self, address: u32, size: u32, bytes: &[u8], perm: Perm) -> Result<()> {
+        self.code_epoch += 1;
         if bytes.len() as u64 > u64::from(size) {
             return Err(api_error("initial data is larger than the mapping"));
         }
@@ -198,6 +207,7 @@ impl AddressSpace {
 
     /// Unmaps a range (pages that are not mapped are ignored).
     pub fn unmap(&mut self, address: u32, size: u32) -> Result<()> {
+        self.code_epoch += 1;
         let (first, end) = Self::check_range(address, size)?;
         for p in &mut self.pages[first..end] {
             *p = None;
@@ -207,6 +217,7 @@ impl AddressSpace {
 
     /// Changes permissions on a fully mapped range.
     pub fn protect(&mut self, address: u32, size: u32, perm: Perm) -> Result<()> {
+        self.code_epoch += 1;
         let (first, end) = Self::check_range(address, size)?;
         if self.pages[first..end].iter().any(Option::is_none) {
             return Err(api_error("protect range is not fully mapped"));
@@ -295,6 +306,9 @@ impl AddressSpace {
             let off = (a % PAGE_SIZE) as usize;
             let n = (PAGE - off).min(data.len() - done);
             if let Some(p) = &mut self.pages[(a / PAGE_SIZE) as usize] {
+                if p.perm.contains(Perm::X) {
+                    self.code_epoch += 1;
+                }
                 p.data[off..off + n].copy_from_slice(&data[done..done + n]);
             }
             a = a.wrapping_add(n as u32);
@@ -354,6 +368,12 @@ impl AddressSpace {
 
     #[inline(always)]
     fn write_n<const N: usize>(&mut self, address: u32, value: [u8; N]) -> Result<()> {
+        if self.pages[(address / PAGE_SIZE) as usize]
+            .as_ref()
+            .is_some_and(|p| p.perm.contains(Perm::X))
+        {
+            self.code_epoch += 1;
+        }
         if !self.watched.is_empty() {
             self.note_write(address, &value);
         }
@@ -376,6 +396,10 @@ impl AddressSpace {
 }
 
 impl Memory for AddressSpace {
+    #[inline]
+    fn code_epoch(&self) -> Option<u64> {
+        Some(self.code_epoch)
+    }
     #[inline]
     fn read_u8(&self, a: u32) -> Result<u8> {
         Ok(self.read_n::<1>(a, Perm::R, "read")?[0])
