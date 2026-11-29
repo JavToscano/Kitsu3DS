@@ -165,16 +165,22 @@ Lo observado:
   `0x39b338` los despacha; los métodos de pase de los cuatro (`0x4f1ba4`, `0x4f20e4`) no se
   ejecutan en 4700–5000. Es decir, los globales **sí** son los nodos de escena por fotograma, y
   siguen sin callbacks, pero la lista compartida de los cuatro no es el contenido de Birch.
+- Sondeo de las **19 instancias** de la clase (vtable `0x5e0f9c`, localizadas con `--find` en el
+  fotograma 3400) con `--watch` en su `+0x144` de 0 a 3600: solo cuatro (`0x08291cf4`,
+  `0x08297b8c`, `0x08299be0`, `0x082c6f60`) reciben escritura no nula (`0x08226d20`) en
+  3262/3268/3272/3322; las otras 15, **incluidos los dos globales**, solo tienen ceros del
+  constructor. Y esas cuatro no se despachan después. En la intro no se registra ningún callback
+  de contenido en estas instancias.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: identificar el pase de **contenido** que debe escribir en el buffer fuera
-de pantalla `0x180fd000` y quién debería registrarlo en los globales. Para acotar, volcar los 12
-punteros de `0x08225e1c` y sus métodos de dibujo (`[elemento+0x10c]`) para ver si son contenido de
-escena o las pasadas de composición; y con `KITSUNE_GX_TRACE`/un contador por destino comprobar si
-algún pase llega a dibujar en `0x180fd000` en ejecución normal. El registro del pase de contenido
-debería salir del montaje del módulo (`DllSangoIntro`), cuya actualización ya sabemos que corre
-cada 2 fotogramas.
+Siguiente paso propuesto: como ninguna instancia de esta clase recibe un callback de contenido en la
+intro, el contenido debe venir de otra clase o de otro mecanismo. Investigar los objetos que sí
+dibujan el fondo: volcar los 12 punteros de `0x08225e1c` y sus métodos `[elemento+0x10c]`, y mirar
+el contenido real del buffer `0x180fd000` (con `--dump-tiled`) frente al color de borrado
+`0x808000ff`. Si el buffer solo tiene el color de borrado, el fallo está en quién emite los dibujos
+de contenido; si tiene contenido, el fallo está en la composición/mezcla de las pasadas que lo
+leen.
 
 ## Otros problemas conocidos
 
