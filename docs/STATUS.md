@@ -22,8 +22,19 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 ## Problema abierto principal: el profesor Birch no se dibuja
 
 En la introducción (tras Start, texto "Hi! Sorry to keep you waiting!") la pantalla superior
-debería mostrar el fondo gris con degradado amarillo, el foco elíptico y el sprite de Birch.
-Nosotros mostramos solo el cuadro de diálogo sobre negro.
+debería mostrar la escena con contenido (en la referencia que ejecuté con Azahar: un bosque verde
+con haces de luz y sprites de Pokémon) y el cuadro de diálogo. Nosotros mostramos solo el cuadro de
+diálogo sobre negro.
+
+> **Corrección 2026-11-29 (referencia Azahar).** Ejecuté el mismo ROM con Azahar (el que ya estaba
+> descargado en el equipo del usuario), usando su servidor RPC para observar, sin copiar código. En
+> la escena del discurso de Birch (`"We humans live alongside Pokémon…"`) la pantalla sí muestra el
+> bosque y los Pokémon. Leyendo la memoria de invitado en ese momento: `0x082859f8`/`0x0828708c`
+> tienen vtable `0x005e0f9c` y `+0x144`/`+0x148` = `0`, **igual que en nuestro emulador**; los
+> descriptores (`+0x38`) también coinciden (globales `0`, un nodo `1`). Es decir, las listas vacías
+> de `+0x144` son normales y **no** son la causa. Toda la teoría de "falta el callback" que sigue en
+> esta sección queda refutada; el fallo debe estar en la GPU/render o en un recurso, no en el
+> registro de escena. La descripción de "fondo gris con degradado amarillo" también era incorrecta.
 
 Reproducción (el título tarda en aceptar Start, por eso se pulsa varias veces):
 
@@ -183,13 +194,14 @@ Lo observado:
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: como ninguna instancia de esta clase recibe un callback de contenido en la
-intro, el contenido debe venir de otra clase o de otro mecanismo. Investigar los objetos que sí
-dibujan el fondo: volcar los 12 punteros de `0x08225e1c` y sus métodos `[elemento+0x10c]`, y mirar
-el contenido real del buffer `0x180fd000` (con `--dump-tiled`) frente al color de borrado
-`0x808000ff`. Si el buffer solo tiene el color de borrado, el fallo está en quién emite los dibujos
-de contenido; si tiene contenido, el fallo está en la composición/mezcla de las pasadas que lo
-leen.
+Siguiente paso propuesto: con la referencia de Azahar como oráculo, hacer una comparación
+diferencial en un punto equivalente (misma línea de diálogo/escena). El estado de escena ya coincide
+(vtable y `+0x144`), así que hay que comparar (a) los buffers de comandos GX que el juego deja en
+memoria y (b) el estado de RAM relevante para el render, para hallar la primera divergencia. Si la
+CPU coincide, el fallo está en `kitsune-gpu`/`gsp` (render a textura, formato, shader o composición);
+si no, en un servicio HLE. `KITSUNE_DRAW_TARGETS` en nuestra ejecución solo ve los dos buffers de
+pantalla, así que el punto a explicar es por qué el juego no emite los dibujos de contenido que sí
+emite en Azahar.
 
 ## Otros problemas conocidos
 
@@ -216,3 +228,9 @@ Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRAC
 `KITSUNE_DRAW_TARGETS` (imprime una vez cada destino de color que recibe dibujos),
 `KITSUNE_LIST_TRACE`, `KITSUNE_LIST_DUMP=<dirección>`, `KITSUNE_NO_GPU`, `KITSUNE_FS_TRACE`,
 `KITSUNE_RO_IMPORTS`.
+
+Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC
+(`scripting/AzaharRPC.py`, UDP 45987) para leer memoria, enviar entradas y capturar pantalla. Se
+habilita en `config/qt-config.ini` poniendo `[Debugging] enable_rpc_server=true` **y**
+`enable_rpc_server\default=false` (si el marcador `\default` queda en `true`, la app ignora el
+valor). El ROM y las capturas de referencia no se versionan.
