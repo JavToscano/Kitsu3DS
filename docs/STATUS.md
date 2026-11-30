@@ -356,6 +356,12 @@ Lo observado:
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
+- **Forzado del color buffer (2026-11-29).** Con `KITSUNE_FORCE_COLORBUF=18256a00:1808c800` se
+  redirige el render de la escena al origen de la transferencia. **No** aparece Birch: la zona
+  `0x1F08C800` la limpia/componer el fill y la UI, así que el problema no es solo la dirección del
+  render target sino la **composición** de la escena en el framebuffer de la transferencia, que
+  sigue sin existir. El forzado de la transferencia sí mostraba Birch, confirmando el pipeline.
+
 Siguiente paso propuesto: entender y reproducir el camino del framebuffer 3D (A/B e intercalado).
 Según 3dbrew, el LCD superior escanea el framebuffer físico `0x18300000` directamente y el GSP fija
 A/B desde la framebuffer info; nuestra GPU escribe en `0x18256A00`/`0x18070800` y el GSP pinta el
@@ -393,7 +399,8 @@ Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRAC
 (listas GX grandes y coincidencias por rango), `KITSUNE_TEX_SCAN` (texturas muestreadas en el
 rango del bosque), `KITSUNE_FOREST_WRITE` (escrituras DMA/fill/transfer/flush en la VRAM del bosque),
 `KITSUNE_DUMP_TARGET=<phys>:<archivo>` (volcado del render target al hacer flush), `KITSUNE_REG_TRACE=<reg>`
-(trazar escrituras a un registro PICA), `KITSUNE_GSP_TRACE` (comandos IPC de gsp::Gpu), `KITSUNE_GX_ALL` (todos los comandos GX), `KITSUNE_FORCE_TRANSFER_SRC=<de>:<a>` (redirige la display-transfer),
+(trazar escrituras a un registro PICA), `KITSUNE_GSP_TRACE` (comandos IPC de gsp::Gpu), `KITSUNE_GX_ALL` (todos los comandos GX), `KITSUNE_FORCE_TRANSFER_SRC=<de>:<a>` (redirige la display-transfer), `KITSUNE_FORCE_COLORBUF=<de>:<a>`
+(redirige el color buffer PICA),
 `KITSUNE_RO_IMPORTS`.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC

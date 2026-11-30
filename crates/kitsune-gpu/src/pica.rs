@@ -687,7 +687,22 @@ impl Pica {
             4 => PixelFormat::Rgba4,
             _ => return false,
         };
-        let addr = self.regs[0x11D] << 3;
+        let mut addr = self.regs[0x11D] << 3;
+        if let Ok(spec) = std::env::var("KITSUNE_FORCE_COLORBUF") {
+            let mut parts = spec.split(':');
+            let from = parts
+                .next()
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+            let to = parts
+                .next()
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+            if let (Some(f), Some(t2)) = (from, to) {
+                if addr == f {
+                    eprintln!("forced colorbuf {addr:#x} -> {t2:#x}");
+                    addr = t2;
+                }
+            }
+        }
         let Some(base) = phys_to_virt(addr) else {
             return false;
         };
