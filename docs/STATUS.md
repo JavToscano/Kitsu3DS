@@ -433,6 +433,19 @@ init `0x80340`) y no depender de la display-transfer del juego (que lee un orige
   bbox + chroma-key. Recorte centrado fijo también se descartó (el borde varía por escena). No hay
   copia escena→pantalla en los comandos (ver arriba), así que no existe un "camino real" observable
   que sustituya a estos heurísticos.
+- **Modelo de presentación de Azahar (fuente, 2026-11-30).** Leído `video_core` + `gsp_gpu.cpp` de
+  Azahar (solo para entender, sin portar). Hallazgos: (1) las direcciones GX son virtuales y el GSP
+  las pasa a físicas (`VirtualToPhysicalAddress`, `>>3`), como nosotros; (2) la GSP **no** requiere
+  que el juego llame `SetBufferSwap`: en cada V-blank `SignalInterrupt` lee la *framebuffer info*
+  compartida (si cambió) y llama `GPU::SetBufferSwap`, que fija `framebuffer_config` (física izq/der,
+  stride, formato, `active_fb`); (3) `LoadFBToScreenInfo` pinta ese `framebuffer_config`, sirviéndolo
+  con `AccelerateDisplay` desde la **caché de superficies** (render targets) o, si no, con
+  `FlushRegion` + memoria. **Conclusión:** nosotros ya leemos la misma info en cada V-blank y
+  presentamos la misma dirección; renderizamos a memoria con flush, así que "servir desde el render
+  target" es equivalente. No hay un modelo de presentación que nos falte: el Birch de Azahar sale de
+  que su superficie de origen de la transferencia aparece cacheada/en fase, no de un paso adoptable.
+  Implementar `SetBufferSwap`/`AccelerateDisplay` sería un no-op aquí (el target `0x18256A00` no
+  solapa el framebuffer `0x18300000`).
 
 ## Otros problemas conocidos
 
