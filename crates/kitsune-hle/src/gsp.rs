@@ -348,7 +348,7 @@ impl Gsp {
                 *w = ctx.mem.read_u32(entry + i as u32 * 4)?;
             }
             let command = GxCommand { client, words };
-            if self.commands.len() < 400 {
+            if self.commands.len() < 400 || std::env::var_os("KITSUNE_GX_ALL").is_some() {
                 ctx.log(
                     Self::NAME,
                     format!("GX command {:#04x} {:x?}", command.id(), words),

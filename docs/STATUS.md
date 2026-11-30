@@ -316,6 +316,12 @@ Lo observado:
   `DRAWELEMENTS=0x22F`, `CMDBUF_SIZE0/1=0x238/0x239`, `ADDR0/1=0x23A/0x23B`,
   `JUMP0/1=0x23C/0x23D`. Coinciden con nuestro `pica.rs`, así que el mapa de registros **no** es el
   fallo (el finalize `0x10` sí era incorrecto y ya está corregido).
+- **Secuencia GX completa del último fotograma (2026-11-29).** Con `KITSUNE_GX_ALL` (registra todos
+  los comandos GX, no solo los primeros 400) el último fotograma de la intro: fill
+  `0x1F070800..0x1F0F0800 = 0xFF` (cubre `0x1F08C800`), fill `0x1F0FD000..0x1F17D000 = 0x808000FF`,
+  varias `ProcessCommandList`, y display-transfers `0x1F08C800→0x1F346600` y
+  `0x1F0A0800→0x1F038400`. **Ningún** comando escribe/componer `0x18256A00` (Birch) en
+  `0x1F08C800`: el paso de composición no está en la secuencia que ejecutamos.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
@@ -356,7 +362,7 @@ Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRAC
 (listas GX grandes y coincidencias por rango), `KITSUNE_TEX_SCAN` (texturas muestreadas en el
 rango del bosque), `KITSUNE_FOREST_WRITE` (escrituras DMA/fill/transfer/flush en la VRAM del bosque),
 `KITSUNE_DUMP_TARGET=<phys>:<archivo>` (volcado del render target al hacer flush), `KITSUNE_REG_TRACE=<reg>`
-(trazar escrituras a un registro PICA), `KITSUNE_GSP_TRACE` (comandos IPC de gsp::Gpu),
+(trazar escrituras a un registro PICA), `KITSUNE_GSP_TRACE` (comandos IPC de gsp::Gpu), `KITSUNE_GX_ALL` (todos los comandos GX),
 `KITSUNE_RO_IMPORTS`.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC
