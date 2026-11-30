@@ -329,6 +329,14 @@ Lo observado:
   ni transferencia de composición adicional. Es decir, **el flujo de comandos coincide**: la
   diferencia está en cómo el mismo comando se ejecuta/interpreta en nuestra pipeline GPU (o en una
   diferencia de fase/mapeo de VRAM), no en lo que el juego envía.
+- **Las listas de Azahar tampoco dibujan al origen de la transferencia (2026-11-29).** Parseé con
+  nuestro formato las 135 listas distintas que Azahar envía en ~2,5 s de escena: el registro de
+  color buffer `0x11D` solo se escribe con `0x0300E100` (`0x18070800`) y `0x0301FA00`
+  (`0x180FD000`); **ninguna** lista escribe `0x03011900` (`0x1808C800`, el origen de la
+  transferencia) ni `0x03060000` (`0x18300000`, el framebuffer). Es decir, la composición en
+  `0x1F08C800` **no** es un dibujo PICA en Azahar tampoco: debe venir de la propia display-transfer
+  (quizá con conversión/mapeo de dirección distinto al nuestro) o de una fase/mapeo de VRAM que aún
+  no reproducimos.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
