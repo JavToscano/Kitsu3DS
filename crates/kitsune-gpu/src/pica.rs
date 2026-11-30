@@ -567,6 +567,12 @@ impl Pica {
                     }
                 }
             }
+            if let Ok(spec) = std::env::var("KITSUNE_DUMP_TARGET")
+                && let Some((phys, path)) = spec.split_once(':')
+                && u32::from_str_radix(phys.trim_start_matches("0x"), 16).ok() == Some(t.addr)
+            {
+                let _ = std::fs::write(path, &out);
+            }
             mem.kernel_write(base, &out)?;
         }
         if let (Some(d), Some(depth)) = (self.depth.as_ref(), b.depth.as_ref())

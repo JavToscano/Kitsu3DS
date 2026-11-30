@@ -242,6 +242,11 @@ Lo observado:
   `0x03025c19`), no direcciones de textura. Las texturas que sí muestrea esa lista están en FCRAM
   (`reg 0x85 → phys 0x212C8A00`, etc.), y el color buffer que configura es `0x18070800`
   (coincide con nuestro target de dibujo). La lista **no** referencia la VRAM del bosque.
+- **Volcado del target al hacer flush (2026-11-29).** Añadí `KITSUNE_DUMP_TARGET=<phys>:<archivo>`,
+  que escribe el render target justo antes de su write-back. El target `0x18070800` en el fotograma
+  6500 tiene 452 colores (blancos/negros/marrones del diálogo y la UI) pero **ningún verde de
+  bosque**. Es decir, no es un artefacto de timing ni de un clear posterior: nuestra GPU
+  verdaderamente no dibuja el bosque, aunque la CPU y los recursos coinciden con la referencia.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
@@ -281,7 +286,7 @@ Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRAC
 `KITSUNE_GSP_DEBUG` (memoria compartida del GSP y framebuffer de scanout), `KITSUNE_GX_SCAN`
 (listas GX grandes y coincidencias por rango), `KITSUNE_TEX_SCAN` (texturas muestreadas en el
 rango del bosque), `KITSUNE_FOREST_WRITE` (escrituras DMA/fill/transfer/flush en la VRAM del bosque),
-`KITSUNE_RO_IMPORTS`.
+`KITSUNE_DUMP_TARGET=<phys>:<archivo>` (volcado del render target al hacer flush), `KITSUNE_RO_IMPORTS`.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC
 (`scripting/AzaharRPC.py`, UDP 45987) para leer memoria, enviar entradas y capturar pantalla. Se
