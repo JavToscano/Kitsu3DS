@@ -764,6 +764,14 @@ impl Pica {
         let param = self.regs[param_r];
         let format = TextureFormat::from_id(self.regs[type_r] & 0xF)?;
         let phys = (self.regs[addr_r] & 0x0FFF_FFFF) << 3;
+        if std::env::var_os("KITSUNE_TEX_SCAN").is_some()
+            && (0x1810_0000..=0x1826_FFFF).contains(&phys)
+        {
+            eprintln!(
+                "forest tex {phys:#010x} {width}x{height} fmt {}",
+                self.regs[type_r] & 0xF
+            );
+        }
         let sampler = Sampler {
             wrap_s: Wrap::from_id((param >> 12) & 7),
             wrap_t: Wrap::from_id((param >> 8) & 7),

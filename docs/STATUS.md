@@ -224,6 +224,12 @@ Lo observado:
   `0x1F300000` tiene 1091 colores RGB distintos (sobre todo cuadro de diálogo blanco/negro y
   naranjas de UI) y solo 406 píxeles verdosos; en Azahar el mismo buffer es el bosque (20 070
   colores). Nuestro scanout tiene la UI pero no el bosque.
+- **Sondas GX/tex (2026-11-29).** `KITSUNE_GX_SCAN` marca coincidencias en las listas en los rangos
+  del bosque, pero al mirar los valores (`0x1F1F1F1F`, `0x03020100`, …) se ve que son **datos**, no
+  direcciones: el heurístico por rango da falsos positivos. `KITSUNE_TEX_SCAN`, que sí comprueba
+  cada `texture()` real, no registra **ninguna** textura en `0x18100000..0x1826FFFF`, aunque esos
+  bytes de VRAM coinciden con Azahar. Queda por determinar si esa región es una textura subida, un
+  render target o un asset, y quién la consume; el heurístico de listas no sirve para eso.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
@@ -260,7 +266,9 @@ granularidad),
 Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRACE`,
 `KITSUNE_DRAW_TARGETS` (imprime una vez cada destino de color que recibe dibujos),
 `KITSUNE_LIST_TRACE`, `KITSUNE_LIST_DUMP=<dirección>`, `KITSUNE_NO_GPU`, `KITSUNE_FS_TRACE`,
-`KITSUNE_GSP_DEBUG` (memoria compartida del GSP y framebuffer de scanout), `KITSUNE_RO_IMPORTS`.
+`KITSUNE_GSP_DEBUG` (memoria compartida del GSP y framebuffer de scanout), `KITSUNE_GX_SCAN`
+(listas GX grandes y coincidencias por rango), `KITSUNE_TEX_SCAN` (texturas muestreadas en el
+rango del bosque), `KITSUNE_RO_IMPORTS`.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC
 (`scripting/AzaharRPC.py`, UDP 45987) para leer memoria, enviar entradas y capturar pantalla. Se

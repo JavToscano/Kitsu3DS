@@ -212,7 +212,29 @@ impl Gsp {
                 r
             }
             1 if std::env::var_os("KITSUNE_NO_GPU").is_some() => Ok(()),
-            1 => self.pica.run_list(ctx.mem, w[1], w[2]),
+            1 => {
+                if std::env::var_os("KITSUNE_GX_SCAN").is_some()
+                    && let Ok(bytes) = ctx.mem.read_bytes(w[1], (w[2] & !7) as usize)
+                {
+                    let (mut shift, mut virt) = (0u32, 0u32);
+                    for c in bytes.as_chunks::<4>().0 {
+                        let x = u32::from_le_bytes(*c);
+                        if (0x0302_0000..=0x0304_E000).contains(&x) {
+                            shift += 1;
+                        }
+                        if (0x1F10_0000..=0x1F27_0000).contains(&x) {
+                            virt += 1;
+                        }
+                    }
+                    if shift + virt > 0 || w[2] > 0x2000 {
+                        eprintln!(
+                            "gx list {:#010x} size {:#x} forest shift {shift} virt {virt}",
+                            w[1], w[2]
+                        );
+                    }
+                }
+                self.pica.run_list(ctx.mem, w[1], w[2])
+            }
             3 => {
                 self.dirty = true;
                 transfer::display_transfer(
