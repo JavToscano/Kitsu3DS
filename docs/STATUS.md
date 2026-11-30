@@ -311,6 +311,11 @@ Lo observado:
   `GPUREG_FINALIZE`, una acción (flush), **no** un terminador de lista. `run_list_at` cortaba la
   lista al verlo; ya no lo hace, así que los comandos posteriores a un finalize se ejecutan. No
   cambió el síntoma de Birch, pero es correcto y puede afectar listas con comandos tras el finalize.
+- **Mapa de registros PICA verificado (2026-11-29).** Contra 3dbrew (GPU/Internal Registers):
+  `DEPTHBUFFER_LOC=0x11C`, `COLORBUFFER_LOC=0x11D`, `FRAMEBUFFER_DIM=0x11E`, `DRAWARRAYS=0x22E`,
+  `DRAWELEMENTS=0x22F`, `CMDBUF_SIZE0/1=0x238/0x239`, `ADDR0/1=0x23A/0x23B`,
+  `JUMP0/1=0x23C/0x23D`. Coinciden con nuestro `pica.rs`, así que el mapa de registros **no** es el
+  fallo (el finalize `0x10` sí era incorrecto y ya está corregido).
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
