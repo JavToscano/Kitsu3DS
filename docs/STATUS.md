@@ -375,14 +375,57 @@ Lo observado:
   Esto apoya la hipótesis de que Azahar, en modo 3D AB, renderiza el/los buffers de ojo que el LCD
   muestra, mientras nosotros nos quedamos en el camino 2D (transferencia de `0x1F08C800`).
 
-Siguiente paso propuesto: entender y reproducir el camino del framebuffer 3D (A/B e intercalado).
-Según 3dbrew, el LCD superior escanea el framebuffer físico `0x18300000` directamente y el GSP fija
-A/B desde la framebuffer info; nuestra GPU escribe en `0x18256A00`/`0x18070800` y el GSP pinta el
-scanout con una display-transfer desde otra fuente. Hay que averiguar qué escribe
-`0x18300000`/`0x1F300000` en Azahar: si es un dibujo de GPU al framebuffer A (y nuestro Pica
-debería apuntar ahí) o una composición/transferencia 3D que no implementamos. Revisar en 3dbrew los
-flags de interlazado (bits 5-4 del formato, init `0x80340`) y la semántica de A/B, y comparar en
-Azahar los registros/framebuffer con `KITSUNE_DUMP_TARGET`/capturas.
+- **Azahar en la escena real: el origen de la transferencia sigue vacío (2026-11-30).** Relancé
+  Azahar y lo llevé hasta la escena de Birch (confirmada por captura: "Welcome to the world of
+  POKéMON!"). En ese instante, la *framebuffer info* superior es `idx0 left=right=0x1F300000,
+  stride 0x2D0, fmt RGB8, interlace 2 (AB)`; `0x1F08C800` (origen de la transferencia) tiene **3
+  colores** (negro/teal, `#ff000000`/`#ff008080`), **igual que en nuestro emulador**; `0x1F256A00`
+  contiene Birch (21 556 colores, 2 927 verdes), **igual que el nuestro**; y el scanout `0x1F300000`
+  sí tiene la escena compuesta (2 758 colores, Birch visible). **Conclusión:** Azahar no escribe la
+  escena en `0x1F08C800`; su pantalla superior la compone *su propio renderizador* directamente en el
+  framebuffer `0x1F300000`. Es decir, nuestra ejecución de memoria es fiel a los comandos del juego
+  (la transferencia lee un origen vacío); la diferencia es el camino renderizador→framebuffer, no un
+  comando que nos falte. Comparar buffers contra Azahar para este punto es engañoso.
+- **Slider 3D + LED publicados (2026-11-30).** Añadí `KITSUNE_3D_SLIDER`/`KITSUNE_3D_LED` (kernel
+  escribe la página compartida `+0x80`/`+0x84`). Con `1.0` y LED, la captura de la escena muestra
+  **solo la UI sobre negro** (diálogo), sin bosque ni Birch: el modo 3D por sí solo no arregla Birch.
+  Instrumentación añadida: `KITSUNE_XFER` (traza cada display-transfer/texture-copy `src`/`dst`).
+  Toda la ejecución emite solo las 4 transferencias conocidas (`0x1F08C800→0x1F346600/0x1F300000`,
+  `0x1F0A0800→0x1F038400/0x1F000000`); ninguna lee `0x18256A00` ni escribe el framebuffer desde la
+  escena. `KITSUNE_3D_SLIDER/LED` queda como mejora de fidelidad pendiente (PTM debería poblarlos).
+
+Siguiente paso propuesto: reproducir el camino renderizador→framebuffer. Ya está claro que el juego
+**no** compone la escena en el origen de la transferencia (`0x1F08C800`), ni en Azahar ni en nosotros:
+el scanout `0x1F300000` (= físico `0x18300000`) es lo que muestra la escena, y en Azahar lo llena su
+renderizador. Con la *framebuffer info* superior apuntando a `0x1F300000` en modo 3D AB, la línea a
+seguir es hacer que el Pica escriba la escena 3D en `0x1F300000` (el framebuffer que escanea el LCD)
+cuando esa sea la descripción activa, en vez de quedarse en `0x18256A00`. Es decir, modelar el
+framebuffer de salida del PICA según la framebuffer info (A/B e interlazado, bits 5-4 del formato,
+init `0x80340`) y no depender de la display-transfer del juego (que lee un origen vacío). Revisar en
+3dbrew la semántica de A/B y del framebuffer de salida, y validar con `--screens` + `KITSUNE_XFER`.
+
+- **Presentación del color buffer del Pica (2026-11-30, opción "a").** Implementado y **funciona**:
+  en `Gsp::execute` (comando GX 3), `Gsp::presentation_source` sustituye el origen de la
+  display-transfer **superior** por el color buffer que el Pica renderizó en el fotograma y que esa
+  transferencia no lee ya (su imagen 3D; p. ej. `0x1F256A00`), conservando tiling/formato/escala de la
+  transferencia del juego. Con esto **Birch aparece en la pantalla superior**. Estado: **aproximación,
+  no verificada en hardware**. La imagen 3D excede la pantalla y deja un borde de textura de prueba
+  arriba cuya altura **varía por escena** (~8 filas en el pasillo, ~103 en la diapositiva del
+  profesor), así que el recorte no puede ser fijo: el Pica registra el **rango de filas que recibió
+  fragmentos de color** (`Buffers::color_rows` → `RenderedColor::top/bottom`), **umbralado por
+  densidad** (≥25% de la franja, para ignorar dibujos dispersos) y la presentación empieza a leer en
+  la primera fila dibujada redondeada **hacia arriba** a tile. Resultado: escena limpia y centrada,
+  con recuadro negro y **sin banda**.
+- **Composición del 2D sobre el 3D (2026-11-30).** El buffer de UI que lee la transferencia es un
+  fondo negro opaco + el diálogo, no una capa con alfa, así que se compone por **chroma-key**: tras
+  pintar la imagen 3D en la LCD se repite la transferencia del juego con
+  `transfer::display_transfer_keyed`, que deja intactos los píxeles cuyo origen es casi negro
+  (≤8) y escribe el resto; así el recuadro del diálogo queda encima de la escena. Resultado
+  (captura `/tmp/b9-top.png`): **Birch (3D) con el diálogo "But everyone calls me the POKéMON
+  PROFESSOR." (2D)**, como en la referencia. Estado: **aproximación, no verificada en hardware**
+  (el texto negro del diálogo deja ver la escena a través; el recuadro negro superior de la escena
+  se mantiene). Detalle: se elige el buffer del tamaño de entrada que no solapa el origen y tenga
+  más fragmentos. Traza con `KITSUNE_PRESENT_DEBUG`.
 
 ## Otros problemas conocidos
 
@@ -415,6 +458,8 @@ rango del bosque), `KITSUNE_FOREST_WRITE` (escrituras DMA/fill/transfer/flush en
 (trazar escrituras a un registro PICA), `KITSUNE_GSP_TRACE` (comandos IPC de gsp::Gpu), `KITSUNE_GX_ALL` (todos los comandos GX), `KITSUNE_FORCE_TRANSFER_SRC=<de>:<a>` (redirige la display-transfer), `KITSUNE_FORCE_COLORBUF=<de>:<a>`
 (redirige el color buffer PICA), `KITSUNE_PICA_LIST=<hex>` (traza una lista),
 `KITSUNE_PICA_BREAK=reg:<hex>|draw:<hex>` (punto de ruptura con volcado de estado),
+`KITSUNE_PRESENT_DEBUG` (traza la sustitución del origen de la transferencia superior por la imagen
+del Pica, `Gsp::presentation_source`),
 `KITSUNE_RO_IMPORTS`.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC

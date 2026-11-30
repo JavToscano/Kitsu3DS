@@ -285,6 +285,15 @@ impl Kernel {
         put(0x40, &c.app_mem_alloc.to_le_bytes())?;
         put(0x44, &c.sys_mem_alloc.to_le_bytes())?;
         put(0x48, &c.base_mem_alloc.to_le_bytes())?;
+        // Debug aid: publish a 3D slider value (`KITSUNE_3D_SLIDER=0.0..=1.0`) and enabled LED
+        // (`KITSUNE_3D_LED`) into the shared page, which PTM would normally own.
+        if let Ok(value) = std::env::var("KITSUNE_3D_SLIDER") {
+            let slider: f32 = value.parse().unwrap_or(0.0);
+            mem.kernel_write(SHARED_PAGE + 0x80, &slider.to_le_bytes())?;
+        }
+        if std::env::var_os("KITSUNE_3D_LED").is_some() {
+            mem.kernel_write(SHARED_PAGE + 0x84, &[1])?;
+        }
         Ok(())
     }
 }

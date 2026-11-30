@@ -129,6 +129,20 @@ pub struct DisplayTransfer {
 /// bits 8..=10 input format, bits 12..=14 output format, bit 16 32x32 tiling (not supported),
 /// bits 24..=25 downscale (1 = 2x1, 2 = 2x2).
 pub fn display_transfer(mem: &mut AddressSpace, t: DisplayTransfer) -> Result<()> {
+    display_transfer_impl(mem, t, false)
+}
+
+/// Like [`display_transfer`], but output pixels whose source is near black are left untouched, so a
+/// mostly-black layer can be overlaid on existing destination content (a chroma key).
+pub fn display_transfer_keyed(mem: &mut AddressSpace, t: DisplayTransfer) -> Result<()> {
+    display_transfer_impl(mem, t, true)
+}
+
+fn display_transfer_impl(
+    mem: &mut AddressSpace,
+    t: DisplayTransfer,
+    key_black: bool,
+) -> Result<()> {
     forest_write(
         "display_transfer",
         t.dst,
@@ -185,7 +199,12 @@ pub fn display_transfer(mem: &mut AddressSpace, t: DisplayTransfer) -> Result<()
         Err(_) => t.src,
     };
     let src = mem.read_bytes(src_addr, in_w * in_h * ibpp)?;
-    let mut dst = vec![0u8; out_w * out_h * obpp];
+    let mut dst = if key_black {
+        mem.read_bytes(t.dst, out_w * out_h * obpp)
+            .unwrap_or_else(|_| vec![0u8; out_w * out_h * obpp])
+    } else {
+        vec![0u8; out_w * out_h * obpp]
+    };
     let fetch = |x: usize, y: usize| -> [u8; 4] {
         let at = if tiled_in {
             tiled_offset(x, y, in_w, ibpp)
@@ -211,6 +230,9 @@ pub fn display_transfer(mem: &mut AddressSpace, t: DisplayTransfer) -> Result<()
             }
             let n = (sx * sy) as u32;
             let px = acc.map(|a| (a / n) as u8);
+            if key_black && px[0] <= 8 && px[1] <= 8 && px[2] <= 8 {
+                continue;
+            }
             let oy = if f & 1 != 0 { out_h - 1 - y } else { y };
             let at = if tiled_out {
                 tiled_offset(x, oy, out_w, obpp)

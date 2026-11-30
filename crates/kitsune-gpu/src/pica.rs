@@ -78,6 +78,27 @@ struct Target {
     format: PixelFormat,
 }
 
+/// A colour buffer the GPU rendered into during the current frame (physical address).
+#[derive(Clone, Copy, Debug)]
+pub struct RenderedColor {
+    /// Physical address of the colour buffer.
+    pub addr: u32,
+    /// Buffer width in pixels.
+    pub width: usize,
+    /// Buffer height in pixels.
+    pub height: usize,
+    /// Pixel format.
+    pub format: PixelFormat,
+    /// Fragments drawn into it this frame.
+    pub fragments: u64,
+    /// When it was last touched (higher is later).
+    pub order: u64,
+    /// Inclusive row range that received colour fragments (0..height if unknown).
+    pub top: usize,
+    /// Inclusive last row that received colour fragments.
+    pub bottom: usize,
+}
+
 /// Where the depth buffer lives; its depth values are held by the render thread.
 #[derive(Clone)]
 struct DepthTarget {
@@ -99,6 +120,8 @@ struct Buffers {
     color_dirty: bool,
     depth_dirty: bool,
     fragments: u64,
+    /// Inclusive row range that received colour fragments, if any.
+    color_rows: Option<(usize, usize)>,
 }
 
 /// Rows per stripe; stripes are dealt to the workers round-robin so uneven coverage balances.
@@ -235,6 +258,7 @@ impl RenderPool {
             color_dirty: false,
             depth_dirty: false,
             fragments: 0,
+            color_rows: None,
         };
         let mut have_stripes = false;
         for stripes in results.iter().take(self.workers.len()) {
@@ -249,6 +273,18 @@ impl RenderPool {
                 b.fragments += st.fragments;
                 b.color_dirty |= st.color_dirty;
                 b.depth_dirty |= st.depth_dirty;
+                if st.color_dirty {
+                    let rows = st.pixels.len() / width;
+                    // Only rows the GPU actually covered (the scene's background), not sparse
+                    // stray draws that would otherwise stretch the range over a stale border.
+                    if st.fragments * 4 >= (rows * width) as u64 {
+                        let (lo, hi) = (st.first_row, st.first_row + rows.saturating_sub(1));
+                        b.color_rows = Some(match b.color_rows {
+                            Some((a, c)) => (a.min(lo), c.max(hi)),
+                            None => (lo, hi),
+                        });
+                    }
+                }
             }
         }
         have_stripes.then_some(b)
@@ -410,6 +446,10 @@ pub struct Pica {
     fixed: [[f32; 4]; 12],
     target: Option<Target>,
     depth: Option<DepthTarget>,
+    /// Colour buffers rendered into since the last [`Pica::begin_frame`].
+    frame_colors: Vec<RenderedColor>,
+    /// Monotonic counter for `RenderedColor::order`.
+    frame_order: u64,
     textures: HashMap<(u32, usize, usize, u32), Arc<Texture>>,
     worker: RenderPool,
     /// What has been done so far.
@@ -461,6 +501,8 @@ impl Pica {
             fixed: [[0.0, 0.0, 0.0, 1.0]; 12],
             target: None,
             depth: None,
+            frame_colors: Vec::new(),
+            frame_order: 0,
             textures: HashMap::new(),
             worker: RenderPool::spawn(),
             stats: Stats::default(),
@@ -606,7 +648,8 @@ impl Pica {
             return Ok(());
         };
         self.stats.fragments += b.fragments;
-        if let Some(t) = self.target.as_ref().filter(|_| b.color_dirty)
+        let target = self.target.clone().filter(|_| b.color_dirty);
+        if let Some(t) = target.as_ref()
             && let Some(base) = phys_to_virt(t.addr)
         {
             if std::env::var_os("KITSUNE_FOREST_WRITE").is_some()
@@ -634,6 +677,7 @@ impl Pica {
                 let _ = std::fs::write(path, &out);
             }
             mem.kernel_write(base, &out)?;
+            self.note_rendered_color(t, b.fragments, b.color_rows);
         }
         if let (Some(d), Some(depth)) = (self.depth.as_ref(), b.depth.as_ref())
             && b.depth_dirty
@@ -662,6 +706,57 @@ impl Pica {
             mem.kernel_write(base, &out)?;
         }
         Ok(())
+    }
+
+    fn note_rendered_color(
+        &mut self,
+        t: &Target,
+        fragments: u64,
+        color_rows: Option<(usize, usize)>,
+    ) {
+        self.frame_order += 1;
+        let order = self.frame_order;
+        let (top, bottom) = color_rows.unwrap_or((0, t.height.saturating_sub(1)));
+        if let Some(e) = self.frame_colors.iter_mut().find(|e| e.addr == t.addr) {
+            e.fragments = e.fragments.saturating_add(fragments);
+            e.width = t.width;
+            e.height = t.height;
+            e.format = t.format;
+            e.order = order;
+            e.top = e.top.min(top);
+            e.bottom = e.bottom.max(bottom);
+        } else {
+            self.frame_colors.push(RenderedColor {
+                addr: t.addr,
+                width: t.width,
+                height: t.height,
+                format: t.format,
+                fragments,
+                order,
+                top,
+                bottom,
+            });
+        }
+    }
+
+    /// Starts a new frame: forgets which colour buffers the previous frame rendered into.
+    pub fn begin_frame(&mut self) {
+        self.frame_colors.clear();
+        self.frame_order = 0;
+    }
+
+    /// The colour buffer that received the most fragments since [`Pica::begin_frame`]. This is the
+    /// GPU's main rendered image for the frame (the 3D scene, when there is one).
+    pub fn dominant_color(&self) -> Option<RenderedColor> {
+        self.frame_colors
+            .iter()
+            .copied()
+            .max_by_key(|c| (c.fragments, c.order))
+    }
+
+    /// The colour buffers the GPU rendered into since [`Pica::begin_frame`].
+    pub fn rendered_colors(&self) -> &[RenderedColor] {
+        &self.frame_colors
     }
 
     fn write_register(
