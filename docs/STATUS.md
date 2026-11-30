@@ -344,6 +344,13 @@ Lo observado:
   transferencia y el scanout son correctos; el problema es **qué buffer lee la transferencia**: el
   juego pasa `0x1F08C800`, pero la escena renderizada está en `0x1F256A00`. En Azahar el juego
   renderiza (o copia) la escena en `0x1F08C800`; en nuestro emulador no.
+- **Diferencia de modo 3D (2026-11-29).** La framebuffer info de Azahar tiene, en la pantalla
+  superior, `left=right=0x1F300000, stride 0x2D0, fmt RGB8, interlace 2 (AB)` —modo 3D activado—;
+  la nuestra tiene `right=0, interlace 0` (2D). El modo lo decide `3D_SLIDERSTATE`, un float en
+  `0x1FF81080` (página compartida + 0x80) que en nosotros está a 0. Poblar el slider a 1.0 cambia
+  el camino del juego (muchos más draws/listas) pero **no** hace que Birch llegue al scanout, y
+  nuestro GSP aún no decodifica el intercalado AB, así que se revirtió. Queda como mejora de
+  fidelidad pendiente (slider + intercalado AB).
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
