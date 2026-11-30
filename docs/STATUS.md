@@ -426,6 +426,13 @@ init `0x80340`) y no depender de la display-transfer del juego (que lee un orige
   (el texto negro del diálogo deja ver la escena a través; el recuadro negro superior de la escena
   se mantiene). Detalle: se elige el buffer del tamaño de entrada que no solapa el origen y tenga
   más fragmentos. Traza con `KITSUNE_PRESENT_DEBUG`.
+- **Intentos alternativos descartados (2026-11-30).** Se probó "clear del framebuffer en vez de
+  recorte" (limpiar a negro las filas del target fuera de la zona dibujada y presentar la escena en
+  su posición natural): la escena se desplaza a la derecha dejando un hueco negro grande (la pantalla
+  mapea columnas = filas del origen), peor que el recorte. Se revirtió; se mantiene el recorte por
+  bbox + chroma-key. Recorte centrado fijo también se descartó (el borde varía por escena). No hay
+  copia escena→pantalla en los comandos (ver arriba), así que no existe un "camino real" observable
+  que sustituya a estos heurísticos.
 
 ## Otros problemas conocidos
 
