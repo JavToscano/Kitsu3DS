@@ -165,7 +165,26 @@ pub fn display_transfer(mem: &mut AddressSpace, t: DisplayTransfer) -> Result<()
         ));
     }
     let (ibpp, obpp) = (in_fmt.bytes(), out_fmt.bytes());
-    let src = mem.read_bytes(t.src, in_w * in_h * ibpp)?;
+    let src_addr = match std::env::var("KITSUNE_FORCE_TRANSFER_SRC") {
+        Ok(spec) => {
+            let mut parts = spec.split(':');
+            let from = parts
+                .next()
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+            let to = parts
+                .next()
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+            match (from, to) {
+                (Some(f), Some(t2)) if f == t.src => {
+                    eprintln!("forced transfer src {:#x} -> {t2:#x}", t.src);
+                    t2
+                }
+                _ => t.src,
+            }
+        }
+        Err(_) => t.src,
+    };
+    let src = mem.read_bytes(src_addr, in_w * in_h * ibpp)?;
     let mut dst = vec![0u8; out_w * out_h * obpp];
     let fetch = |x: usize, y: usize| -> [u8; 4] {
         let at = if tiled_in {

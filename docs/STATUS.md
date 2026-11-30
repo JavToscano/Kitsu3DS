@@ -337,6 +337,13 @@ Lo observado:
   `0x1F08C800` **no** es un dibujo PICA en Azahar tampoco: debe venir de la propia display-transfer
   (quizá con conversión/mapeo de dirección distinto al nuestro) o de una fase/mapeo de VRAM que aún
   no reproducimos.
+- **Prueba de forzado (2026-11-29): el pipeline funciona.** Añadí
+  `KITSUNE_FORCE_TRANSFER_SRC=<origen>:<destino>` (redirige la display-transfer). Forzando
+  `0x1F08C800 -> 0x1F256A00` (el buffer donde está la escena) **aparece Birch** en la pantalla
+  superior: fondo gris con degradado amarillo, foco elíptico y sprite. Es decir, la GPU, la
+  transferencia y el scanout son correctos; el problema es **qué buffer lee la transferencia**: el
+  juego pasa `0x1F08C800`, pero la escena renderizada está en `0x1F256A00`. En Azahar el juego
+  renderiza (o copia) la escena en `0x1F08C800`; en nuestro emulador no.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
@@ -377,7 +384,7 @@ Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRAC
 (listas GX grandes y coincidencias por rango), `KITSUNE_TEX_SCAN` (texturas muestreadas en el
 rango del bosque), `KITSUNE_FOREST_WRITE` (escrituras DMA/fill/transfer/flush en la VRAM del bosque),
 `KITSUNE_DUMP_TARGET=<phys>:<archivo>` (volcado del render target al hacer flush), `KITSUNE_REG_TRACE=<reg>`
-(trazar escrituras a un registro PICA), `KITSUNE_GSP_TRACE` (comandos IPC de gsp::Gpu), `KITSUNE_GX_ALL` (todos los comandos GX),
+(trazar escrituras a un registro PICA), `KITSUNE_GSP_TRACE` (comandos IPC de gsp::Gpu), `KITSUNE_GX_ALL` (todos los comandos GX), `KITSUNE_FORCE_TRANSFER_SRC=<de>:<a>` (redirige la display-transfer),
 `KITSUNE_RO_IMPORTS`.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC
