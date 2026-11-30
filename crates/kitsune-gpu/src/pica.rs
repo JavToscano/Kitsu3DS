@@ -696,11 +696,11 @@ impl Pica {
             let to = parts
                 .next()
                 .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-            if let (Some(f), Some(t2)) = (from, to) {
-                if addr == f {
-                    eprintln!("forced colorbuf {addr:#x} -> {t2:#x}");
-                    addr = t2;
-                }
+            if let (Some(f), Some(t2)) = (from, to)
+                && addr == f
+            {
+                eprintln!("forced colorbuf {addr:#x} -> {t2:#x}");
+                addr = t2;
             }
         }
         let Some(base) = phys_to_virt(addr) else {
