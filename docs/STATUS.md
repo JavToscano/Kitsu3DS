@@ -272,17 +272,27 @@ Lo observado:
   negro en Azahar y aun así su scanout tiene el bosque, el bosque de Azahar llega al scanout por
   otra vía (render directo al framebuffer o intercalado 3D), no por esa transferencia; nuestra
   implementación no reproduce esa vía.
+- **Arquitectura de framebuffer (3dbrew GPU/External Registers, 2026-11-29).** El LCD superior
+  escanea directamente el *framebuffer* físico `0x18300000` (= virtual `0x1F300000`); los registros
+  `0x1EF00468/0x1EF0046C` (A, ojo izquierdo) y `0x1EF00494/0x1EF00498` (B, ojo derecho) valen por
+  defecto `0x18300000` y el GSP los actualiza desde la *framebuffer info* (SetBufferSwap). El
+  formato `0x1EF00470` (init `0x80340`) lleva en bits 5-4 el modo de intercalado (0=A sin
+  intercalar, 2=AB, etc.); en modo 3D el superior usa AB y alterna una scanline de A y otra de B. El
+  scanout se dibuja de izquierda a derecha (rotado). Es decir, la escena debe acabar en el
+  framebuffer físico `0x18300000`; nuestra GPU escribe en `0x18256A00`/`0x18070800` y el GSP pinta
+  `0x1F300000` con una display-transfer desde otra fuente, así que no reproducimos el camino del
+  framebuffer 3D (A/B e intercalado).
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: resolver cómo el bosque llega al scanout en Azahar si el origen de la
-transferencia (`0x1F08C800`) está negro. Hipótesis a comprobar: (a) la transferencia tiene flags de
-modo 3D/intercalado que en `transfer.rs` no aplicamos y el origen real es el target 3D `0x1F256A00`;
-o (b) la GPU dibuja directamente en el framebuffer de scanout (`0x1F300000`/`0x1F346600`) y nuestra
-GPU nunca lo hace. Revisar en 3dbrew ("GPU", "Display Transfer", "3D"/LCD) la semántica de los
-flags `0x1004` y del framebuffer 3D, y comprobar en Azahar si `0x1F300000` se escribe por dibujo o
-por transferencia. Con eso se corrige `gsp.rs`/`transfer.rs`/`pica.rs` y se valida con
-`KITSUNE_DUMP_TARGET` y capturas.
+Siguiente paso propuesto: entender y reproducir el camino del framebuffer 3D (A/B e intercalado).
+Según 3dbrew, el LCD superior escanea el framebuffer físico `0x18300000` directamente y el GSP fija
+A/B desde la framebuffer info; nuestra GPU escribe en `0x18256A00`/`0x18070800` y el GSP pinta el
+scanout con una display-transfer desde otra fuente. Hay que averiguar qué escribe
+`0x18300000`/`0x1F300000` en Azahar: si es un dibujo de GPU al framebuffer A (y nuestro Pica
+debería apuntar ahí) o una composición/transferencia 3D que no implementamos. Revisar en 3dbrew los
+flags de interlazado (bits 5-4 del formato, init `0x80340`) y la semántica de A/B, y comparar en
+Azahar los registros/framebuffer con `KITSUNE_DUMP_TARGET`/capturas.
 
 ## Otros problemas conocidos
 
