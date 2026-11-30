@@ -508,9 +508,8 @@ impl Pica {
             let consecutive = header >> 31 != 0;
             let mut reg = id;
             self.write_register(mem, reg, param, mask)?;
-            if reg == 0x10 {
-                break 'list;
-            }
+            // GPUREG_FINALIZE (0x10) is an action trigger (flush the pipeline), not a command
+            // list terminator: the list continues after it.
             for k in 0..extra {
                 if consecutive {
                     reg += 1;

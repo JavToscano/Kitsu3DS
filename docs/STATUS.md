@@ -307,6 +307,10 @@ Lo observado:
   `RegisterInterruptRelayQueue` y `SetLcdForceBlack`. No usa `SetBufferSwap`, `WriteHWRegs` ni
   `ImportDisplayCaptureInfo`, así que el GSP vía IPC **no** es la divergencia; el paso de composición
   que falta está en el flujo de comandos GX y en cómo lo ejecuta `kitsune-gpu`.
+- **Fix de corrección en PICA (2026-11-29).** Según 3dbrew, el registro `0x0010` es
+  `GPUREG_FINALIZE`, una acción (flush), **no** un terminador de lista. `run_list_at` cortaba la
+  lista al verlo; ya no lo hace, así que los comandos posteriores a un finalize se ejecutan. No
+  cambió el síntoma de Birch, pero es correcto y puede afectar listas con comandos tras el finalize.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
