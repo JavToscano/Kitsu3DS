@@ -236,17 +236,23 @@ Lo observado:
   ese rango es el write-back del render target `0x1F256A00` (256×512) cada fotograma. Aun así,
   `KITSUNE_TEX_SCAN` no ve que `texture()` muestree ninguna textura de ese rango, así que nuestros
   dibujos de escena no usan esas texturas subidas.
+- **Parseo de la lista de escena (2026-11-29).** Parseé la lista de Azahar (`0x164da900`, 2764
+  words) con el mismo formato que `run_list_at`. Las 4 coincidencias en el rango físico del bosque
+  resultan ser escrituras a los registros `0x50` y `0x2CC` con valores tipo dato (`0x03020100`,
+  `0x03025c19`), no direcciones de textura. Las texturas que sí muestrea esa lista están en FCRAM
+  (`reg 0x85 → phys 0x212C8A00`, etc.), y el color buffer que configura es `0x18070800`
+  (coincide con nuestro target de dibujo). La lista **no** referencia la VRAM del bosque.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: leer la **cola de comandos GX** en `0x10002800` (base compartida común) en
-Azahar y en nosotros durante la escena, recoger las direcciones/tamaños de `ProcessCommandList`
-(`0x01`) y comparar esas listas (mismas direcciones de invitado) buscando referencias a texturas
-físicas `0x18100000..0x1826FFFF` (bosque). Si Azahar referencia el bosque y nosotros no, la
-divergencia está en la lista que construye la CPU (o en cómo la leemos); si ambos la referencian,
-el fallo está en la interpretación de la GPU. El comando `0x05` ya está descartado (es
-FlushCacheRegions). Nota operativa: tras muchas ejecuciones el Azahar local dejó de arrancar el ROM
-(log vacío); conviene reiniciarlo/reiniciar su config antes de la próxima captura.
+Siguiente paso propuesto: comparar un **fotograma completo sincronizado** en la misma línea de
+diálogo. Como la lista de escena de Azahar no referencia la VRAM del bosque y su color buffer es
+`0x18070800`, el siguiente punto es ver cómo ese target llega al scanout `0x1F300000`: verificar si
+en Azahar el display-transfer lee de `0x1F070800` (o de dónde) y si nuestro render target
+`0x1F070800` contiene la escena antes de la transferencia. Comparar en ambos el buffer
+`0x1F070800` justo antes del render/transfer de un fotograma (con la misma línea de diálogo) dirá si
+el contenido se dibuja y lo que falla es la composición/transferencia, o si no se dibuja. Nota
+operativa: hay que reiniciar Azahar (a veces deja de arrancar el ROM) antes de la captura.
 
 ## Otros problemas conocidos
 
