@@ -302,6 +302,11 @@ Lo observado:
   sí es consistente: en nuestro emulador `0x1F08C800` **solo** recibe el fill `0xFF` y nunca una
   composición, mientras que en Azahar sí aparece el contenido de la escena; el paso de composición
   hacia ese origen sigue sin localizarse.
+- **Qué comandos GSP usa el juego (2026-11-29).** Con `KITSUNE_GSP_TRACE`, en toda la ejecución solo
+  llama a `TriggerCmdReqQueue` (81 380), `FlushDataCache` (4 178), `AcquireRight`,
+  `RegisterInterruptRelayQueue` y `SetLcdForceBlack`. No usa `SetBufferSwap`, `WriteHWRegs` ni
+  `ImportDisplayCaptureInfo`, así que el GSP vía IPC **no** es la divergencia; el paso de composición
+  que falta está en el flujo de comandos GX y en cómo lo ejecuta `kitsune-gpu`.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
@@ -342,7 +347,8 @@ Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRAC
 (listas GX grandes y coincidencias por rango), `KITSUNE_TEX_SCAN` (texturas muestreadas en el
 rango del bosque), `KITSUNE_FOREST_WRITE` (escrituras DMA/fill/transfer/flush en la VRAM del bosque),
 `KITSUNE_DUMP_TARGET=<phys>:<archivo>` (volcado del render target al hacer flush), `KITSUNE_REG_TRACE=<reg>`
-(trazar escrituras a un registro PICA), `KITSUNE_RO_IMPORTS`.
+(trazar escrituras a un registro PICA), `KITSUNE_GSP_TRACE` (comandos IPC de gsp::Gpu),
+`KITSUNE_RO_IMPORTS`.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC
 (`scripting/AzaharRPC.py`, UDP 45987) para leer memoria, enviar entradas y capturar pantalla. Se

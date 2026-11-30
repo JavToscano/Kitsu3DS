@@ -437,6 +437,12 @@ impl HleService for Gsp {
         ctx: &mut ServiceContext<'_>,
     ) -> Result<IpcResponse> {
         let ok = ResultCode::SUCCESS;
+        if std::env::var_os("KITSUNE_GSP_TRACE").is_some() {
+            eprintln!(
+                "gsp cmd {:#07x} normal {:x?} translate {:x?}",
+                request.command_id, request.normal, request.translate
+            );
+        }
         Ok(match request.command_id {
             // RegisterInterruptRelayQueue(flags) + event handle -> client index, shared memory handle.
             cmd::REGISTER_INTERRUPT_RELAY_QUEUE
