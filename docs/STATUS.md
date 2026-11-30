@@ -348,11 +348,10 @@ Lo observado:
   superior, `left=right=0x1F300000, stride 0x2D0, fmt RGB8, interlace 2 (AB)` —modo 3D activado—;
   la nuestra tiene `right=0, interlace 0` (2D). El modo lo decide `3D_SLIDERSTATE`, un float en
   `0x1FF81080` (página compartida + 0x80) que en nosotros está a 0. Poblar el slider a 1.0 cambia
-  el camino del juego (muchos más draws/listas) pero **no** hace que Birch llegue al scanout; y con
-  el slider a 1.0 la framebuffer info sigue en `interlace 0, right 0`, así que el juego no activa
-  3D solo con eso (depende de otro ajuste del sistema o del `SetBufferSwap`, que no implementamos).
-  Nuestro GSP tampoco decodifica el intercalado AB. Se revirtió; queda como mejora de fidelidad
-  pendiente.
+  el camino del juego (muchos más draws/listas) pero **no** hace que Birch llegue al scanout. Con el
+  slider a 1.0 y volcado en el fotograma 6500, `0x1F08C800` sigue con solo 3 colores (negro/teal):
+  el juego tampoco renderiza la escena ahí en modo 3D. Se revirtió. Es una mejora de fidelidad
+  pendiente (slider + intercalado AB), pero no la causa del fallo de Birch.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
