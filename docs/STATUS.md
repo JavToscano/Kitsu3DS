@@ -362,6 +362,13 @@ Lo observado:
   render target sino la **composición** de la escena en el framebuffer de la transferencia, que
   sigue sin existir. El forzado de la transferencia sí mostraba Birch, confirmando el pipeline.
 
+- **Depurador de PICA (2026-11-29).** `KITSUNE_PICA_LIST=<hex>` traza cada comando (índice,
+  registro, valor, máscara, extra, consecutivo) de una lista concreta; `KITSUNE_PICA_BREAK=reg:<hex>`
+  o `draw:<hex fisico>` vuelca el estado (lista/índice, target, dims, color, profundidad, formatos)
+  en la escritura de un registro o antes de un draw a ese target. Con él se ve que la lista de
+  escena `0x1651b470` escribe `0x11C` (profundidad) = `0x18419800` (el buffer "blanco" es el depth)
+  y dibuja por `0x22E`, pero no cambia el color (hereda `0x18256A00`). Añadido con test.
+
 Siguiente paso propuesto: entender y reproducir el camino del framebuffer 3D (A/B e intercalado).
 Según 3dbrew, el LCD superior escanea el framebuffer físico `0x18300000` directamente y el GSP fija
 A/B desde la framebuffer info; nuestra GPU escribe en `0x18256A00`/`0x18070800` y el GSP pinta el
@@ -400,7 +407,8 @@ Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRAC
 rango del bosque), `KITSUNE_FOREST_WRITE` (escrituras DMA/fill/transfer/flush en la VRAM del bosque),
 `KITSUNE_DUMP_TARGET=<phys>:<archivo>` (volcado del render target al hacer flush), `KITSUNE_REG_TRACE=<reg>`
 (trazar escrituras a un registro PICA), `KITSUNE_GSP_TRACE` (comandos IPC de gsp::Gpu), `KITSUNE_GX_ALL` (todos los comandos GX), `KITSUNE_FORCE_TRANSFER_SRC=<de>:<a>` (redirige la display-transfer), `KITSUNE_FORCE_COLORBUF=<de>:<a>`
-(redirige el color buffer PICA),
+(redirige el color buffer PICA), `KITSUNE_PICA_LIST=<hex>` (traza una lista),
+`KITSUNE_PICA_BREAK=reg:<hex>|draw:<hex>` (punto de ruptura con volcado de estado),
 `KITSUNE_RO_IMPORTS`.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC

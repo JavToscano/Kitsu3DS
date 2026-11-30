@@ -380,6 +380,26 @@ impl ShaderUnit {
     }
 }
 
+/// A PICA breakpoint requested through `KITSUNE_PICA_BREAK` (a debugging aid).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DebugBreak {
+    /// Stop (dump state) when this register is written.
+    Reg(u32),
+    /// Dump state before a draw whose colour target is at this physical address.
+    Draw(u32),
+}
+
+/// Parses `KITSUNE_PICA_BREAK`, either `reg:<hex>` or `draw:<hex physical target>`.
+fn parse_pica_break(spec: &str) -> Option<DebugBreak> {
+    let (kind, value) = spec.split_once(':')?;
+    let value = u32::from_str_radix(value.trim_start_matches("0x"), 16).ok()?;
+    match kind {
+        "reg" => Some(DebugBreak::Reg(value)),
+        "draw" => Some(DebugBreak::Draw(value)),
+        _ => None,
+    }
+}
+
 /// The GPU state machine.
 pub struct Pica {
     regs: Box<[u32; REG_COUNT]>,
@@ -403,6 +423,14 @@ pub struct Pica {
     /// Colour targets already reported by `KITSUNE_DRAW_TARGETS`.
     reported_targets: HashSet<u32>,
     jump_depth: u32,
+    /// Active breakpoint (debugging aid).
+    debug_break: Option<DebugBreak>,
+    /// Command list address to trace verbosely (debugging aid).
+    debug_list: Option<u32>,
+    /// Address of the command list currently executing.
+    list_addr: u32,
+    /// Index of the command word currently executing.
+    list_index: usize,
 }
 
 impl std::fmt::Debug for Pica {
@@ -441,7 +469,32 @@ impl Pica {
             reg_hits: HashMap::new(),
             reported_targets: HashSet::new(),
             jump_depth: 0,
+            debug_break: std::env::var("KITSUNE_PICA_BREAK")
+                .ok()
+                .and_then(|s| parse_pica_break(&s)),
+            debug_list: std::env::var("KITSUNE_PICA_LIST")
+                .ok()
+                .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()),
+            list_addr: 0,
+            list_index: 0,
         }
+    }
+
+    /// Dumps the PICA state at a breakpoint (a debugging aid).
+    fn debug_dump(&self, why: &str) {
+        let target = self.target.as_ref().map_or("none".to_string(), |t| {
+            format!("{:#010x} {}x{} {:?}", t.addr, t.width, t.height, t.format)
+        });
+        eprintln!(
+            "pica break {why}: list {:#010x} index {} target {target} dims {:x} colour {:#x} depth {:#x} fmt {:#x}/{:#x}",
+            self.list_addr,
+            self.list_index,
+            self.regs[0x11E],
+            self.regs[0x11D],
+            self.regs[0x11C],
+            self.regs[0x116],
+            self.regs[0x117],
+        );
     }
 
     fn note_hits(&mut self) {
@@ -492,9 +545,11 @@ impl Pica {
     }
 
     fn run_list_at(&mut self, mem: &mut AddressSpace, addr: u32, size: u32) -> Result<()> {
+        self.list_addr = addr;
         if self.trace && self.stats.lists.is_multiple_of(500) {
             self.note_hits();
         }
+        let trace_list = self.debug_list == Some(addr);
         let words = mem.read_bytes(addr, (size & !7) as usize)?;
         let word =
             |i: usize| u32::from_le_bytes(words[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
@@ -506,6 +561,12 @@ impl Pica {
             let mask = (header >> 16) & 0xF;
             let extra = ((header >> 20) & 0xFF) as usize;
             let consecutive = header >> 31 != 0;
+            self.list_index = i;
+            if trace_list {
+                eprintln!(
+                    "pica list {addr:#010x} [{i}] reg {id:#06x} = {param:#010x} mask {mask:#x} extra {extra} cons {consecutive}"
+                );
+            }
             let mut reg = id;
             self.write_register(mem, reg, param, mask)?;
             // GPUREG_FINALIZE (0x10) is an action trigger (flush the pipeline), not a command
@@ -619,6 +680,9 @@ impl Pica {
             }
         }
         self.regs[id] = v;
+        if self.debug_break == Some(DebugBreak::Reg(id as u32)) {
+            self.debug_dump("reg");
+        }
         if let Ok(spec) = std::env::var("KITSUNE_REG_TRACE")
             && u32::from_str_radix(spec.trim_start_matches("0x"), 16).ok() == Some(id as u32)
         {
@@ -855,6 +919,11 @@ impl Pica {
             return Ok(());
         }
         self.load_depth(mem);
+        if let Some(addr) = self.target.as_ref().map(|t| t.addr)
+            && self.debug_break == Some(DebugBreak::Draw(addr))
+        {
+            self.debug_dump("draw");
+        }
         if std::env::var_os("KITSUNE_DRAW_TARGETS").is_some()
             && let Some(t) = &self.target
         {
@@ -2072,5 +2141,21 @@ mod bench {
                 ns / frags as f64
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pica_break_spec_parses() {
+        assert_eq!(parse_pica_break("reg:0x11d"), Some(DebugBreak::Reg(0x11d)));
+        assert_eq!(
+            parse_pica_break("draw:18256a00"),
+            Some(DebugBreak::Draw(0x1825_6a00))
+        );
+        assert_eq!(parse_pica_break("nonsense"), None);
+        assert_eq!(parse_pica_break("reg:zz"), None);
     }
 }
