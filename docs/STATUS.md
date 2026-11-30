@@ -369,6 +369,13 @@ Lo observado:
   escena `0x1651b470` escribe `0x11C` (profundidad) = `0x18419800` (el buffer "blanco" es el depth)
   y dibuja por `0x22E`, pero no cambia el color (hereda `0x18256A00`). Añadido con test.
 
+- **Lista de escena localizada (2026-11-29).** Con `KITSUNE_PICA_BREAK=reg:11d`, la lista
+  `0x164b8090` (y su gemela `0x164963e0`) en el índice 12 fija color `0x18256A00`, profundidad
+  `0x18419800` y dims 256×512. En toda la ejecución **ninguna** lista fija el color a `0x1F08C800`
+  (el origen de la transferencia): a lo sumo `0x18070800`, `0x180FD000`, `0x184A0000` y `0x18256A00`.
+  Esto apoya la hipótesis de que Azahar, en modo 3D AB, renderiza el/los buffers de ojo que el LCD
+  muestra, mientras nosotros nos quedamos en el camino 2D (transferencia de `0x1F08C800`).
+
 Siguiente paso propuesto: entender y reproducir el camino del framebuffer 3D (A/B e intercalado).
 Según 3dbrew, el LCD superior escanea el framebuffer físico `0x18300000` directamente y el GSP fija
 A/B desde la framebuffer info; nuestra GPU escribe en `0x18256A00`/`0x18070800` y el GSP pinta el
