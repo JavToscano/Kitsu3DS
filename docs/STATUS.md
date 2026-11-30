@@ -256,16 +256,23 @@ Lo observado:
   (256×512→240×400), no `0x18256A00`, y `KITSUNE_TEX_SCAN` confirma que la GPU nunca muestrea
   `0x18256A00` como textura. Falta el paso que compone/transfiere el target 3D al framebuffer
   superior.
+- **Comparación GX con Azahar (2026-11-29).** Leí la cola GX de Azahar en la escena: emite los
+  **mismos** comandos que nosotros: fill `0x1F070800..0x1F0F0800` = `0xFF`, fill
+  `0x1F419800..0x1F499800` = `0xFFFFFFFF`, y display-transfer `0x1F08C800→0x1F300000`
+  (256×512→240×400) y `0x1F0A0800→0x1F000000`. Como la transferencia de la pantalla superior lee
+  `0x1F08C800` en ambos, la diferencia está en **qué buffer contiene a Birch y cómo llega a
+  `0x1F300000`**: en Azahar Birch acaba en el scanout; en nosotros se queda en el target 3D
+  `0x18256A00` y el scanout solo recibe la UI.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: encontrar el paso que lleva el target 3D `0x18256A00` al framebuffer
-superior. Comparar en Azahar y en nosotros los comandos GX de transferencia/copia de la escena
-(leer la cola `0x10002800` en Azahar y ver `0x03`/`0x04`; en nosotros ya están en el log). Si
-Azahar transfiere/copia desde `0x18256A00` y nosotros desde `0x1F08C800`, el fallo es la selección
-de buffer (doble buffer/framebuffer) o los argumentos de la transferencia. Si ambos usan
-`0x1F08C800`, falta la composición GPU que muestrea `0x18256A00`. Nota operativa: reiniciar Azahar
-si deja de arrancar el ROM.
+Siguiente paso propuesto: aclarar con documentación pública (3dbrew: "GPU Framebuffer", "Display
+Transfer", "3D") el papel de cada buffer —target 3D `0x18256A00`, framebuffers `0x1F08C800`/
+`0x1F0A0800` y scanout `0x1F300000`/`0x1F000000`— para entender cómo el contenido 3D llega a la
+pantalla. En Azahar los comandos GX son idénticos a los nuestros, así que el fallo es de
+semántica/arquitectura en nuestra implementación (qué buffer es el framebuffer final y cómo se
+compone), no de comandos que el juego no envíe. Con ese mapa, corregir `gsp.rs`/`pica.rs`
+(scanout/composición) y verificar con `KITSUNE_DUMP_TARGET` y capturas.
 
 ## Otros problemas conocidos
 
