@@ -322,6 +322,13 @@ Lo observado:
   varias `ProcessCommandList`, y display-transfers `0x1F08C800→0x1F346600` y
   `0x1F0A0800→0x1F038400`. **Ningún** comando escribe/componer `0x18256A00` (Birch) en
   `0x1F08C800`: el paso de composición no está en la secuencia que ejecutamos.
+- **La secuencia GX de Azahar es idéntica a la nuestra (2026-11-29).** Sondeando su cola
+  `0x10002800` durante ~3 s en la escena, los comandos no-lista de Azahar son exactamente los
+  mismos: fill `0x1F070800..=0xFF`, fill `0x1F0FD000..=0x808000FF`, y las cuatro display-transfers
+  `0x1F08C800→0x1F300000/0x1F346600` y `0x1F0A0800→0x1F000000/0x1F038400`. No hay DMA, texture-copy
+  ni transferencia de composición adicional. Es decir, **el flujo de comandos coincide**: la
+  diferencia está en cómo el mismo comando se ejecuta/interpreta en nuestra pipeline GPU (o en una
+  diferencia de fase/mapeo de VRAM), no en lo que el juego envía.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
