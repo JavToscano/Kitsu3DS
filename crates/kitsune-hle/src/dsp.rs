@@ -17,7 +17,7 @@ use kitsune_errors::Result;
 use kitsune_kernel::{
     HleService, IpcRequest, IpcResponse, Object, ResetType, ResultCode, ServiceContext,
 };
-use kitsune_memory::Perm;
+use kitsune_memory::{AddressSpace, Perm};
 
 mod cmd {
     pub const CONVERT_PROCESS_ADDRESS_FROM_DSP_DRAM: u16 = 0x000C;
@@ -40,13 +40,54 @@ mod cmd {
 pub const DSP_DRAM: u32 = 0x1FF4_0000;
 /// Size of the window we map (covers both 0x8000-byte shared areas).
 pub const DSP_DRAM_SIZE: u32 = 0x4_0000;
-/// DSP word address of the first shared area (process address 0x1FF50000).
-const AREA_A_WORD: u32 = (0x1FF5_0000 - DSP_DRAM) / 2;
-/// Sizes reserved for the 15 structures, in the order of the pipe answer (3dbrew's list).
-const STRUCTURE_SIZES: [u32; 15] = [
-    0x40, 0x1400, 0x200, 0x400, 0x400, 0x40, 0x300, 0x3C00, 0x100, 0x100, 0x100, 0x100, 0x100,
-    0x100, 0x100,
+/// The two DSP shared-memory regions (double buffered), as process addresses.
+const REGION0: u32 = 0x1FF5_0000;
+const REGION1: u32 = 0x1FF7_0000;
+/// Byte offset of the `DspStatus` structure inside a region (DSP word 0x8400).
+const DSP_STATUS_OFFSET: u32 = 0x800;
+/// Byte offset of the frame counter (the last `u16` of a region, DSP word 0xBFFF).
+const FRAME_COUNTER_OFFSET: u32 = 0x7FFE;
+/// DSP word addresses of the 15 shared structures, in the order the audio pipe returns them.
+/// Layout follows the public DSP shared-memory format (frame counter first, then the source
+/// configuration/status, coefficients, configuration, status, samples, ...).
+const STRUCT_ADDRS: [u16; 15] = [
+    0xBFFF, // frame counter
+    0x9E92, // source configurations
+    0x8680, // source statuses
+    0xA792, // ADPCM coefficients
+    0x9430, // DSP configuration
+    0x8400, // DSP status
+    0x8540, // final mix samples
+    0x9492, // intermediate mix samples
+    0x8710, // compressor table
+    0x8410, // DSP debug info
+    0xA912, // surround-related
+    0xAA12, // surround-related
+    0xAAD2, // surround-related
+    0xAC52, // surround-related
+    0xAC5C, // surround-related
 ];
+
+/// Reads the little-endian `u16` frame counter at `addr`, or 0 if it is not mapped.
+fn read_counter(mem: &AddressSpace, addr: u32) -> u16 {
+    mem.read_bytes(addr, 2)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .map(u16::from_le_bytes)
+        .unwrap_or(0)
+}
+
+/// Which shared-memory region (0 or 1) holds the newest data: the one with the higher frame
+/// counter, with the wraparound cases handled the way the DSP firmware does.
+fn current_region(c0: u16, c1: u16) -> u8 {
+    if c0 == 0xFFFF && c1 != 0xFFFE {
+        return 1;
+    }
+    if c1 == 0xFFFF && c0 != 0xFFFE {
+        return 0;
+    }
+    u8::from(c0 <= c1)
+}
 
 /// The audio DSP service.
 #[derive(Debug, Default)]
@@ -85,12 +126,10 @@ impl Dsp {
         if ctx.mem.query(DSP_DRAM).2.is_none() {
             ctx.mem.map_zeroed(DSP_DRAM, DSP_DRAM_SIZE, Perm::RW)?;
         }
-        let mut address = AREA_A_WORD;
         let queue = self.pipes.entry(2).or_default();
-        queue.extend((STRUCTURE_SIZES.len() as u16).to_le_bytes());
-        for size in STRUCTURE_SIZES {
-            queue.extend((address as u16).to_le_bytes());
-            address += size / 2;
+        queue.extend((STRUCT_ADDRS.len() as u16).to_le_bytes());
+        for &address in &STRUCT_ADDRS {
+            queue.extend(address.to_le_bytes());
         }
         let events: Vec<u32> = self
             .interrupt_events
@@ -117,11 +156,32 @@ impl HleService for Dsp {
         self.next_frame
     }
 
-    /// One audio frame has elapsed: the firmware raises the pipe-2 interrupt every frame. No audio
-    /// is mixed.
+    /// One audio frame has elapsed: the firmware raises the pipe-2 interrupt every frame. The
+    /// shared-memory DSP status is kept healthy so the sound library's sync keeps moving; no audio
+    /// is actually mixed.
     fn poll(&mut self, now: u64, ctx: &mut ServiceContext<'_>) -> Result<()> {
         self.frames += 1;
         self.next_frame = Some(now + TICKS_PER_AUDIO_FRAME);
+        if ctx.mem.query(DSP_DRAM).2.is_none() {
+            ctx.mem.map_zeroed(DSP_DRAM, DSP_DRAM_SIZE, Perm::RW)?;
+        }
+        // The region with the higher frame counter is the one the application is reading; the DSP
+        // writes its output into the other. Refresh that region's status (no dropped frames) and
+        // advance its frame counter so the sound library sees the audio clock move on.
+        let (c0, c1) = (
+            read_counter(ctx.mem, REGION0 + FRAME_COUNTER_OFFSET),
+            read_counter(ctx.mem, REGION1 + FRAME_COUNTER_OFFSET),
+        );
+        let write_region = if current_region(c0, c1) == 0 {
+            REGION1
+        } else {
+            REGION0
+        };
+        ctx.mem
+            .kernel_write(write_region + DSP_STATUS_OFFSET, &[0u8; 32])?;
+        let next = read_counter(ctx.mem, write_region + FRAME_COUNTER_OFFSET).wrapping_add(1);
+        ctx.mem
+            .kernel_write(write_region + FRAME_COUNTER_OFFSET, &next.to_le_bytes())?;
         let events: Vec<u32> = self
             .interrupt_events
             .iter()
@@ -318,8 +378,8 @@ mod tests {
         bed.call(&mut dsp, 0x0010_00C0, &[2, 0, 0x78002]);
         let first = bed.mem.read_u16(0x0031_0000).unwrap();
         let second = bed.mem.read_u16(0x0031_0002).unwrap();
-        assert_eq!(u32::from(first), AREA_A_WORD);
-        assert_eq!(u32::from(second), AREA_A_WORD + 0x20);
+        assert_eq!(u32::from(first), u32::from(STRUCT_ADDRS[0]));
+        assert_eq!(u32::from(second), u32::from(STRUCT_ADDRS[1]));
         assert!(bed.mem.query(DSP_DRAM + u32::from(first) * 2).2.is_some());
     }
 
