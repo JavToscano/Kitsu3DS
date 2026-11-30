@@ -263,16 +263,26 @@ Lo observado:
   `0x1F08C800` en ambos, la diferencia está en **qué buffer contiene a Birch y cómo llega a
   `0x1F300000`**: en Azahar Birch acaba en el scanout; en nosotros se queda en el target 3D
   `0x18256A00` y el scanout solo recibe la UI.
+- **Comparación de buffers con Azahar (2026-11-29).** Leí en Azahar los mismos buffers que en
+  nosotros en la escena: `0x1F256A00` (target 3D) contiene Birch, **idéntico** al nuestro
+  (~18 600 colores, ~2 600 verdes); `0x1F08C800` (origen de la transferencia superior) es **todo
+  negro** en ambos; el scanout `0x1F300000` en Azahar tiene el bosque (38 248 colores) y en nosotros
+  la UI. Las cuatro transferencias son `0x1F08C800→0x1F300000/0x1F346600` (superior) y
+  `0x1F0A0800→0x1F000000/0x1F038400` (inferior), doble buffer. Como el origen `0x1F08C800` está
+  negro en Azahar y aun así su scanout tiene el bosque, el bosque de Azahar llega al scanout por
+  otra vía (render directo al framebuffer o intercalado 3D), no por esa transferencia; nuestra
+  implementación no reproduce esa vía.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: aclarar con documentación pública (3dbrew: "GPU Framebuffer", "Display
-Transfer", "3D") el papel de cada buffer —target 3D `0x18256A00`, framebuffers `0x1F08C800`/
-`0x1F0A0800` y scanout `0x1F300000`/`0x1F000000`— para entender cómo el contenido 3D llega a la
-pantalla. En Azahar los comandos GX son idénticos a los nuestros, así que el fallo es de
-semántica/arquitectura en nuestra implementación (qué buffer es el framebuffer final y cómo se
-compone), no de comandos que el juego no envíe. Con ese mapa, corregir `gsp.rs`/`pica.rs`
-(scanout/composición) y verificar con `KITSUNE_DUMP_TARGET` y capturas.
+Siguiente paso propuesto: resolver cómo el bosque llega al scanout en Azahar si el origen de la
+transferencia (`0x1F08C800`) está negro. Hipótesis a comprobar: (a) la transferencia tiene flags de
+modo 3D/intercalado que en `transfer.rs` no aplicamos y el origen real es el target 3D `0x1F256A00`;
+o (b) la GPU dibuja directamente en el framebuffer de scanout (`0x1F300000`/`0x1F346600`) y nuestra
+GPU nunca lo hace. Revisar en 3dbrew ("GPU", "Display Transfer", "3D"/LCD) la semántica de los
+flags `0x1004` y del framebuffer 3D, y comprobar en Azahar si `0x1F300000` se escribe por dibujo o
+por transferencia. Con eso se corrige `gsp.rs`/`transfer.rs`/`pica.rs` y se valida con
+`KITSUNE_DUMP_TARGET` y capturas.
 
 ## Otros problemas conocidos
 
