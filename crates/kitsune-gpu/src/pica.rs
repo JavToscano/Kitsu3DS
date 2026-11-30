@@ -620,6 +620,11 @@ impl Pica {
             }
         }
         self.regs[id] = v;
+        if let Ok(spec) = std::env::var("KITSUNE_REG_TRACE")
+            && u32::from_str_radix(spec.trim_start_matches("0x"), 16).ok() == Some(id as u32)
+        {
+            eprintln!("reg {id:#05x} = {v:#010x} (value {value:#x} mask {mask:#x})");
+        }
         if self.trace && matches!(id, 0x23C | 0x23D | 0x22F | 0x231 | 0x22E) {
             self.stats.skipped += 0;
             *self.reg_hits.entry(id as u32).or_default() += 1;

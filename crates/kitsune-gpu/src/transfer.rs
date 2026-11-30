@@ -14,7 +14,7 @@ fn unsupported(msg: &str) -> KitsuneError {
 /// Reports a write that lands in the intro's forest VRAM region (debugging aid).
 fn forest_write(kind: &str, dst: u32, detail: &str) {
     if std::env::var_os("KITSUNE_FOREST_WRITE").is_some()
-        && (0x1F10_0000..=0x1F27_0000).contains(&dst)
+        && (0x1F07_0000..=0x1F27_FFFF).contains(&dst)
     {
         eprintln!("forest write {kind} dst {dst:#010x} {detail}");
     }

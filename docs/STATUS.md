@@ -287,6 +287,14 @@ Lo observado:
   Es decir, el LCD escanea `0x1F300000` directamente y **no** hay intercalado A/B en este caso: la
   escena debe acabar dibujada en `0x1F300000` (físico `0x18300000`). Nuestra GPU nunca apunta a ese
   target (usa `0x18256A00`/`0x18070800`), así que no reproduce cómo el juego pinta el framebuffer.
+- **Qué targets usa PICA y dónde se pierde Birch (2026-11-29).** Con `KITSUNE_REG_TRACE=11d`, los
+  valores que el juego escribe en el color buffer son `0x0300E100` (`0x18070800`), `0x0301FA00`
+  (`0x180FD000`), `0x03094000` (`0x184A0000`) y `0x0304AD40` (`0x18256A00`). **Ninguno** es el
+  framebuffer superior `0x18300000` ni el origen de la transferencia `0x1808C800`. Además,
+  `KITSUNE_FOREST_WRITE` muestra que la región del origen de la transferencia se limpia con `0xFF`
+  y **nunca** recibe una composición; Birch se renderiza en `0x18256A00`. El paso que falta es la
+  composición de Birch dentro del origen de la display-transfer (`0x1F08C800`), que en Azahar sí
+  ocurre.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
@@ -326,7 +334,8 @@ Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRAC
 `KITSUNE_GSP_DEBUG` (memoria compartida del GSP y framebuffer de scanout), `KITSUNE_GX_SCAN`
 (listas GX grandes y coincidencias por rango), `KITSUNE_TEX_SCAN` (texturas muestreadas en el
 rango del bosque), `KITSUNE_FOREST_WRITE` (escrituras DMA/fill/transfer/flush en la VRAM del bosque),
-`KITSUNE_DUMP_TARGET=<phys>:<archivo>` (volcado del render target al hacer flush), `KITSUNE_RO_IMPORTS`.
+`KITSUNE_DUMP_TARGET=<phys>:<archivo>` (volcado del render target al hacer flush), `KITSUNE_REG_TRACE=<reg>`
+(trazar escrituras a un registro PICA), `KITSUNE_RO_IMPORTS`.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC
 (`scripting/AzaharRPC.py`, UDP 45987) para leer memoria, enviar entradas y capturar pantalla. Se
