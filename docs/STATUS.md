@@ -282,6 +282,11 @@ Lo observado:
   framebuffer físico `0x18300000`; nuestra GPU escribe en `0x18256A00`/`0x18070800` y el GSP pinta
   `0x1F300000` con una display-transfer desde otra fuente, así que no reproducimos el camino del
   framebuffer 3D (A/B e intercalado).
+- **Framebuffer info real (2026-11-29).** Con `KITSUNE_GSP_DEBUG` ampliado: la pantalla superior usa
+  `index 0, left 0x1F300000, right 0x0, stride 0x2D0, format RGB8, interlace 0` (modo A, sin 3D).
+  Es decir, el LCD escanea `0x1F300000` directamente y **no** hay intercalado A/B en este caso: la
+  escena debe acabar dibujada en `0x1F300000` (físico `0x18300000`). Nuestra GPU nunca apunta a ese
+  target (usa `0x18256A00`/`0x18070800`), así que no reproduce cómo el juego pinta el framebuffer.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 

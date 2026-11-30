@@ -165,18 +165,21 @@ impl Gsp {
         let header = shared + if bottom { 0x240 } else { 0x200 } + client as u32 * 0x80;
         let index = u32::from(ctx.mem.read_u8(header)?) & 1;
         let entry = header + 4 + index * 0x1C;
-        let (left, stride, format) = (
+        let fmt_word = ctx.mem.read_u32(entry + 16)?;
+        let (left, right, stride, format) = (
             ctx.mem.read_u32(entry + 4)?,
+            ctx.mem.read_u32(entry + 8)?,
             ctx.mem.read_u32(entry + 12)?,
-            ctx.mem.read_u32(entry + 16)? & 7,
+            fmt_word & 7,
         );
         if std::env::var_os("KITSUNE_GSP_DEBUG").is_some() {
             use std::sync::atomic::{AtomicBool, Ordering};
             static PRINTED: AtomicBool = AtomicBool::new(false);
             if !PRINTED.swap(true, Ordering::Relaxed) {
                 eprintln!(
-                    "gsp shared {shared:#x} {} left {left:#x} stride {stride:#x} format {format}",
-                    if bottom { "bottom" } else { "top" }
+                    "gsp shared {shared:#x} {} index {index} left {left:#x} right {right:#x} stride {stride:#x} format {format} interlace {}",
+                    if bottom { "bottom" } else { "top" },
+                    (fmt_word >> 4) & 3
                 );
             }
         }
