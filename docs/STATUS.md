@@ -295,6 +295,13 @@ Lo observado:
   y **nunca** recibe una composición; Birch se renderiza en `0x18256A00`. El paso que falta es la
   composición de Birch dentro del origen de la display-transfer (`0x1F08C800`), que en Azahar sí
   ocurre.
+- **Aviso de fase (2026-11-29).** Los buffers cambian dentro de un fotograma y leerlos en un instante
+  arbitrario da resultados inconsistentes: en una captura el origen `0x1F08C800` de Azahar parecía
+  negro y el scanout con bosque; en otra el origen tenía contenido verde (6 490 verdes) y el scanout
+  estaba a cero. Por tanto, hay que muestrear en fases equivalentes (idealmente en V-blank). Lo que
+  sí es consistente: en nuestro emulador `0x1F08C800` **solo** recibe el fill `0xFF` y nunca una
+  composición, mientras que en Azahar sí aparece el contenido de la escena; el paso de composición
+  hacia ese origen sigue sin localizarse.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
