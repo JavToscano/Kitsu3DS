@@ -549,6 +549,11 @@ impl Pica {
         if let Some(t) = self.target.as_ref().filter(|_| b.color_dirty)
             && let Some(base) = phys_to_virt(t.addr)
         {
+            if std::env::var_os("KITSUNE_FOREST_WRITE").is_some()
+                && (0x1F10_0000..=0x1F27_0000).contains(&base)
+            {
+                eprintln!("forest write flush {base:#010x} {}x{}", t.width, t.height);
+            }
             let bpp = t.format.bytes();
             let mut out = vec![0u8; t.width * t.height * bpp];
             let tiles_per_row = t.width / 8;

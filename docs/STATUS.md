@@ -230,6 +230,12 @@ Lo observado:
   cada `texture()` real, no registra **ninguna** textura en `0x18100000..0x1826FFFF`, aunque esos
   bytes de VRAM coinciden con Azahar. Queda por determinar si esa región es una textura subida, un
   render target o un asset, y quién la consume; el heurístico de listas no sirve para eso.
+- **Origen de la VRAM del bosque (2026-11-29).** Con `KITSUNE_FOREST_WRITE`, la región del bosque se
+  llena con **DMA** desde el heap lineal (`src 0x14xxxxxx → dst 0x1F1xxxxx`), es decir, son assets
+  subidos, no un render target; coincide con lo que tiene Azahar. La única escritura recurrente en
+  ese rango es el write-back del render target `0x1F256A00` (256×512) cada fotograma. Aun así,
+  `KITSUNE_TEX_SCAN` no ve que `texture()` muestree ninguna textura de ese rango, así que nuestros
+  dibujos de escena no usan esas texturas subidas.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
@@ -268,7 +274,8 @@ Variables de entorno: `KITSUNE_GPU_TRACE`, `KITSUNE_GPU_NOTES`, `KITSUNE_GX_TRAC
 `KITSUNE_LIST_TRACE`, `KITSUNE_LIST_DUMP=<dirección>`, `KITSUNE_NO_GPU`, `KITSUNE_FS_TRACE`,
 `KITSUNE_GSP_DEBUG` (memoria compartida del GSP y framebuffer de scanout), `KITSUNE_GX_SCAN`
 (listas GX grandes y coincidencias por rango), `KITSUNE_TEX_SCAN` (texturas muestreadas en el
-rango del bosque), `KITSUNE_RO_IMPORTS`.
+rango del bosque), `KITSUNE_FOREST_WRITE` (escrituras DMA/fill/transfer/flush en la VRAM del bosque),
+`KITSUNE_RO_IMPORTS`.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC
 (`scripting/AzaharRPC.py`, UDP 45987) para leer memoria, enviar entradas y capturar pantalla. Se

@@ -11,6 +11,15 @@ fn unsupported(msg: &str) -> KitsuneError {
     KitsuneError::new(ErrorKind::UnsupportedFormat, msg.to_string())
 }
 
+/// Reports a write that lands in the intro's forest VRAM region (debugging aid).
+fn forest_write(kind: &str, dst: u32, detail: &str) {
+    if std::env::var_os("KITSUNE_FOREST_WRITE").is_some()
+        && (0x1F10_0000..=0x1F27_0000).contains(&dst)
+    {
+        eprintln!("forest write {kind} dst {dst:#010x} {detail}");
+    }
+}
+
 /// Fills `[start, end)` with a repeating pattern. `control` is the fill unit's control register:
 /// bits 8..=9 select the width of the value (0 = 16 bits, 1 = 24 bits, 2 = 32 bits).
 pub fn memory_fill(
@@ -28,6 +37,7 @@ pub fn memory_fill(
     if end <= start {
         return Ok(());
     }
+    forest_write("fill", start, &format!("end {end:#010x} value {value:#x}"));
     let bytes = value.to_le_bytes();
     let len = (end - start) as usize;
     let mut data = vec![0u8; len];
@@ -40,6 +50,7 @@ pub fn memory_fill(
 
 /// Copies `size` bytes (a DMA request).
 pub fn dma(mem: &mut AddressSpace, src: u32, dst: u32, size: u32) -> Result<()> {
+    forest_write("dma", dst, &format!("src {src:#010x} size {size:#x}"));
     let data = mem.read_bytes(src, size as usize)?;
     mem.kernel_write(dst, &data)
 }
@@ -55,6 +66,11 @@ pub fn texture_copy(
     in_line: u32,
     out_line: u32,
 ) -> Result<()> {
+    forest_write(
+        "texture_copy",
+        dst,
+        &format!("src {src:#010x} size {size:#x}"),
+    );
     let (in_w, in_gap) = (
         ((in_line & 0xFFFF) * 2) as usize,
         ((in_line >> 16) * 2) as usize,
@@ -113,6 +129,14 @@ pub struct DisplayTransfer {
 /// bits 8..=10 input format, bits 12..=14 output format, bit 16 32x32 tiling (not supported),
 /// bits 24..=25 downscale (1 = 2x1, 2 = 2x2).
 pub fn display_transfer(mem: &mut AddressSpace, t: DisplayTransfer) -> Result<()> {
+    forest_write(
+        "display_transfer",
+        t.dst,
+        &format!(
+            "src {:#010x} in {:#x} out {:#x} flags {:#x}",
+            t.src, t.in_dim, t.out_dim, t.flags
+        ),
+    );
     let f = t.flags;
     let (in_w, in_h) = ((t.in_dim & 0xFFFF) as usize, (t.in_dim >> 16) as usize);
     let (out_w, out_h) = ((t.out_dim & 0xFFFF) as usize, (t.out_dim >> 16) as usize);
