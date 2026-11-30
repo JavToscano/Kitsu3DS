@@ -247,17 +247,25 @@ Lo observado:
   6500 tiene 452 colores (blancos/negros/marrones del diálogo y la UI) pero **ningún verde de
   bosque**. Es decir, no es un artefacto de timing ni de un clear posterior: nuestra GPU
   verdaderamente no dibuja el bosque, aunque la CPU y los recursos coinciden con la referencia.
+- **Hallazgo clave (2026-11-29): la GPU SÍ dibuja a Birch.** Con
+  `KITSUNE_DUMP_TARGET=18256a00:/tmp/tgt2.bin` volqué el otro render target al hacer flush y contiene
+  exactamente la escena esperada: fondo gris con degradado amarillo, foco elíptico y el sprite de
+  Birch (18 603 colores distintos, 2 694 verdes). Por tanto el render de la intro **funciona**; el
+  fallo está en la **composición/scanout**: ese target no llega a la pantalla superior.
+- La transferencia de pantalla superior (`0x03`) usa `src 0x1F08C800 → dst 0x1F300000`
+  (256×512→240×400), no `0x18256A00`, y `KITSUNE_TEX_SCAN` confirma que la GPU nunca muestrea
+  `0x18256A00` como textura. Falta el paso que compone/transfiere el target 3D al framebuffer
+  superior.
 - Los datos de la intro sí se leen del RomFS; faltan `frd:u` y `boss:U`, pero el juego
   continúa sin ellos.
 
-Siguiente paso propuesto: comparar un **fotograma completo sincronizado** en la misma línea de
-diálogo. Como la lista de escena de Azahar no referencia la VRAM del bosque y su color buffer es
-`0x18070800`, el siguiente punto es ver cómo ese target llega al scanout `0x1F300000`: verificar si
-en Azahar el display-transfer lee de `0x1F070800` (o de dónde) y si nuestro render target
-`0x1F070800` contiene la escena antes de la transferencia. Comparar en ambos el buffer
-`0x1F070800` justo antes del render/transfer de un fotograma (con la misma línea de diálogo) dirá si
-el contenido se dibuja y lo que falla es la composición/transferencia, o si no se dibuja. Nota
-operativa: hay que reiniciar Azahar (a veces deja de arrancar el ROM) antes de la captura.
+Siguiente paso propuesto: encontrar el paso que lleva el target 3D `0x18256A00` al framebuffer
+superior. Comparar en Azahar y en nosotros los comandos GX de transferencia/copia de la escena
+(leer la cola `0x10002800` en Azahar y ver `0x03`/`0x04`; en nosotros ya están en el log). Si
+Azahar transfiere/copia desde `0x18256A00` y nosotros desde `0x1F08C800`, el fallo es la selección
+de buffer (doble buffer/framebuffer) o los argumentos de la transferencia. Si ambos usan
+`0x1F08C800`, falta la composición GPU que muestrea `0x18256A00`. Nota operativa: reiniciar Azahar
+si deja de arrancar el ROM.
 
 ## Otros problemas conocidos
 
