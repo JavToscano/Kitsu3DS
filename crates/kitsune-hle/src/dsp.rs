@@ -68,12 +68,71 @@ const STRUCT_ADDRS: [u16; 15] = [
     0xAC5C, // surround-related
 ];
 
+const NUM_SOURCES: usize = 24;
+const SAMPLES_PER_FRAME: u32 = 160;
+/// Region-relative byte offset of a structure (DSP word address minus the 0x8000 region base, in
+/// words, times two).
+const SRC_CONFIG_OFFSET: u32 = 0x1D24; // (0x9E92 - 0x8000) * 2
+const SRC_STATUS_OFFSET: u32 = 0xD00; // (0x8680 - 0x8000) * 2
+const FINAL_MIX_OFFSET: u32 = 0xA80; // (0x8540 - 0x8000) * 2
+/// One `SourceConfiguration::Configuration` is 0xC0 bytes.
+const CFG_SIZE: u32 = 0xC0;
+// Field offsets within a source configuration.
+const CFG_BUFFERS_DIRTY: u32 = 74;
+const CFG_BUFFERS: u32 = 76;
+const CFG_ENABLE: u32 = 160;
+const CFG_SYNC: u32 = 162;
+const CFG_PLAY_POSITION: u32 = 164;
+const CFG_EMBED_LENGTH: u32 = 176;
+const CFG_EMBED_ID: u32 = 190;
+// Field offsets within a queued Buffer (20 bytes).
+const BUF_LENGTH: u32 = 4;
+const BUF_LOOP: u32 = 15;
+const BUF_ID: u32 = 16;
+const BUF_SIZE: u32 = 20;
+
+/// Per-source playback state the DSP firmware keeps across audio frames.
+#[derive(Clone, Debug, Default)]
+struct SourceState {
+    /// Samples into the current buffer.
+    pos: u32,
+    /// Length of the current buffer in samples (0 = none).
+    cur_len: u32,
+    /// Buffer id of the current buffer.
+    cur_id: u16,
+    /// Buffer id most recently finished.
+    last_id: u16,
+    playing: bool,
+    /// Set when `current_buffer_id` changed since the last status write.
+    dirty: bool,
+    /// Buffers the application queued but the DSP has not reached yet.
+    queue: VecDeque<(u16, u32, bool)>,
+}
+
 /// Reads the little-endian `u16` frame counter at `addr`, or 0 if it is not mapped.
 fn read_counter(mem: &AddressSpace, addr: u32) -> u16 {
     mem.read_bytes(addr, 2)
         .ok()
         .and_then(|b| b.try_into().ok())
         .map(u16::from_le_bytes)
+        .unwrap_or(0)
+}
+
+/// Little-endian `u16` at `addr`, or 0 if it is not mapped.
+fn rd_u16(mem: &AddressSpace, addr: u32) -> u16 {
+    mem.read_bytes(addr, 2)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .map(u16::from_le_bytes)
+        .unwrap_or(0)
+}
+
+/// Little-endian `u32` at `addr`, or 0 if it is not mapped.
+fn rd_u32(mem: &AddressSpace, addr: u32) -> u32 {
+    mem.read_bytes(addr, 4)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
         .unwrap_or(0)
 }
 
@@ -105,6 +164,8 @@ pub struct Dsp {
     next_frame: Option<u64>,
     /// Audio frames "processed" so far.
     pub frames: u64,
+    /// Per-source playback state (24 sources).
+    sources: Vec<SourceState>,
 }
 
 /// Virtual ticks per DSP audio frame: 160 samples at 32728 Hz on a 268.11 MHz clock.
@@ -145,6 +206,95 @@ impl Dsp {
         }
         Ok(())
     }
+
+    /// Advances the HLE audio model by one frame: enqueues newly-queued buffers, advances the
+    /// playing source positions, and writes each source's status. No samples are actually mixed.
+    fn audio_tick(&mut self, ctx: &mut ServiceContext<'_>, region: u32) -> Result<()> {
+        if self.sources.len() != NUM_SOURCES {
+            self.sources = vec![SourceState::default(); NUM_SOURCES];
+        }
+        for (i, s) in self.sources.iter_mut().enumerate() {
+            let cfg = region + SRC_CONFIG_OFFSET + i as u32 * CFG_SIZE;
+            let st = region + SRC_STATUS_OFFSET + i as u32 * 12;
+            let enabled = ctx
+                .mem
+                .read_bytes(cfg + CFG_ENABLE, 1)
+                .ok()
+                .and_then(|b| b.first().copied())
+                .unwrap_or(0)
+                != 0;
+            if !enabled {
+                s.playing = false;
+                ctx.mem.kernel_write(st, &[0u8; 12])?;
+                continue;
+            }
+            let dirty = rd_u16(ctx.mem, cfg + CFG_BUFFERS_DIRTY);
+            for b in 0..4u32 {
+                if dirty & (1 << b) != 0 {
+                    let bp = cfg + CFG_BUFFERS + b * BUF_SIZE;
+                    let len = rd_u32(ctx.mem, bp + BUF_LENGTH);
+                    let looping = ctx
+                        .mem
+                        .read_bytes(bp + BUF_LOOP, 1)
+                        .ok()
+                        .and_then(|v| v.first().copied())
+                        .unwrap_or(0)
+                        != 0;
+                    if len > 0 {
+                        let id = rd_u16(ctx.mem, bp + BUF_ID);
+                        s.queue.push_back((id, len, looping));
+                    }
+                }
+            }
+            if dirty != 0 {
+                ctx.mem
+                    .kernel_write(cfg + CFG_BUFFERS_DIRTY, &0u16.to_le_bytes())?;
+            }
+            if !s.playing {
+                if let Some((id, len, _)) = s.queue.pop_front() {
+                    s.cur_id = id;
+                    s.cur_len = len;
+                    s.pos = 0;
+                    s.playing = true;
+                } else {
+                    let embed = rd_u32(ctx.mem, cfg + CFG_EMBED_LENGTH);
+                    if embed > 0 {
+                        s.cur_id = rd_u16(ctx.mem, cfg + CFG_EMBED_ID);
+                        s.cur_len = embed;
+                        s.pos = rd_u32(ctx.mem, cfg + CFG_PLAY_POSITION);
+                        s.playing = true;
+                        ctx.mem
+                            .kernel_write(cfg + CFG_EMBED_LENGTH, &0u32.to_le_bytes())?;
+                    }
+                }
+            }
+            if s.playing && s.cur_len > 0 {
+                s.pos = s.pos.saturating_add(SAMPLES_PER_FRAME);
+                while s.playing && s.pos >= s.cur_len {
+                    s.pos -= s.cur_len;
+                    s.last_id = s.cur_id;
+                    s.dirty = true;
+                    if let Some((id, len, _)) = s.queue.pop_front() {
+                        s.cur_id = id;
+                        s.cur_len = len;
+                    } else {
+                        s.playing = false;
+                    }
+                }
+            }
+            let dsp_pos = s.pos.rotate_right(16); // u32_dsp storage is middle-endian
+            let mut buf = [0u8; 12];
+            buf[0] = 1; // is_enabled
+            buf[1] = u8::from(s.dirty);
+            buf[2..4].copy_from_slice(&rd_u16(ctx.mem, cfg + CFG_SYNC).to_le_bytes());
+            buf[4..8].copy_from_slice(&dsp_pos.to_le_bytes());
+            buf[8..10].copy_from_slice(&s.cur_id.to_le_bytes());
+            buf[10..12].copy_from_slice(&s.last_id.to_le_bytes());
+            s.dirty = false;
+            ctx.mem.kernel_write(st, &buf)?;
+        }
+        Ok(())
+    }
 }
 
 impl HleService for Dsp {
@@ -165,23 +315,25 @@ impl HleService for Dsp {
         if ctx.mem.query(DSP_DRAM).2.is_none() {
             ctx.mem.map_zeroed(DSP_DRAM, DSP_DRAM_SIZE, Perm::RW)?;
         }
-        // The region with the higher frame counter is the one the application is reading; the DSP
-        // writes its output into the other. Refresh that region's status (no dropped frames) and
-        // advance its frame counter so the sound library sees the audio clock move on.
+        // Process the region the application most recently filled (the higher frame counter),
+        // writing source statuses and the DSP status there so its sound library sees playback
+        // advance (no samples are actually mixed: the final mix is silence).
         let (c0, c1) = (
             read_counter(ctx.mem, REGION0 + FRAME_COUNTER_OFFSET),
             read_counter(ctx.mem, REGION1 + FRAME_COUNTER_OFFSET),
         );
-        let write_region = if current_region(c0, c1) == 0 {
-            REGION1
-        } else {
+        let region = if current_region(c0, c1) == 0 {
             REGION0
+        } else {
+            REGION1
         };
+        self.audio_tick(ctx, region)?;
         ctx.mem
-            .kernel_write(write_region + DSP_STATUS_OFFSET, &[0u8; 32])?;
-        let next = read_counter(ctx.mem, write_region + FRAME_COUNTER_OFFSET).wrapping_add(1);
-        ctx.mem
-            .kernel_write(write_region + FRAME_COUNTER_OFFSET, &next.to_le_bytes())?;
+            .kernel_write(region + DSP_STATUS_OFFSET, &[0u8; 32])?;
+        ctx.mem.kernel_write(
+            region + FINAL_MIX_OFFSET,
+            &vec![0u8; SAMPLES_PER_FRAME as usize * 4],
+        )?;
         let events: Vec<u32> = self
             .interrupt_events
             .iter()
