@@ -19,6 +19,37 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-01 (trabajo de esta sesión)
+
+- **Frontend de escritorio en tiempo real** (`cargo run --release -p kitsune-hle --example play
+  -- <dump> --shared-font <font>`): ventana, teclado y ratón→toque; permite jugar/probar en vivo en
+  el Mac en vez de corridas headless de minutos. Guarda `/tmp/kitsu-{top,bottom}.png` y
+  `/tmp/kitsu-state.txt` (frame, captures, contadores GPU, y cada hilo no terminado con lr/sp/pila y
+  los objetos en que espera) cada ~2 s. Dependencia `minifb` (solo dev), anotada en NOTICES.
+- **La intro se puede pasar y se alcanza el teclado del nombre.** La charla de Birch avanza
+  manteniendo A/B alternando (fast-forward); el teclado del nombre funciona (D-pad/toque escriben;
+  confirmar). El "no avanza" de la intro era sobre todo patrón de entrada, no lógica.
+- **Render 3D:** añadida **niebla lineal** (fog mode 1, fórmula de 3dbrew, con test). Siguen sin
+  implementar: iluminación por fragmento, niebla exponencial (LUT), proctex, stencil, LOD.
+- **Audio/DSP (HLE):** handshake de pipe-2 con el layout correcto de las 15 estructuras; modelo de
+  **estado de fuentes** (24) que enqueuea buffers, avanza `buffer_position`/`current_buffer_id`,
+  escribe `SourceStatus`, `DspStatus` y `FinalMix` (silencio) y señaliza el interrupt por frame de
+  audio. No decodifica muestras.
+- **Servicios:** registrados stubs `frd:u` y `boss:U` (responden éxito).
+- **Problema abierto actual (el bloqueante de "no avanza"):** tras confirmar el nombre, el juego
+  carga el mundo (`fs` termina en `CloseArchive`; el save lo formatea él mismo y está bien) y luego
+  **se bloquea en lógica**: todos los hilos persistentes esperan y ninguno está listo. Objetos
+  observados: semáforo 6 (hilo 2, prio 0x18), eventos 11/12/15 (hilo 3), evento 41 (hilo 4), evento
+  **Sticky 45** junto al sondeo del DSP (hilo 6, prio 0x24, `pc=0x18c6d8`), y árbitros (hilos 1 y 5).
+  Desensamblado: el `pc=0x10f748` común es el **wrapper de `svcWaitSynchronizationN` (SVC 0x24)**;
+  los `lr` 0x160xxx son un **dispatcher de espera** que llama a helpers de árbitro/evento. Los ~280
+  hilos "exited" salieron por el stub normal `0x131fdc`, es decir **ningún worker crasheó**.
+  Conclusión: **NO es una feature que falte** (se descartaron presentación, entrada, save/fs,
+  DSP/audio, 3D y frd/boss); es una **divergencia de emulación (CPU/FPU/timing)** que hace que la
+  lógica de hilos del juego espere en vez de señalizar. Los frames solo avanzan por VBlank (pantalla
+  congelada). Resolverlo requiere **RE comparativa contra Azahar** (localizar dónde diverge el estado
+  de CPU y por qué) — trabajo grande y abierto, no un arreglo rápido.
+
 ## Problema abierto principal: el profesor Birch no se dibuja
 
 En la introducción (tras Start, texto "Hi! Sorry to keep you waiting!") la pantalla superior
@@ -459,8 +490,13 @@ init `0x80340`) y no depender de la display-transfer del juego (que lee un orige
 
 ## Herramientas de depuración
 
-`boot` (en `crates/kitsune-hle/examples/boot.rs`): `--frames`, `--screens`, `--snap`,
-`--press`, `--touch`, `--trace-svcs`, `--profile`, `--cover desde:fotogramas:archivo`,
+`play` (en `crates/kitsune-hle/examples/play.rs`): frontend de escritorio en tiempo real (ventana,
+teclado y ratón→toque) para depurar interactivamente. Vuelca cada ~2 s `/tmp/kitsu-{top,bottom}.png`
+y `/tmp/kitsu-state.txt` (frame, captures, contadores GPU, y por hilo: `pc`/`lr`/`sp`/pila y objetos
+de espera); un presupuesto de ~120 M pasos por frame hace que un hilo en busy-wait pare pronto con
+`StepLimit` en vez de congelar.
+
+`boot` (en `crates/kitsune-hle/examples/boot.rs`): `--frames`, `--screens`, `--snap`,`--press`, `--touch`, `--trace-svcs`, `--profile`, `--cover desde:fotogramas:archivo`,
 `--watch` (`pc`/`lr`/`sp` exactos del acceso, fotograma, tick, pila, bytes y dirección de inicio
 de la escritura, sin single-stepping), `--watch-from`, `--watch-read`, `--trace-pc`,
 `--trace-pc-from` (registrado por el intérprete con `lr`, `sp` y 96 palabras de pila, sin cambiar la
