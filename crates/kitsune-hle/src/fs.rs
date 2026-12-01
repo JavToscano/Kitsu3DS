@@ -407,8 +407,6 @@ impl Fs {
             // ExtSaveData (6), shared ExtSaveData (7) and SystemSaveData (8): empty, already
             // formatted stores, one per archive id (the path selecting a particular save is
             // ignored).
-            // ExtSaveData (6), shared ExtSaveData (7) and SystemSaveData (8): created on demand,
-            // empty and formatted, so a title may open one without a prior GetFormatInfo.
             cmd::OPEN_ARCHIVE if n.len() == 3 && t.len() == 2 && matches!(n[0], 6..=8) => {
                 let store = self
                     .extra
@@ -544,10 +542,12 @@ impl Fs {
                 secure_value_reply(id, &self.secure, n[2])
             }
             cmd::CONTROL_SECURE_SAVE => result(ResultCode::SUCCESS),
-            // Media/cart probes: a virtual SD card that is present and writable, with a card in.
-            cmd::IS_SDMC_DETECTED | cmd::IS_SDMC_WRITABLE | cmd::CARD_SLOT_IS_INSERTED
-                if n.is_empty() =>
-            {
+            // No SD card in this environment (the game then skips SD/extdata instead of reading an
+            // empty archive as corrupt); a game card is inserted.
+            cmd::IS_SDMC_DETECTED | cmd::IS_SDMC_WRITABLE if n.is_empty() => {
+                Some(IpcResponse::new(id, &[ResultCode::SUCCESS.0, 0], &[]))
+            }
+            cmd::CARD_SLOT_IS_INSERTED if n.is_empty() => {
                 Some(IpcResponse::new(id, &[ResultCode::SUCCESS.0, 1], &[]))
             }
             cmd::GET_CARD_TYPE if n.is_empty() => {
