@@ -97,7 +97,9 @@ fn main() {
 
     let mut buffer = vec![0u32; WIDTH * HEIGHT];
     let mut frame: u64 = 0;
-    let step_budget: u64 = 4_000_000_000;
+    // A normal frame runs a few million interpreter steps. A guest busy-wait would blow through
+    // this budget, so returning `StepLimit` quickly and dumping the state shows which thread spins.
+    let step_budget: u64 = 120_000_000;
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
         // Host keyboard -> 3DS pad (held state, so holding A/B fast-forwards dialogue).
@@ -150,10 +152,12 @@ fn main() {
             Ok(RunOutcome::TickLimit) => {}
             Ok(outcome) => {
                 println!("emulation stopped: {outcome:?}");
+                dump_state(&frames_sink, &kernel, frame);
                 break;
             }
             Err(e) => {
                 println!("emulation error: {e}");
+                dump_state(&frames_sink, &kernel, frame);
                 break;
             }
         }
