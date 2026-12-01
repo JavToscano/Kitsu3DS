@@ -24,7 +24,7 @@ use kitsune_formats::ncsd::Ncsd;
 use kitsune_hle::RomImage;
 use kitsune_hle::gsp::{SharedFrames, TICKS_PER_FRAME};
 use kitsune_hle::hid::{InputScript, button};
-use kitsune_kernel::{Kernel, KernelConfig, RunOutcome, ThreadState};
+use kitsune_kernel::{Kernel, KernelConfig, RunOutcome, ThreadState, Wait};
 use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 /// Window width: the top screen is 400 wide.
@@ -174,13 +174,14 @@ fn main() {
         // Snapshot the current screens and thread states every ~2 s so a stuck state can be read
         // from /tmp without any input from the person in front of the window.
         if frame.is_multiple_of(120) {
-            dump_state(&frames_sink, &kernel);
+            dump_state(&frames_sink, &kernel, frame);
         }
     }
 }
 
 /// Writes the latest screens and the kernel's thread states to `/tmp/kitsu-*` (debugging aid).
-fn dump_state(frames_sink: &SharedFrames, kernel: &Kernel) {
+fn dump_state(frames_sink: &SharedFrames, kernel: &Kernel, frame: u64) {
+    let mut text = format!("frame {frame}\n");
     if let Ok(sink) = frames_sink.lock() {
         if let Some(top) = &sink.top {
             let png =
@@ -195,13 +196,30 @@ fn dump_state(frames_sink: &SharedFrames, kernel: &Kernel) {
             );
             let _ = std::fs::write("/tmp/kitsu-bottom.png", png);
         }
+        text.push_str(&format!("captures {}\n", sink.captures));
+        text.push_str(&format!(
+            "gpu lists {} draws {} fragments {}\n",
+            sink.gpu.lists, sink.gpu.draws, sink.gpu.fragments
+        ));
+        for note in sink.gpu_notes.iter().rev().take(8) {
+            text.push_str(&format!("note {note}\n"));
+        }
     }
-    let mut text = String::new();
     for t in &kernel.threads {
         let state = match &t.state {
             ThreadState::Ready => "ready".to_string(),
-            ThreadState::Exited => "exited".to_string(),
-            ThreadState::Waiting(w) => format!("{w:?}"),
+            ThreadState::Exited => continue,
+            ThreadState::Waiting(w) => match w {
+                Wait::Sync { objects, all, .. } => {
+                    let objs: Vec<String> = objects
+                        .iter()
+                        .map(|&id| format!("{id}:{:?}", kernel.handles.object(id)))
+                        .collect();
+                    format!("Sync all={all} [{}]", objs.join(", "))
+                }
+                Wait::Arbiter { addr, .. } => format!("Arbiter {addr:#010x}"),
+                other => format!("{other:?}"),
+            },
         };
         text.push_str(&format!(
             "thread {} prio {:#x} pc={:#010x} {} {state}\n",
