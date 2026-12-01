@@ -369,12 +369,9 @@ impl Fs {
             // ExtSaveData (6), shared ExtSaveData (7) and SystemSaveData (8): empty, already
             // formatted stores, one per archive id (the path selecting a particular save is
             // ignored).
-            cmd::OPEN_ARCHIVE
-                if n.len() == 3
-                    && t.len() == 2
-                    && matches!(n[0], 6..=8)
-                    && self.extra.contains_key(&n[0]) =>
-            {
+            // ExtSaveData (6), shared ExtSaveData (7) and SystemSaveData (8): created on demand,
+            // empty and formatted, so a title may open one without a prior GetFormatInfo.
+            cmd::OPEN_ARCHIVE if n.len() == 3 && t.len() == 2 && matches!(n[0], 6..=8) => {
                 let store = self
                     .extra
                     .entry(n[0])
