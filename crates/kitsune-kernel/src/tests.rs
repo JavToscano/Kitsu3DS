@@ -239,6 +239,22 @@ fn address_arbiter_waits_are_deadlocks_with_one_thread() {
 }
 
 #[test]
+fn timed_arbiter_reports_timeout_when_it_does_not_wait() {
+    let (mut k, mut cpu, mut mem) = setup();
+    call(&mut k, &mut cpu, &mut mem, 0x21, &[0]).unwrap();
+    let arb = cpu.regs[1];
+    mem.write_u32(0x0010_0000, 5).unwrap();
+    // WaitIfLessThanWithTimeout (3) with value 3: 5 is not less than 3, so it does not wait,
+    // but a timed arbitration still reports Timeout to its caller.
+    call(&mut k, &mut cpu, &mut mem, 0x22, &[arb, 0x0010_0000, 3, 3]).unwrap();
+    assert_eq!(cpu.regs[0], ResultCode::TIMEOUT.0);
+    assert_eq!(mem.read_u32(0x0010_0000).unwrap(), 5, "no decrement");
+    // The non-timed form reports success when it does not wait.
+    call(&mut k, &mut cpu, &mut mem, 0x22, &[arb, 0x0010_0000, 1, 3]).unwrap();
+    assert_eq!(cpu.regs[0], 0);
+}
+
+#[test]
 fn srv_register_client_and_unknown_service() {
     let (mut k, mut cpu, mut mem) = setup();
     mem.write_bytes(0x0010_0000, b"srv:\0").unwrap();

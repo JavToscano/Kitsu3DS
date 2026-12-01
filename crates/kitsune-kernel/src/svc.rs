@@ -372,7 +372,16 @@ impl Kernel {
         let (decrement, timed) = (kind == 2 || kind == 4, kind >= 3);
         let current = mem.read_u32(addr)? as i32;
         if current >= value {
-            set_result(cpu, ResultCode::SUCCESS);
+            // Not less than the value: do not wait. A timed arbitration still reports Timeout
+            // (the wait result becomes Success only if a Signal later wakes the thread).
+            set_result(
+                cpu,
+                if timed {
+                    ResultCode::TIMEOUT
+                } else {
+                    ResultCode::SUCCESS
+                },
+            );
             return Ok(SvcOutcome::Continue);
         }
         if decrement {

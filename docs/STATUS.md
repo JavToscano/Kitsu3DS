@@ -41,6 +41,13 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
   de medio/cartucho. Se reporta **sin SD** (`IsSdmcDetected/Writable=0`, cartucho insertado): al
   presentar una SD/extdata vacía el juego mostraba **"corrupted SD card"** al arrancar; con la SD
   ausente la omite. Los almacenes secure/rename del save del cartucho se mantienen.
+- **Sincronización del kernel auditada contra Azahar.** Se verificó que el ABI de registros de
+  `WaitSynchronization1` (`r0=handle, r2:r3=timeout`) y `WaitSynchronizationN` (`r0`/`r4`=timeout,
+  `r1`=handles, `r2`=count, `r3`=wait_all; el `out` se devuelve en `r1`) **ya coinciden**, y que el
+  mapeo de tipos del árbitro es **Signal=0 / esperas=1..4, decremento=2|4, timeout=3|4** (el enum
+  con Signal=4 es el de Switch, no el del kernel 3DS). Conclusión: el congelamiento **no** está en
+  el ABI de espera/señal. Corregida una divergencia de fidelidad: los árbitros **timed** ahora
+  devuelven `Timeout` aunque no lleguen a esperar (como Azahar); test añadido.
 - **Problema abierto actual (el bloqueante de "no avanza"):** tras confirmar el nombre, el juego
   carga el mundo (`fs` termina en `CloseArchive`; el save lo formatea él mismo y está bien) y luego
   **se bloquea en lógica**: todos los hilos persistentes esperan y ninguno está listo. Objetos
