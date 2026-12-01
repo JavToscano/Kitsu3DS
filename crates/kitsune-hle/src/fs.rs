@@ -69,6 +69,14 @@ mod cmd {
     pub const GET_FREE_BYTES: u16 = 0x0812;
     pub const GET_FORMAT_INFO: u16 = 0x0845;
     pub const CREATE_EXT_SAVE_DATA: u16 = 0x0851;
+    pub const GET_CARD_TYPE: u16 = 0x0813;
+    pub const IS_SDMC_DETECTED: u16 = 0x0817;
+    pub const IS_SDMC_WRITABLE: u16 = 0x0818;
+    pub const CARD_SLOT_IS_INSERTED: u16 = 0x0821;
+    pub const GET_SPECIAL_CONTENT_INDEX: u16 = 0x083A;
+    pub const DELETE_EXT_SAVE_DATA: u16 = 0x0852;
+    pub const CREATE_SYSTEM_SAVE_DATA: u16 = 0x0856;
+    pub const DELETE_SYSTEM_SAVE_DATA: u16 = 0x0857;
     pub const OPEN_DIRECTORY: u16 = 0x080B;
     pub const FORMAT_SAVE_DATA: u16 = 0x084C;
     pub const SET_SAVE_DATA_SECURE_VALUE_OLD: u16 = 0x0865;
@@ -536,6 +544,22 @@ impl Fs {
                 secure_value_reply(id, &self.secure, n[2])
             }
             cmd::CONTROL_SECURE_SAVE => result(ResultCode::SUCCESS),
+            // Media/cart probes: a virtual SD card that is present and writable, with a card in.
+            cmd::IS_SDMC_DETECTED | cmd::IS_SDMC_WRITABLE | cmd::CARD_SLOT_IS_INSERTED
+                if n.is_empty() =>
+            {
+                Some(IpcResponse::new(id, &[ResultCode::SUCCESS.0, 1], &[]))
+            }
+            cmd::GET_CARD_TYPE if n.is_empty() => {
+                Some(IpcResponse::new(id, &[ResultCode::SUCCESS.0, 0], &[]))
+            }
+            cmd::GET_SPECIAL_CONTENT_INDEX if n.len() == 4 => {
+                Some(IpcResponse::new(id, &[ResultCode::SUCCESS.0, 0], &[]))
+            }
+            cmd::DELETE_EXT_SAVE_DATA if n.len() == 4 => result(ResultCode::SUCCESS),
+            cmd::CREATE_SYSTEM_SAVE_DATA | cmd::DELETE_SYSTEM_SAVE_DATA => {
+                result(ResultCode::SUCCESS)
+            }
             // RenameFile / RenameDirectory(transaction, src handle, src type/size, dst handle,
             // dst type/size). Only renames within an archive (the save case).
             cmd::RENAME_FILE | cmd::RENAME_DIRECTORY if n.len() == 9 && t.len() == 4 => {
