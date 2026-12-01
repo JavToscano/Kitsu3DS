@@ -4,8 +4,9 @@
 //! The command-list format and the registers listed under "GPU/Internal Registers" on 3dbrew are
 //! implemented; fields on parts of that page that could not be read (framebuffer and geometry
 //! register bit layouts) follow commonly documented layouts and are checked by rendering, not
-//! against a reference. Not implemented yet: fragment lighting, fog, procedural textures, gas,
-//! shadows, stencil, the geometry shader, LOD selection (level 0 is always sampled).
+//! against a reference. Not implemented yet: fragment lighting, procedural textures, gas,
+//! shadows, stencil, the geometry shader, LOD selection (level 0 is always sampled). Linear fog
+//! (GPUREG_TEXENV_UPDATE_BUFFER fog mode 1) is implemented; exponential fog through the LUT is not.
 
 // Register and attribute handling indexes several parallel arrays by one component index.
 #![allow(clippy::needless_range_loop)]
@@ -1424,6 +1425,15 @@ impl Pica {
             tw: tw as i32,
             th: th as i32,
             units,
+            fog_mode: r[0xE0] & 7,
+            fog_zflip: r[0xE0] & (1 << 16) != 0,
+            fog_color: [
+                (r[0xE1] & 0xFF) as f32 / 255.0,
+                ((r[0xE1] >> 8) & 0xFF) as f32 / 255.0,
+                ((r[0xE1] >> 16) & 0xFF) as f32 / 255.0,
+            ],
+            fog_slope: (r[0xE2] as u16 as i16) as f32 / 2048.0,
+            fog_offset: (r[0xE3] as u16 as i16) as f32 / 2048.0,
         }
     }
 
@@ -1795,6 +1805,23 @@ struct DrawState {
     tw: i32,
     th: i32,
     units: [Option<(Arc<Texture>, Sampler)>; 3],
+    /// Fog mode (GPUREG_TEXENV_UPDATE_BUFFER bits 0..=2): 0 disabled, 1 linear.
+    fog_mode: u32,
+    /// Whether the fog depth is flipped (bit 16 of the same register).
+    fog_zflip: bool,
+    /// Linear fog RGB colour (GPUREG_FOG_COLOR), in 0..=1.
+    fog_color: [f32; 3],
+    /// Linear fog slope and offset (GPUREG_FOG_LINEAR_SLOPE/OFFSET, fixed1.4.11).
+    fog_slope: f32,
+    fog_offset: f32,
+}
+
+/// Linear fog factor: `clamp(slope * depth + offset, 0, 1)`, with the depth map output used as
+/// `1 - depth` when the Z flip bit is set (3dbrew, GPUREG_FOG_LINEAR_SLOPE).
+fn fog_factor(slope: f32, offset: f32, depth: f32, zflip: bool) -> f32 {
+    let depth = clamp01(depth);
+    let d = if zflip { 1.0 - depth } else { depth };
+    (slope * d + offset).clamp(0.0, 1.0)
 }
 
 /// Runs the fragment pipeline for pixel `(x, row)` of a band, with interpolated `attr`.
@@ -1829,7 +1856,14 @@ fn fragment(
         }
     };
     let tex = [sample(0), sample(1), sample(2), ZERO];
-    let color = texenv(st, primary, &tex);
+    let mut color = texenv(st, primary, &tex);
+    // Linear fog: RGB = f*color + (1-f)*fog_color, alpha unchanged (1 = clear, 0 = full fog).
+    if st.fog_mode == 1 {
+        let f = fog_factor(st.fog_slope, st.fog_offset, depth, st.fog_zflip);
+        for i in 0..3 {
+            color[i] = f * color[i] + (1.0 - f) * st.fog_color[i];
+        }
+    }
 
     // Alpha test.
     let a8 = (clamp01(color[3]) * 255.0 + 0.5) as u32;
@@ -2242,6 +2276,20 @@ mod bench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linear_fog_factor_is_clamped_and_respects_z_flip() {
+        // f = clamp(slope * depth + offset, 0, 1).
+        assert_eq!(fog_factor(1.0, 0.0, 0.5, false), 0.5);
+        assert_eq!(fog_factor(2.0, 0.0, 0.75, false), 1.0);
+        assert_eq!(fog_factor(2.0, -1.0, 0.0, false), 0.0);
+        // A Z flip uses 1 - depth.
+        assert!((fog_factor(1.0, 0.0, 0.25, true) - 0.75).abs() < 1e-6);
+        // fixed1.4.11 decoding: 0x0800 is 1.0, 0xFC00 is -0.5, 0xF000 is -2.0.
+        assert_eq!((0x0800u16 as i16) as f32 / 2048.0, 1.0);
+        assert_eq!((0xFC00u16 as i16) as f32 / 2048.0, -0.5);
+        assert_eq!((0xF000u16 as i16) as f32 / 2048.0, -2.0);
+    }
 
     #[test]
     fn pica_break_spec_parses() {
