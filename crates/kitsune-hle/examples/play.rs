@@ -24,7 +24,7 @@ use kitsune_formats::ncsd::Ncsd;
 use kitsune_hle::RomImage;
 use kitsune_hle::gsp::{SharedFrames, TICKS_PER_FRAME};
 use kitsune_hle::hid::{InputScript, button};
-use kitsune_kernel::{Kernel, KernelConfig, RunOutcome};
+use kitsune_kernel::{Kernel, KernelConfig, RunOutcome, ThreadState};
 use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 /// Window width: the top screen is 400 wide.
@@ -171,7 +171,47 @@ fn main() {
         if window.update_with_buffer(&buffer, WIDTH, HEIGHT).is_err() {
             break;
         }
+        // Snapshot the current screens and thread states every ~2 s so a stuck state can be read
+        // from /tmp without any input from the person in front of the window.
+        if frame.is_multiple_of(120) {
+            dump_state(&frames_sink, &kernel);
+        }
     }
+}
+
+/// Writes the latest screens and the kernel's thread states to `/tmp/kitsu-*` (debugging aid).
+fn dump_state(frames_sink: &SharedFrames, kernel: &Kernel) {
+    if let Ok(sink) = frames_sink.lock() {
+        if let Some(top) = &sink.top {
+            let png =
+                kitsune_formats::png::encode_rgba(top.width as u32, top.height as u32, &top.rgba);
+            let _ = std::fs::write("/tmp/kitsu-top.png", png);
+        }
+        if let Some(bottom) = &sink.bottom {
+            let png = kitsune_formats::png::encode_rgba(
+                bottom.width as u32,
+                bottom.height as u32,
+                &bottom.rgba,
+            );
+            let _ = std::fs::write("/tmp/kitsu-bottom.png", png);
+        }
+    }
+    let mut text = String::new();
+    for t in &kernel.threads {
+        let state = match &t.state {
+            ThreadState::Ready => "ready".to_string(),
+            ThreadState::Exited => "exited".to_string(),
+            ThreadState::Waiting(w) => format!("{w:?}"),
+        };
+        text.push_str(&format!(
+            "thread {} prio {:#x} pc={:#010x} {} {state}\n",
+            t.id,
+            t.priority,
+            t.cpu.regs[15],
+            if t.cpu.thumb { "thumb" } else { "arm" }
+        ));
+    }
+    let _ = std::fs::write("/tmp/kitsu-state.txt", text);
 }
 
 /// Copies an RGBA image into the top-left `(ox, oy)` of the window buffer.
