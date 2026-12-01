@@ -12,6 +12,26 @@ use kitsune_kernel::{HleService, IpcRequest, IpcResponse, ResultCode, ServiceCon
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Appends an `fs` command to `/tmp/kitsu-fs.log` when `KITSUNE_FS_TRACE` is set (debugging aid,
+/// written to a file so a frontend without a captured terminal can still be inspected).
+fn trace(request: &IpcRequest) {
+    if std::env::var_os("KITSUNE_FS_TRACE").is_none() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/kitsu-fs.log")
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            f,
+            "cmd {:#06x} n={:x?} t={:x?}",
+            request.command_id, request.normal, request.translate
+        );
+    }
+}
+
 mod cmd {
     pub const OPEN_FILE_DIRECTLY: u16 = 0x0803;
     pub const INITIALIZE_WITH_SDK_VERSION: u16 = 0x0861;
@@ -571,6 +591,7 @@ impl HleService for SaveDirectory {
         ctx: &mut ServiceContext<'_>,
     ) -> Result<IpcResponse> {
         let (n, t) = (&request.normal, &request.translate);
+        trace(request);
         Ok(match request.command_id {
             // Read(count) with a write-only mapped buffer -> entries read
             0x0801 if n.len() == 1 && t.len() == 2 => {
@@ -619,6 +640,7 @@ impl HleService for SaveFile {
         ctx: &mut ServiceContext<'_>,
     ) -> Result<IpcResponse> {
         let (n, t) = (&request.normal, &request.translate);
+        trace(request);
         let id = request.command_id;
         let mut save = self.storage.lock().map_err(poisoned)?;
         let code = |r: std::result::Result<(), ResultCode>| match r {
@@ -700,6 +722,7 @@ impl HleService for Fs {
         ctx: &mut ServiceContext<'_>,
     ) -> Result<IpcResponse> {
         if std::env::var_os("KITSUNE_FS_TRACE").is_some() {
+            trace(request);
             ctx.log(
                 Self::NAME,
                 format!(
