@@ -36,6 +36,11 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
   escribe `SourceStatus`, `DspStatus` y `FinalMix` (silencio) y señaliza el interrupt por frame de
   audio. No decodifica muestras.
 - **Servicios:** registrados stubs `frd:u` y `boss:U` (responden éxito).
+- **`fs` más completo:** secure values anti-editado (`0x0875/0x0876`, `0x0865/0x0866`,
+  `0x086E/0x086F`, `ControlSecureSave`), `RenameFile`/`RenameDirectory` (`0x0805/0x080A`) y sondas
+  de medio/cartucho. Se reporta **sin SD** (`IsSdmcDetected/Writable=0`, cartucho insertado): al
+  presentar una SD/extdata vacía el juego mostraba **"corrupted SD card"** al arrancar; con la SD
+  ausente la omite. Los almacenes secure/rename del save del cartucho se mantienen.
 - **Problema abierto actual (el bloqueante de "no avanza"):** tras confirmar el nombre, el juego
   carga el mundo (`fs` termina en `CloseArchive`; el save lo formatea él mismo y está bien) y luego
   **se bloquea en lógica**: todos los hilos persistentes esperan y ninguno está listo. Objetos
