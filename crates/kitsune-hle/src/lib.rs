@@ -17,6 +17,7 @@ pub mod ndm;
 pub mod ptm;
 pub mod ro;
 pub mod savedata;
+pub mod stub;
 
 pub use apt::Apt;
 pub use cfg::Cfg;
@@ -75,6 +76,8 @@ pub fn register_all_with_io(
     kernel.register_service(Box::new(Dsp::new()));
     kernel.register_service(Box::new(errf::ErrF));
     kernel.register_service(Box::new(Ro::new()));
+    kernel.register_service(Box::new(stub::Stub::new("frd:u")));
+    kernel.register_service(Box::new(stub::Stub::new("boss:U")));
 }
 
 /// Shared harness for service unit tests: a handle table, diagnostics, and an address space with
