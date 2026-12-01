@@ -152,12 +152,12 @@ fn main() {
             Ok(RunOutcome::TickLimit) => {}
             Ok(outcome) => {
                 println!("emulation stopped: {outcome:?}");
-                dump_state(&frames_sink, &kernel, frame);
+                dump_state(&frames_sink, &kernel, &memory, frame);
                 break;
             }
             Err(e) => {
                 println!("emulation error: {e}");
-                dump_state(&frames_sink, &kernel, frame);
+                dump_state(&frames_sink, &kernel, &memory, frame);
                 break;
             }
         }
@@ -178,13 +178,18 @@ fn main() {
         // Snapshot the current screens and thread states every ~2 s so a stuck state can be read
         // from /tmp without any input from the person in front of the window.
         if frame.is_multiple_of(120) {
-            dump_state(&frames_sink, &kernel, frame);
+            dump_state(&frames_sink, &kernel, &memory, frame);
         }
     }
 }
 
 /// Writes the latest screens and the kernel's thread states to `/tmp/kitsu-*` (debugging aid).
-fn dump_state(frames_sink: &SharedFrames, kernel: &Kernel, frame: u64) {
+fn dump_state(
+    frames_sink: &SharedFrames,
+    kernel: &Kernel,
+    memory: &kitsune_memory::AddressSpace,
+    frame: u64,
+) {
     let mut text = format!("frame {frame}\n");
     if let Ok(sink) = frames_sink.lock() {
         if let Some(top) = &sink.top {
@@ -225,11 +230,19 @@ fn dump_state(frames_sink: &SharedFrames, kernel: &Kernel, frame: u64) {
                 other => format!("{other:?}"),
             },
         };
+        let sp = t.cpu.regs[13];
+        let lr = t.cpu.regs[14];
+        let stack: Vec<u32> = (0..8)
+            .map(|i| kitsune_memory::Memory::read_u32(memory, sp.wrapping_add(i * 4)).unwrap_or(0))
+            .collect();
         text.push_str(&format!(
-            "thread {} prio {:#x} pc={:#010x} {} {state}\n",
+            "thread {} prio {:#x} pc={:#010x} lr={:#010x} sp={:#010x} stack={:x?} {} {state}\n",
             t.id,
             t.priority,
             t.cpu.regs[15],
+            lr,
+            sp,
+            stack,
             if t.cpu.thumb { "thumb" } else { "arm" }
         ));
     }
