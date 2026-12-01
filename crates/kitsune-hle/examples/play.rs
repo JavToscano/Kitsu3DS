@@ -1,0 +1,194 @@
+//! Real-time desktop frontend for development: opens a window, runs the kernel one 60 Hz frame at
+//! a time and feeds the HID service from the host keyboard and mouse.
+//!
+//! Usage: `play <dump.3ds> [--shared-font <file>]`
+//!
+//! Controls:
+//!   Arrows        D-pad
+//!   Z / X / C / V A / B / X / Y
+//!   Enter         Start
+//!   Backspace     Select
+//!   Q / E         L / R
+//!   Left mouse    touch on the bottom screen (lower half of the window)
+//!   Escape        quit
+
+#[path = "../../kitsune-arm/tests/common/mod.rs"]
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use common::{Process, STACK_TOP, load_process};
+use kitsune_formats::SeekSource;
+use kitsune_formats::ncch::Ncch;
+use kitsune_formats::ncsd::Ncsd;
+use kitsune_hle::RomImage;
+use kitsune_hle::gsp::{SharedFrames, TICKS_PER_FRAME};
+use kitsune_hle::hid::{InputScript, button};
+use kitsune_kernel::{Kernel, KernelConfig, RunOutcome};
+use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
+
+/// Window width: the top screen is 400 wide.
+const WIDTH: usize = 400;
+/// Window height: the two 240-pixel screens stacked.
+const HEIGHT: usize = 480;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let path = args
+        .get(1)
+        .expect("usage: play <dump.3ds> [--shared-font <file>]");
+
+    let Process {
+        name,
+        entry,
+        mut memory,
+        system_mode,
+        priority,
+        ..
+    } = load_process(std::path::Path::new(path));
+
+    let source = Arc::new(SeekSource::new(std::fs::File::open(path).unwrap()).unwrap());
+    let ncsd = Ncsd::parse(&*source).unwrap();
+    let ncch = Ncch::parse(&*source, ncsd.partition(0).unwrap().offset).unwrap();
+    let romfs = ncch.romfs(&*source).unwrap();
+    let rom = Some(RomImage::new(
+        source.clone(),
+        romfs.level3_offset,
+        romfs.level3_size,
+    ));
+
+    let shared_font = args
+        .iter()
+        .position(|a| a == "--shared-font")
+        .and_then(|i| args.get(i + 1))
+        .map(|p| std::fs::read(p).expect("cannot read the shared font file"));
+
+    let mut kernel = Kernel::new(KernelConfig::old3ds(system_mode).expect("system mode"));
+    let frames_sink: SharedFrames = SharedFrames::default();
+    let input = Arc::new(Mutex::new(InputScript::default()));
+    kitsune_hle::register_all_with_io(
+        &mut kernel,
+        rom,
+        shared_font,
+        Some(frames_sink.clone()),
+        Some(input.clone()),
+    );
+    kernel.install(&mut memory).unwrap();
+    kernel
+        .create_main_thread(&mut memory, entry, STACK_TOP, priority)
+        .unwrap();
+
+    println!("{name}, main thread priority {priority:#x}");
+    println!("Arrows=DPad  Z/X/C/V=A/B/X/Y  Enter=Start  Backspace=Select  Q/E=L/R");
+    println!("Left mouse on the lower half = touch the bottom screen. Escape quits.");
+
+    let mut window = Window::new(
+        "Kitsu3DS (dev)",
+        WIDTH,
+        HEIGHT,
+        WindowOptions {
+            scale: Scale::X2,
+            resize: false,
+            ..WindowOptions::default()
+        },
+    )
+    .expect("cannot open a window");
+    window.set_target_fps(60);
+
+    let mut buffer = vec![0u32; WIDTH * HEIGHT];
+    let mut frame: u64 = 0;
+    let step_budget: u64 = 4_000_000_000;
+
+    while window.is_open() && !window.is_key_down(Key::Escape) {
+        // Host keyboard -> 3DS pad (held state, so holding A/B fast-forwards dialogue).
+        let k = |key| window.is_key_down(key);
+        let mut pad = 0u32;
+        pad |= (k(Key::Up) as u32) * button::UP;
+        pad |= (k(Key::Down) as u32) * button::DOWN;
+        pad |= (k(Key::Left) as u32) * button::LEFT;
+        pad |= (k(Key::Right) as u32) * button::RIGHT;
+        pad |= (k(Key::Z) as u32) * button::A;
+        pad |= (k(Key::X) as u32) * button::B;
+        pad |= (k(Key::C) as u32) * button::X;
+        pad |= (k(Key::V) as u32) * button::Y;
+        pad |= (k(Key::Enter) as u32) * button::START;
+        pad |= (k(Key::Backspace) as u32) * button::SELECT;
+        pad |= (k(Key::Q) as u32) * button::L;
+        pad |= (k(Key::E) as u32) * button::R;
+
+        // Mouse on the lower half -> a touch on the 320x240 bottom screen. `get_mouse_pos`
+        // already returns buffer coordinates (it divides out the presentation scale).
+        let touch = window
+            .get_mouse_pos(MouseMode::Discard)
+            .and_then(|(mx, my)| {
+                let (mx, my) = (mx as i32, my as i32);
+                let bottom_top = 240;
+                if window.get_mouse_down(MouseButton::Left)
+                    && (bottom_top..HEIGHT as i32).contains(&my)
+                    && (0..320).contains(&mx)
+                {
+                    Some((mx as u16, (my - bottom_top) as u16))
+                } else {
+                    None
+                }
+            });
+
+        // Feed this frame's input, then run exactly one frame.
+        {
+            let mut script = input.lock().unwrap();
+            script.presses.clear();
+            script.touches.clear();
+            if pad != 0 {
+                script.presses.push((frame, 6, pad));
+            }
+            if let Some((x, y)) = touch {
+                script.touches.push((frame, 6, x, y));
+            }
+        }
+        kernel.tick_limit = Some((frame + 1) * TICKS_PER_FRAME);
+        match kernel.run(&mut memory, step_budget) {
+            Ok(RunOutcome::TickLimit) => {}
+            Ok(outcome) => {
+                println!("emulation stopped: {outcome:?}");
+                break;
+            }
+            Err(e) => {
+                println!("emulation error: {e}");
+                break;
+            }
+        }
+        frame += 1;
+
+        // Present the two screens (top above bottom).
+        if let Ok(sink) = frames_sink.lock() {
+            if let Some(top) = &sink.top {
+                blit(&mut buffer, top, 0, 0);
+            }
+            if let Some(bottom) = &sink.bottom {
+                blit(&mut buffer, bottom, 0, 240);
+            }
+        }
+        if window.update_with_buffer(&buffer, WIDTH, HEIGHT).is_err() {
+            break;
+        }
+    }
+}
+
+/// Copies an RGBA image into the top-left `(ox, oy)` of the window buffer.
+fn blit(buffer: &mut [u32], image: &kitsune_gpu::screen::Image, ox: usize, oy: usize) {
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let (wx, wy) = (ox + x, oy + y);
+            if wx >= WIDTH || wy >= HEIGHT {
+                continue;
+            }
+            let src = (y * image.width + x) * 4;
+            let (r, g, b) = (
+                image.rgba[src] as u32,
+                image.rgba[src + 1] as u32,
+                image.rgba[src + 2] as u32,
+            );
+            buffer[wy * WIDTH + wx] = (r << 16) | (g << 8) | b;
+        }
+    }
+}

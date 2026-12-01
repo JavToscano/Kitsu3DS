@@ -15,6 +15,7 @@ kitsune-memory = { path = "../kitsune-memory" }
 
 [dev-dependencies]
 kitsune-arm = { path = "../kitsune-arm" }
+minifb = "0.29.0"
 
 [lints]
 workspace = true

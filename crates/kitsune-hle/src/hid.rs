@@ -24,6 +24,8 @@ mod cmd {
 pub const SHARED_MEMORY_ADDRESS: u32 = 0x1000_0000;
 /// Size of the shared memory block (system versions 4.4 to 9.0).
 pub const SHARED_MEMORY_SIZE: usize = 0x2B0;
+/// Virtual ticks between pad samples: the HID module updates the pad ring at 234 Hz.
+pub const PAD_UPDATE_TICKS: u64 = 268_111_856 / 234;
 /// Offsets of the sections inside the shared block.
 pub mod layout {
     /// Pad (buttons and circle pad) section.
@@ -179,7 +181,7 @@ impl HleService for Hid {
     /// events. Only the pad section is maintained (touch, motion sensors and the circle pad stay
     /// zero).
     fn poll(&mut self, now: u64, ctx: &mut ServiceContext<'_>) -> Result<()> {
-        self.next_update = now + crate::gsp::TICKS_PER_FRAME;
+        self.next_update = now + PAD_UPDATE_TICKS;
         let Some(h) = self.handles else {
             return Ok(());
         };
@@ -232,6 +234,18 @@ impl HleService for Hid {
         entry[4..8].copy_from_slice(&valid.to_le_bytes());
         ctx.mem
             .kernel_write(t + 0x20 + self.touch_index * 8, &entry)?;
+        if std::env::var_os("KITSUNE_HID_TRACE").is_some() {
+            if let Some((x, y)) = touch {
+                eprintln!(
+                    "hid touch {x},{y} idx {} entry {:#x}",
+                    self.touch_index,
+                    t + 0x20 + self.touch_index * 8
+                );
+            }
+            if pressed != 0 {
+                eprintln!("hid pad {pad:#x} pressed {pressed:#x}");
+            }
+        }
         ctx.signal_event(h.events[0]);
         ctx.signal_event(h.events[1]);
         Ok(())
