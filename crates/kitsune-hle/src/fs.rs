@@ -32,6 +32,24 @@ fn trace(request: &IpcRequest) {
     }
 }
 
+/// Builds the reply of a save-data secure-value get: result, whether it exists, the gamecard
+/// override flag, and the 64-bit value.
+fn secure_value_reply(id: u16, map: &HashMap<u32, u64>, slot: u32) -> Option<IpcResponse> {
+    let value = map.get(&slot).copied().unwrap_or(0);
+    let exists = u32::from(map.contains_key(&slot));
+    Some(IpcResponse::new(
+        id,
+        &[
+            ResultCode::SUCCESS.0,
+            exists,
+            0,
+            value as u32,
+            (value >> 32) as u32,
+        ],
+        &[],
+    ))
+}
+
 mod cmd {
     pub const OPEN_FILE_DIRECTLY: u16 = 0x0803;
     pub const INITIALIZE_WITH_SDK_VERSION: u16 = 0x0861;
@@ -39,6 +57,8 @@ mod cmd {
     pub const GET_PRIORITY: u16 = 0x0863;
     pub const OPEN_FILE: u16 = 0x0802;
     pub const DELETE_FILE: u16 = 0x0804;
+    pub const RENAME_FILE: u16 = 0x0805;
+    pub const RENAME_DIRECTORY: u16 = 0x080A;
     pub const DELETE_DIRECTORY: u16 = 0x0806;
     pub const DELETE_DIRECTORY_RECURSIVELY: u16 = 0x0807;
     pub const CREATE_FILE: u16 = 0x0808;
@@ -51,6 +71,13 @@ mod cmd {
     pub const CREATE_EXT_SAVE_DATA: u16 = 0x0851;
     pub const OPEN_DIRECTORY: u16 = 0x080B;
     pub const FORMAT_SAVE_DATA: u16 = 0x084C;
+    pub const SET_SAVE_DATA_SECURE_VALUE_OLD: u16 = 0x0865;
+    pub const GET_SAVE_DATA_SECURE_VALUE_OLD: u16 = 0x0866;
+    pub const CONTROL_SECURE_SAVE: u16 = 0x0867;
+    pub const SET_THIS_SAVE_DATA_SECURE_VALUE: u16 = 0x086E;
+    pub const GET_THIS_SAVE_DATA_SECURE_VALUE: u16 = 0x086F;
+    pub const SET_SAVE_DATA_SECURE_VALUE: u16 = 0x0875;
+    pub const GET_SAVE_DATA_SECURE_VALUE: u16 = 0x0876;
 }
 
 /// Command IDs of file sessions.
@@ -117,6 +144,9 @@ pub struct Fs {
     /// Lazily created, pre-formatted stores for ExtSaveData-style archives, by archive id.
     extra: HashMap<u32, SharedSave>,
     next_archive: u64,
+    /// Save-data "secure values" (anti-tampering), stored in memory by slot so a title's
+    /// set/verify round-trip succeeds within the session.
+    secure: HashMap<u32, u64>,
 }
 
 impl Fs {
@@ -482,6 +512,47 @@ impl Fs {
                 )),
                 None => return Ok(None),
             },
+            // Save-data "secure values" (anti-tampering). A title stores a value tied to the save
+            // and verifies it on load; keeping the value in memory lets a set/get round-trip
+            // succeed so a legitimate save is not rejected.
+            cmd::SET_THIS_SAVE_DATA_SECURE_VALUE if n.len() == 3 => {
+                self.secure
+                    .insert(n[0], u64::from(n[1]) | (u64::from(n[2]) << 32));
+                result(ResultCode::SUCCESS)
+            }
+            cmd::GET_THIS_SAVE_DATA_SECURE_VALUE if n.len() == 1 => {
+                secure_value_reply(id, &self.secure, n[0])
+            }
+            cmd::SET_SAVE_DATA_SECURE_VALUE | cmd::SET_SAVE_DATA_SECURE_VALUE_OLD
+                if n.len() >= 5 =>
+            {
+                self.secure
+                    .insert(n[2], u64::from(n[3]) | (u64::from(n[4]) << 32));
+                result(ResultCode::SUCCESS)
+            }
+            cmd::GET_SAVE_DATA_SECURE_VALUE | cmd::GET_SAVE_DATA_SECURE_VALUE_OLD
+                if n.len() == 3 =>
+            {
+                secure_value_reply(id, &self.secure, n[2])
+            }
+            cmd::CONTROL_SECURE_SAVE => result(ResultCode::SUCCESS),
+            // RenameFile / RenameDirectory(transaction, src handle, src type/size, dst handle,
+            // dst type/size). Only renames within an archive (the save case).
+            cmd::RENAME_FILE | cmd::RENAME_DIRECTORY if n.len() == 9 && t.len() == 4 => {
+                let (Some(h), Some(src), Some(dst)) = (
+                    self.archive_handle(request, 1),
+                    read_path(ctx, n[3], n[4], t[0], t[1]),
+                    read_path(ctx, n[7], n[8], t[2], t[3]),
+                ) else {
+                    return Ok(None);
+                };
+                let mut save = self.archives[&h].lock().map_err(poisoned)?;
+                result(r2c(if id == cmd::RENAME_FILE {
+                    save.rename_file(&src, &dst)
+                } else {
+                    save.rename_directory(&src, &dst)
+                }))
+            }
             // CreateFile(transaction, handle, path type/size, attributes, file size u64)
             cmd::CREATE_FILE if n.len() == 8 && t.len() == 2 => {
                 let (Some(h), Some(path)) = (

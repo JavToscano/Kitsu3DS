@@ -57,6 +57,17 @@ pub fn normalize(path: &str) -> String {
     out
 }
 
+/// Replaces the `src` prefix of `path` with `dst` (exact match or a `src/...` subtree).
+fn renamed(path: &str, src: &str, dst: &str) -> String {
+    if path == src {
+        dst.to_string()
+    } else if let Some(rest) = path.strip_prefix(src).and_then(|r| r.strip_prefix('/')) {
+        format!("{dst}/{rest}")
+    } else {
+        path.to_string()
+    }
+}
+
 fn parent(path: &str) -> &str {
     match path.rfind('/') {
         Some(0) | None => "/",
@@ -125,6 +136,29 @@ impl SaveStorage {
             .remove(&normalize(path))
             .map(|_| ())
             .ok_or(NOT_FOUND)
+    }
+
+    /// Renames a file within the archive.
+    pub fn rename_file(&mut self, src: &str, dst: &str) -> Result<(), ResultCode> {
+        let data = self.files.remove(&normalize(src)).ok_or(NOT_FOUND)?;
+        self.files.insert(normalize(dst), data);
+        Ok(())
+    }
+
+    /// Renames a directory and everything under it.
+    pub fn rename_directory(&mut self, src: &str, dst: &str) -> Result<(), ResultCode> {
+        let (src, dst) = (normalize(src), normalize(dst));
+        if !self.directories.contains(&src) {
+            return Err(NOT_FOUND);
+        }
+        let rename = |p: &str| renamed(p, &src, &dst);
+        self.directories = self.directories.iter().map(|p| rename(p)).collect();
+        self.files = self
+            .files
+            .iter()
+            .map(|(p, d)| (rename(p), d.clone()))
+            .collect();
+        Ok(())
     }
 
     /// Deletes an empty directory (or, when `recursive`, a directory and everything in it).
@@ -230,6 +264,21 @@ mod tests {
             duplicate: true,
         });
         s
+    }
+
+    #[test]
+    fn renames_files_and_directories() {
+        let mut s = formatted();
+        s.create_file("/a", 4).unwrap();
+        s.rename_file("/a", "/b").unwrap();
+        assert!(s.has_file("/b"));
+        assert!(!s.has_file("/a"));
+        s.create_directory("/d").unwrap();
+        s.create_file("/d/x", 2).unwrap();
+        s.rename_directory("/d", "/e").unwrap();
+        assert!(s.has_file("/e/x"));
+        assert!(!s.has_file("/d/x"));
+        assert_eq!(s.rename_file("/nope", "/z"), Err(NOT_FOUND));
     }
 
     #[test]
