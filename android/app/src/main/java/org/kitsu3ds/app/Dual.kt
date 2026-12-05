@@ -1,6 +1,10 @@
 package org.kitsu3ds.app
 
 import android.app.Presentation
+import android.view.Window
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.os.Bundle
@@ -31,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,7 +72,11 @@ class SecondWindow(
             root.setViewTreeViewModelStoreOwner(activity)
             root.setViewTreeSavedStateRegistryOwner(activity)
         }
-        view.setContent(content)
+        view.setContent {
+            val playing = state.session != null
+            LaunchedEffect(playing) { window?.let { immerse(it, playing) } }
+            content()
+        }
         setContentView(view)
         setCancelable(false)
     }
@@ -135,6 +144,16 @@ class SecondDisplay(
     }
 
     override fun onDisplayChanged(displayId: Int) = Unit
+}
+
+/**
+ * Hides the status and navigation bars of [window] while a game runs, so the game's screen gets
+ * the whole display; a swipe from an edge brings them back for a moment.
+ */
+fun immerse(window: Window, on: Boolean) {
+    val bars = WindowCompat.getInsetsController(window, window.decorView)
+    bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    if (on) bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.systemBars())
 }
 
 /** The upper screen of a two-screen device: the selected game, or the game's top screen. */

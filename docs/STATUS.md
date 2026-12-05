@@ -20,6 +20,15 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (app: sin barras del sistema al jugar)
+
+- Mientras hay un juego en marcha la app oculta la barra de estado y la de navegación en sus
+  dos ventanas; un gesto desde el borde las muestra un momento. Al salir del juego vuelven.
+- **Visto en la Thor:** la pantalla superior pasa de ~1613x968 a 1800x1080 px, todo el alto.
+  Quedan 60 px negros a cada lado porque la pantalla de la consola es 5:3 y la de la Thor
+  16:9. La pantalla inferior no cambia.
+- En un teléfono de una sola pantalla y en el emulador de Android: Pendiente.
+
 ## Actualización 2026-12-05 (Thor: las superficies se leen a memoria solo cuando hace falta)
 
 Cuarta sesión en la AYN Thor. Mediciones locales, dos pasadas.

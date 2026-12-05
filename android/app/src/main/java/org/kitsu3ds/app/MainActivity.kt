@@ -67,6 +67,7 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(session != null) {
             if (session != null) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            immerse(window, session != null)
         }
         BackHandler(enabled = session != null || state.detail != null || state.question != null || state.message != null) {
             when {
