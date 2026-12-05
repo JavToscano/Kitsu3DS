@@ -19,6 +19,25 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (salida del camión: modelo de fuentes del DSP)
+
+- **Síntoma:** al llegar a la puerta del camión el evento de salida arrancaba (pantalla inferior
+  atenuada, personaje sin control) y no terminaba nunca.
+- **Causa:** el evento reproduce un efecto de sonido y espera a que acabe, y el modelo HLE de
+  fuentes del DSP nunca veía ninguna fuente: (1) `SRC_CONFIG_OFFSET` estaba mal calculado
+  (`0x1D24`; lo correcto es `(0x9E92 - 0x8000) * 2 = 0x3D24`, que es donde el juego escribe tras
+  convertir la dirección que le da el pipe 2), y (2) las longitudes y la posición se leían como
+  `u32` little-endian cuando el DSP las guarda como dos palabras de 16 bits con la alta primero.
+  Corregidos ambos; test nuevo (una fuente con búfer embebido de 400 muestras termina al tercer
+  frame de audio y publica su id como último terminado).
+- **Resultado (capturas propias):** el personaje sale, mamá habla ("JAV, ya hemos llegado, cielo")
+  y se llega a **Villa Raíz** con control, con la escena exterior dibujada. Sigue **sin audio real**
+  (no se mezclan muestras; no se respeta el bucle ni la frecuencia de cada fuente, así que la
+  duración de los sonidos es aproximada).
+- Snapshot local: `tests/local/littleroot.state` (fotograma 22000, delante de casa).
+- Pendiente: defectos visuales 3D que el usuario ve en escenas anteriores (sin concretar todavía);
+  candidato principal, la iluminación por fragmento sin implementar.
+
 ## Actualización 2026-12-04 (pantalla superior negra resuelta: saltos de búfer de comandos)
 
 - **Causa de la pantalla superior negra (y del "Birch no se dibuja").** El juego encadena los

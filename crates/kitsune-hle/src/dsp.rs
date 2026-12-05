@@ -72,7 +72,7 @@ const NUM_SOURCES: usize = 24;
 const SAMPLES_PER_FRAME: u32 = 160;
 /// Region-relative byte offset of a structure (DSP word address minus the 0x8000 region base, in
 /// words, times two).
-const SRC_CONFIG_OFFSET: u32 = 0x1D24; // (0x9E92 - 0x8000) * 2
+const SRC_CONFIG_OFFSET: u32 = 0x3D24; // (0x9E92 - 0x8000) * 2
 const SRC_STATUS_OFFSET: u32 = 0xD00; // (0x8680 - 0x8000) * 2
 const FINAL_MIX_OFFSET: u32 = 0xA80; // (0x8540 - 0x8000) * 2
 /// One `SourceConfiguration::Configuration` is 0xC0 bytes.
@@ -134,6 +134,11 @@ fn rd_u32(mem: &AddressSpace, addr: u32) -> u32 {
         .and_then(|b| b.try_into().ok())
         .map(u32::from_le_bytes)
         .unwrap_or(0)
+}
+
+/// A `u32` the DSP stores as two 16-bit words, high word first, at `addr` (0 if not mapped).
+fn rd_u32_dsp(mem: &AddressSpace, addr: u32) -> u32 {
+    rd_u32(mem, addr).rotate_left(16)
 }
 
 /// Which shared-memory region (0 or 1) holds the newest data: the one with the higher frame
@@ -232,7 +237,7 @@ impl Dsp {
             for b in 0..4u32 {
                 if dirty & (1 << b) != 0 {
                     let bp = cfg + CFG_BUFFERS + b * BUF_SIZE;
-                    let len = rd_u32(ctx.mem, bp + BUF_LENGTH);
+                    let len = rd_u32_dsp(ctx.mem, bp + BUF_LENGTH);
                     let looping = ctx
                         .mem
                         .read_bytes(bp + BUF_LOOP, 1)
@@ -257,11 +262,11 @@ impl Dsp {
                     s.pos = 0;
                     s.playing = true;
                 } else {
-                    let embed = rd_u32(ctx.mem, cfg + CFG_EMBED_LENGTH);
+                    let embed = rd_u32_dsp(ctx.mem, cfg + CFG_EMBED_LENGTH);
                     if embed > 0 {
                         s.cur_id = rd_u16(ctx.mem, cfg + CFG_EMBED_ID);
                         s.cur_len = embed;
-                        s.pos = rd_u32(ctx.mem, cfg + CFG_PLAY_POSITION);
+                        s.pos = rd_u32_dsp(ctx.mem, cfg + CFG_PLAY_POSITION);
                         s.playing = true;
                         ctx.mem
                             .kernel_write(cfg + CFG_EMBED_LENGTH, &0u32.to_le_bytes())?;
@@ -516,6 +521,41 @@ mod tests {
             signaled: false,
             reset: ResetType::OneShot,
         })
+    }
+
+    #[test]
+    fn a_source_plays_its_embedded_buffer_to_the_end() {
+        let (mut dsp, mut bed) = (Dsp::new(), TestBed::new());
+        bed.poll(&mut dsp, 0); // maps the shared memory
+        // The source configurations are where the address the pipe gives converts to.
+        let configs = DSP_DRAM + u32::from(STRUCT_ADDRS[1]) * 2;
+        assert_eq!(configs, REGION0 + SRC_CONFIG_OFFSET);
+        // Source 3: enabled, with an embedded buffer of 400 samples (two 16-bit words, high
+        // first) whose id is 7.
+        // The application filled region 0 most recently.
+        bed.mem
+            .write_bytes(REGION0 + FRAME_COUNTER_OFFSET, &[1, 0])
+            .unwrap();
+        let cfg = configs + 3 * CFG_SIZE;
+        bed.mem.write_bytes(cfg + CFG_ENABLE, &[1]).unwrap();
+        bed.mem
+            .write_bytes(cfg + CFG_EMBED_LENGTH, &[0, 0, 0x90, 0x01])
+            .unwrap();
+        bed.mem.write_bytes(cfg + CFG_EMBED_ID, &[7, 0]).unwrap();
+        let status = REGION0 + SRC_STATUS_OFFSET + 3 * 12;
+        // 160 samples a frame: still playing after two frames, finished after the third.
+        bed.poll(&mut dsp, 1);
+        bed.poll(&mut dsp, 2);
+        let st = bed.mem.read_bytes(status, 12).unwrap();
+        assert_eq!(
+            (st[0], &st[8..10], &st[10..12]),
+            (1, &[7, 0][..], &[0, 0][..])
+        );
+        assert!(dsp.sources[3].playing);
+        bed.poll(&mut dsp, 3);
+        let st = bed.mem.read_bytes(status, 12).unwrap();
+        assert_eq!((st[1], &st[10..12]), (1, &[7, 0][..]), "buffer 7 finished");
+        assert!(!dsp.sources[3].playing);
     }
 
     #[test]
