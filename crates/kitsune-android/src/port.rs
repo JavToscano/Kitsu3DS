@@ -5,7 +5,8 @@
 //! - `rom.3ds`: the dump. Cartridge images are padded to the size of the cartridge; only the
 //!   part up to the end of the last partition is copied, and the rest of the file is a hole
 //!   that takes no storage;
-//! - `icon.png`: the title's 48x48 icon, when it has one;
+//! - `icon.png`: the title's 48x48 icon, when it has one, enlarged for the library (see
+//!   [`crate::icon`]);
 //! - `port.json`: the manifest (what the library shows, and the versions needed to tell whether
 //!   a port must be generated again);
 //! - later, written by the session: `save.bin` (the game's own save data) and `states/`.
@@ -179,8 +180,7 @@ pub fn generate(
 
         progress(Stage::Finish, 0.0);
         if let Some(icon) = &icon {
-            let png = kitsune_formats::png::encode_rgba(icon.width, icon.height, &icon.rgba);
-            std::fs::write(building.join("icon.png"), png)
+            std::fs::write(building.join("icon.png"), icon_png(icon))
                 .map_err(|e| io("cannot write the icon", e))?;
         }
         std::fs::write(building.join("port.json"), manifest.to_json())
@@ -201,6 +201,43 @@ pub fn generate(
         return Err(e);
     }
     Ok((target, manifest))
+}
+
+/// The file kept as a port's `icon.png`: the title's icon, enlarged.
+fn icon_png(icon: &kitsune_formats::smdh::IconImage) -> Vec<u8> {
+    let large = crate::icon::enlarge(icon);
+    kitsune_formats::png::encode_rgba(large.width, large.height, &large.rgba)
+}
+
+/// Writes a port's `icon.png` again from the icon inside its `rom.3ds`. For ports made
+/// before icons were enlarged; the port is otherwise left as it is. `Ok(false)` when the
+/// title has no icon.
+pub fn refresh_icon(port: &Path) -> Result<bool, String> {
+    let source = File::open(port.join("rom.3ds"))
+        .map_err(|e| format!("cannot open the game data: {e}"))
+        .and_then(|f| SeekSource::new(f).map_err(|e| e.to_string()))?;
+    let ncch = crate::loader::executable(&source)?;
+    let Some((offset, size)) = ncch.exefs(&source).ok().and_then(|e| e.file_range("icon")) else {
+        return Ok(false);
+    };
+    // An icon file is a few kilobytes; one that claims more is not one.
+    let size = usize::try_from(size).ok().filter(|s| *s <= 1 << 20);
+    let Some(size) = size else {
+        return Ok(false);
+    };
+    let mut bytes = vec![0u8; size];
+    source
+        .read_at(offset, &mut bytes)
+        .map_err(|e| format!("cannot read the icon: {e}"))?;
+    let Ok(smdh) = kitsune_formats::smdh::Smdh::parse(&bytes) else {
+        return Ok(false);
+    };
+    // Written beside and renamed, so the library never reads half a file.
+    let building = port.join(".icon.png.building");
+    std::fs::write(&building, icon_png(&smdh.large_icon_image()))
+        .and_then(|()| std::fs::rename(&building, port.join("icon.png")))
+        .map_err(|e| format!("cannot write the icon: {e}"))?;
+    Ok(true)
 }
 
 #[cfg(test)]

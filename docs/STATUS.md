@@ -20,6 +20,25 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (app: el icono del juego ya no se ve pixelado)
+
+- **Qué se vio.** La biblioteca enseña el icono del título, que mide 48x48, a varias veces
+  ese tamaño (unos 500 píxeles de lado en la pantalla superior de la Thor) repitiendo
+  píxeles: se veían los cuadrados.
+- **Qué cambió.** Al generar el port el icono se guarda ampliado 8 veces (384x384), con una
+  interpolación que sigue la dirección en que la imagen cambia menos (convolución cúbica
+  direccional, de la literatura; código propio en `kitsune-android/src/icon.rs`), que deja
+  los contornos como contornos en vez de escalones o borrones. La app lo dibuja filtrado.
+  Un port hecho antes conserva los 48 píxeles: la primera vez que la biblioteca lo enseña,
+  el núcleo vuelve a escribir su `icon.png` desde el icono que hay dentro de su `rom.3ds`
+  (función nueva `Native.refreshIcon`); no hace falta generar el port otra vez.
+- **Comprobado.** Pruebas nuevas: un icono liso sigue liso, los píxeles de origen quedan
+  donde estaban, una arista diagonal sale como una línea, y con el volcado local el port
+  guarda el icono ampliado y lo regenera idéntico. En la Thor, visto en las dos pantallas:
+  el port que ya estaba instalado se actualizó solo al abrir la app. 275 pruebas.
+- **Límite.** Son 48 píxeles de información: queda suave, no nítido. El juego no trae un
+  icono mayor.
+
 ## Actualización 2026-12-05 (Thor: intérprete ARM, coma flotante y caché por dirección)
 
 Mediciones locales en la AYN Thor, siempre la misma secuencia (ranura con ~14 s de exterior y

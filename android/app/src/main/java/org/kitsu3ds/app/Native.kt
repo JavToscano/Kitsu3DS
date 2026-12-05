@@ -18,6 +18,8 @@ object Native {
 
     external fun generatePort(fd: Int, library: String, listener: PortListener): String
 
+    external fun refreshIcon(port: String): Boolean
+
     external fun sessionStart(
         rom: String,
         sharedFont: String,

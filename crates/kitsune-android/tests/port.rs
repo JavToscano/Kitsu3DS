@@ -93,6 +93,25 @@ fn a_real_dump_becomes_a_port_that_runs() {
     );
     assert!(dir.join("port.json").exists());
     assert_eq!(dir.join("icon.png").exists(), manifest.has_icon);
+    if manifest.has_icon {
+        // The icon is kept enlarged: a PNG states its size right after its first chunk's name.
+        let side = |png: &[u8]| {
+            (
+                u32::from_be_bytes(png[16..20].try_into().unwrap()),
+                u32::from_be_bytes(png[20..24].try_into().unwrap()),
+            )
+        };
+        let made = std::fs::read(dir.join("icon.png")).unwrap();
+        let large = 48 * kitsune_android::icon::FACTOR;
+        assert_eq!(side(&made), (large, large));
+        // And a port can have it written again from its own game data.
+        std::fs::write(dir.join("icon.png"), b"old").unwrap();
+        assert_eq!(kitsune_android::port::refresh_icon(&dir), Ok(true));
+        assert_eq!(std::fs::read(dir.join("icon.png")).unwrap(), made);
+        if let Ok(out) = std::env::var("KITSUNE_ICON_OUT") {
+            std::fs::write(out, &made).unwrap();
+        }
+    }
 
     // The port runs: a few seconds in, both screens have an image and sound can be pulled.
     let mut session = Session::start(

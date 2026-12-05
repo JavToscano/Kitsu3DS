@@ -322,7 +322,7 @@ fun Cover(port: Port, modifier: Modifier = Modifier, shape: Shape = RoundedCorne
                 contentDescription = null,
                 modifier = Modifier.matchParentSize(),
                 contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                filterQuality = androidx.compose.ui.graphics.FilterQuality.None,
+                filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
             )
         } else {
             Label(port.initials, size = textSize, weight = FontWeight.ExtraBold)

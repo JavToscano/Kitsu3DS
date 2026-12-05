@@ -63,8 +63,17 @@ data class Port(
         get() = title.split(' ', '-', ':').filter { it.isNotBlank() }.take(2)
             .joinToString("") { it.first().uppercase() }.ifEmpty { "?" }
 
-    fun icon(): Bitmap? =
-        if (hasIcon) BitmapFactory.decodeFile(File(dir, "icon.png").path) else null
+    /**
+     * The title's icon, enlarged when the port was made. A port made before icons were enlarged
+     * still holds the title's own 48 pixels: the core writes it again, once.
+     */
+    fun icon(): Bitmap? {
+        if (!hasIcon) return null
+        val file = File(dir, "icon.png")
+        val icon = BitmapFactory.decodeFile(file.path)
+        if (icon != null && icon.width >= ENLARGED_ICON) return icon
+        return if (Native.refreshIcon(dir.path)) BitmapFactory.decodeFile(file.path) ?: icon else icon
+    }
 
     fun slotFile(slot: Int): File = File(statesDir, if (slot == 0) "auto.state" else "slot$slot.state")
 
@@ -78,6 +87,9 @@ data class Port(
     companion object {
         /** Numbered slots the user saves to (besides the automatic one). */
         const val SLOTS = 10
+
+        /** Side, in pixels, from which an icon is taken to be the enlarged one. */
+        const val ENLARGED_ICON = 96
     }
 }
 

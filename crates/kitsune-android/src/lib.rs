@@ -6,6 +6,7 @@
 //! its title and icon, and a manifest. The game's code still runs on the interpreter; compiling
 //! it ahead of time on the device (ADR-005) is not implemented.
 
+pub mod icon;
 #[cfg(target_os = "android")]
 mod jni;
 pub mod loader;

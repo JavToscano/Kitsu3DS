@@ -115,6 +115,25 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_generatePort<'local>(
     java_string(&mut env, &result)
 }
 
+/// `refreshIcon(port: String): Boolean`
+///
+/// Writes the `icon.png` of the port in the directory `port` again, enlarged, from the icon
+/// inside its game data. `false` when the title has no icon or it could not be written; the
+/// port is then as it was.
+// SAFETY: the exported name is the one the Java virtual machine looks up for
+// `org.kitsu3ds.app.Native.refreshIcon`; nothing else in the process defines it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_kitsu3ds_app_Native_refreshIcon<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    port: JString<'local>,
+) -> jboolean {
+    let port = text(&mut env, &port);
+    let done = catch_unwind(|| port::refresh_icon(std::path::Path::new(&port)) == Ok(true))
+        .unwrap_or(false);
+    jboolean::from(done)
+}
+
 /// `sessionStart(rom, sharedFont, saveFile, state: String, scale: Int, audioRate: Int): String`
 ///
 /// Starts running a port. Empty strings mean "none". Returns JSON:

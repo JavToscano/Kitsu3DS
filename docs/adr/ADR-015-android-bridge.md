@@ -30,7 +30,8 @@ device. That compiler does not exist; today the game's code runs in the interpre
   stopped session with a message), never an unwind into the virtual machine.
 - A **port** is a folder in the app's private storage, made on the device from the user's dump:
   the dump checked (a decrypted cartridge image whose executable loads) and
-  copied up to the end of its last partition, its icon, and a manifest (`port.json`: format
+  copied up to the end of its last partition, its icon (enlarged eight times for the
+  library, `src/icon.rs`), and a manifest (`port.json`: format
   version, title, product code, SHA-256 of the source, `"execution": "interpreter"`). The
   manifest's `format` number lets a later version of the app ask for a port to be generated
   again; that is where compiled code will go when ADR-005 is implemented. The app says plainly
