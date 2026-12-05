@@ -22,10 +22,12 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{Process, STACK_TOP, load_process};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use kitsune_formats::SeekSource;
 use kitsune_formats::ncch::Ncch;
 use kitsune_formats::ncsd::Ncsd;
 use kitsune_hle::RomImage;
+use kitsune_hle::audio::{SAMPLE_RATE, SharedAudio};
 use kitsune_hle::gsp::{SharedFrames, TICKS_PER_FRAME};
 use kitsune_hle::hid::{InputScript, button};
 use kitsune_kernel::{Kernel, KernelConfig, RunOutcome, ThreadState, Wait};
@@ -71,13 +73,23 @@ fn main() {
     let mut kernel = Kernel::new(KernelConfig::old3ds(system_mode).expect("system mode"));
     let frames_sink: SharedFrames = SharedFrames::default();
     let input = Arc::new(Mutex::new(InputScript::default()));
-    kitsune_hle::register_all_with_io(
+    let audio_sink = SharedAudio::default();
+    kitsune_hle::register_all_with_av(
         &mut kernel,
         rom,
         shared_font,
         Some(frames_sink.clone()),
         Some(input.clone()),
+        Some(audio_sink.clone()),
     );
+    // Kept alive for the whole run: dropping the stream stops the sound.
+    let _audio_stream = match open_speaker(audio_sink) {
+        Ok(stream) => Some(stream),
+        Err(e) => {
+            println!("no sound: {e}");
+            None
+        }
+    };
     kernel.install(&mut memory).unwrap();
     kernel
         .create_main_thread(&mut memory, entry, STACK_TOP, priority)
@@ -210,6 +222,85 @@ fn main() {
             dump_state(&frames_sink, &kernel, &memory, frame);
         }
     }
+}
+
+/// Opens the default output device and plays what the DSP leaves in `sink`.
+fn open_speaker(sink: SharedAudio) -> Result<cpal::Stream, String> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or("no output device")?;
+    let supported = device.default_output_config().map_err(|e| e.to_string())?;
+    let format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+    let stream = match format {
+        cpal::SampleFormat::F32 => speaker_stream::<f32>(&device, &config, sink),
+        cpal::SampleFormat::I16 => speaker_stream::<i16>(&device, &config, sink),
+        cpal::SampleFormat::U16 => speaker_stream::<u16>(&device, &config, sink),
+        other => return Err(format!("unsupported sample format {other:?}")),
+    }?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+/// Builds the output stream for one device sample type. The callback resamples the DSP's
+/// 32728 Hz stereo to the device rate by linear interpolation and plays silence when the
+/// emulation has not produced enough.
+fn speaker_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    sink: SharedAudio,
+) -> Result<cpal::Stream, String>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    let channels = usize::from(config.channels).max(1);
+    let step = f64::from(SAMPLE_RATE) / f64::from(config.sample_rate);
+    // Samples (two per frame) of backlog above which the oldest are skipped, and what is kept:
+    // the emulation and the sound card run on different clocks, so the delay would only grow.
+    let (high, low) = (SAMPLE_RATE as usize / 2, SAMPLE_RATE as usize / 8);
+    let (mut previous, mut next, mut phase) = ([0f32; 2], [0f32; 2], 0f64);
+    device
+        .build_output_stream(
+            *config,
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                let mut queue = sink.lock().ok();
+                if let Some(q) = queue.as_mut()
+                    && q.len() > high
+                {
+                    let excess = (q.len() - low) & !1;
+                    q.drain(..excess);
+                }
+                for frame in data.chunks_mut(channels) {
+                    phase += step;
+                    while phase >= 1.0 {
+                        phase -= 1.0;
+                        previous = next;
+                        let mut pull = || {
+                            queue
+                                .as_mut()
+                                .and_then(|q| q.pop_front())
+                                .map_or(0.0, |s| f32::from(s) / 32768.0)
+                        };
+                        next = [pull(), pull()];
+                    }
+                    let t = phase as f32;
+                    let left = previous[0] + (next[0] - previous[0]) * t;
+                    let right = previous[1] + (next[1] - previous[1]) * t;
+                    for (i, out) in frame.iter_mut().enumerate() {
+                        let value = match (channels, i) {
+                            (1, _) => (left + right) / 2.0,
+                            (_, 0) => left,
+                            (_, 1) => right,
+                            _ => 0.0,
+                        };
+                        *out = T::from_sample(value);
+                    }
+                }
+            },
+            |e| eprintln!("audio output error: {e}"),
+            None,
+        )
+        .map_err(|e| e.to_string())
 }
 
 /// Loads the snapshot in `file` and moves the frame counter to it. A snapshot that cannot be read

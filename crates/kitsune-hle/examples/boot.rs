@@ -187,12 +187,21 @@ fn main() {
         ));
     }
     let input = std::sync::Arc::new(std::sync::Mutex::new(script));
-    kitsune_hle::register_all_with_io(
+    // `--wav <file>` records the audio the DSP mixes (16-bit stereo) for the whole run.
+    let wav_path = args
+        .iter()
+        .position(|a| a == "--wav")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let audio_sink = kitsune_hle::audio::SharedAudio::default();
+    let mut recorded: Vec<i16> = Vec::new();
+    kitsune_hle::register_all_with_av(
         &mut kernel,
         rom,
         shared_font,
         screens_prefix.as_ref().map(|_| frames_sink.clone()),
         Some(input),
+        wav_path.as_ref().map(|_| audio_sink.clone()),
     );
     kernel.install(&mut memory).unwrap();
     kernel
@@ -362,9 +371,47 @@ fn main() {
                     }
                 }
             }
+            // Recording audio: run half a second at a time and collect what was mixed, since the
+            // sink only keeps the most recent samples.
+            _ if wav_path.is_some() => {
+                let end = frames * kitsune_hle::gsp::TICKS_PER_FRAME;
+                let step = 30 * kitsune_hle::gsp::TICKS_PER_FRAME;
+                let mut next = (kernel.ticks() + step).min(end);
+                loop {
+                    kernel.tick_limit = Some(next);
+                    let r = kernel.run(&mut memory, max_steps);
+                    if let Ok(mut queue) = audio_sink.lock() {
+                        recorded.extend(queue.drain(..));
+                    }
+                    match r {
+                        Ok(RunOutcome::TickLimit) if next < end => next = (next + step).min(end),
+                        other => break other,
+                    }
+                }
+            }
             _ => kernel.run(&mut memory, max_steps),
         }
     };
+    if let Some(path) = &wav_path {
+        let data: Vec<u8> = recorded.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let rate = kitsune_hle::audio::SAMPLE_RATE;
+        let mut wav = Vec::with_capacity(44 + data.len());
+        wav.extend(b"RIFF");
+        wav.extend((36 + data.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes()); // PCM
+        wav.extend(2u16.to_le_bytes()); // channels
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 4).to_le_bytes()); // bytes per second
+        wav.extend(4u16.to_le_bytes()); // bytes per stereo frame
+        wav.extend(16u16.to_le_bytes()); // bits per sample
+        wav.extend(b"data");
+        wav.extend((data.len() as u32).to_le_bytes());
+        wav.extend(data);
+        std::fs::write(path, wav).expect("write wav");
+        println!("wrote {path} ({} stereo frames)", recorded.len() / 2);
+    }
     if !profile.is_empty() {
         let mut v: Vec<_> = profile.into_iter().collect();
         v.sort_by_key(|e| std::cmp::Reverse(e.1));

@@ -14,10 +14,13 @@
 use std::collections::{HashMap, VecDeque};
 
 use kitsune_errors::Result;
+use kitsune_gpu::pica::phys_to_virt;
 use kitsune_kernel::{
     HleService, IpcRequest, IpcResponse, Object, ResetType, ResultCode, ServiceContext,
 };
 use kitsune_memory::{AddressSpace, Perm};
+
+use crate::audio::{self, AdpcmState, Decoder, Format, SharedAudio};
 
 mod cmd {
     pub const CONVERT_PROCESS_ADDRESS_FROM_DSP_DRAM: u16 = 0x000C;
@@ -75,9 +78,18 @@ const SAMPLES_PER_FRAME: u32 = 160;
 const SRC_CONFIG_OFFSET: u32 = 0x3D24; // (0x9E92 - 0x8000) * 2
 const SRC_STATUS_OFFSET: u32 = 0xD00; // (0x8680 - 0x8000) * 2
 const FINAL_MIX_OFFSET: u32 = 0xA80; // (0x8540 - 0x8000) * 2
+const ADPCM_COEF_OFFSET: u32 = 0x4F24; // (0xA792 - 0x8000) * 2
+/// Fastest playback rate honoured, as a multiple of the output rate.
+const MAX_RATE: f32 = 32.0;
 /// One `SourceConfiguration::Configuration` is 0xC0 bytes.
 const CFG_SIZE: u32 = 0xC0;
 // Field offsets within a source configuration.
+const CFG_GAIN: u32 = 4;
+const CFG_RATE: u32 = 52;
+const CFG_EMBED_ADDR: u32 = 172;
+const CFG_FORMAT: u32 = 180;
+const CFG_EMBED_ADPCM: u32 = 182;
+const CFG_EMBED_FLAGS: u32 = 188;
 const CFG_BUFFERS_DIRTY: u32 = 74;
 const CFG_BUFFERS: u32 = 76;
 const CFG_ENABLE: u32 = 160;
@@ -87,6 +99,8 @@ const CFG_EMBED_LENGTH: u32 = 176;
 const CFG_EMBED_ID: u32 = 190;
 // Field offsets within a queued Buffer (20 bytes).
 const BUF_LENGTH: u32 = 4;
+const BUF_ADPCM: u32 = 8;
+const BUF_ADPCM_DIRTY: u32 = 14;
 const BUF_LOOP: u32 = 15;
 const BUF_ID: u32 = 16;
 const BUF_SIZE: u32 = 20;
@@ -116,29 +130,6 @@ fn read_counter(mem: &AddressSpace, addr: u32) -> u16 {
         .and_then(|b| b.try_into().ok())
         .map(u16::from_le_bytes)
         .unwrap_or(0)
-}
-
-/// Little-endian `u16` at `addr`, or 0 if it is not mapped.
-fn rd_u16(mem: &AddressSpace, addr: u32) -> u16 {
-    mem.read_bytes(addr, 2)
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .map(u16::from_le_bytes)
-        .unwrap_or(0)
-}
-
-/// Little-endian `u32` at `addr`, or 0 if it is not mapped.
-fn rd_u32(mem: &AddressSpace, addr: u32) -> u32 {
-    mem.read_bytes(addr, 4)
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_le_bytes)
-        .unwrap_or(0)
-}
-
-/// A `u32` the DSP stores as two 16-bit words, high word first, at `addr` (0 if not mapped).
-fn rd_u32_dsp(mem: &AddressSpace, addr: u32) -> u32 {
-    rd_u32(mem, addr).rotate_left(16)
 }
 
 /// Which shared-memory region (0 or 1) holds the newest data: the one with the higher frame
@@ -171,6 +162,10 @@ pub struct Dsp {
     pub frames: u64,
     /// Per-source playback state (24 sources).
     sources: Vec<SourceState>,
+    /// Per-source decoding state (not part of a snapshot).
+    voices: Vec<Voice>,
+    /// Where the mixed output goes, if anyone is listening.
+    audio: Option<SharedAudio>,
 }
 
 /// Virtual ticks per DSP audio frame: 160 samples at 32728 Hz on a 268.11 MHz clock.
@@ -183,6 +178,14 @@ impl Dsp {
     /// Creates the service.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates the service and has it publish the audio it mixes into `sink`.
+    pub fn with_audio(sink: SharedAudio) -> Self {
+        Self {
+            audio: Some(sink),
+            ..Self::default()
+        }
     }
 }
 
@@ -212,42 +215,38 @@ impl Dsp {
         Ok(())
     }
 
-    /// Advances the HLE audio model by one frame: enqueues newly-queued buffers, advances the
-    /// playing source positions, and writes each source's status. No samples are actually mixed.
+    /// Runs the DSP for one audio frame: takes the buffers the application queued, decodes and
+    /// resamples every playing input, mixes them into the stereo output and writes each input's
+    /// status. Only the main mix's front pair is produced: filters, the two auxiliary mixes, the
+    /// master volume and the effects are not applied.
     fn audio_tick(&mut self, ctx: &mut ServiceContext<'_>, region: u32) -> Result<()> {
         if self.sources.len() != NUM_SOURCES {
             self.sources = vec![SourceState::default(); NUM_SOURCES];
         }
-        for (i, s) in self.sources.iter_mut().enumerate() {
+        if self.voices.len() != NUM_SOURCES {
+            self.voices = vec![Voice::default(); NUM_SOURCES];
+        }
+        let mut mix = [[0f32; SAMPLES_PER_FRAME as usize]; 2];
+        for (i, (s, voice)) in self.sources.iter_mut().zip(&mut self.voices).enumerate() {
             let cfg = region + SRC_CONFIG_OFFSET + i as u32 * CFG_SIZE;
             let st = region + SRC_STATUS_OFFSET + i as u32 * 12;
-            let enabled = ctx
-                .mem
-                .read_bytes(cfg + CFG_ENABLE, 1)
-                .ok()
-                .and_then(|b| b.first().copied())
-                .unwrap_or(0)
-                != 0;
-            if !enabled {
+            let Ok(raw) = ctx.mem.read_bytes(cfg, CFG_SIZE as usize) else {
+                continue;
+            };
+            let config = SourceConfig(&raw);
+            if !config.enabled() {
                 s.playing = false;
+                *voice = Voice::default();
                 ctx.mem.kernel_write(st, &[0u8; 12])?;
                 continue;
             }
-            let dirty = rd_u16(ctx.mem, cfg + CFG_BUFFERS_DIRTY);
+            let dirty = config.u16(CFG_BUFFERS_DIRTY);
             for b in 0..4u32 {
                 if dirty & (1 << b) != 0 {
-                    let bp = cfg + CFG_BUFFERS + b * BUF_SIZE;
-                    let len = rd_u32_dsp(ctx.mem, bp + BUF_LENGTH);
-                    let looping = ctx
-                        .mem
-                        .read_bytes(bp + BUF_LOOP, 1)
-                        .ok()
-                        .and_then(|v| v.first().copied())
-                        .unwrap_or(0)
-                        != 0;
-                    if len > 0 {
-                        let id = rd_u16(ctx.mem, bp + BUF_ID);
-                        s.queue.push_back((id, len, looping));
+                    let buffer = config.buffer(b);
+                    if buffer.len > 0 {
+                        s.queue.push_back((buffer.id, buffer.len, buffer.looping));
+                        voice.pending.insert(buffer.id, buffer);
                     }
                 }
             }
@@ -255,50 +254,262 @@ impl Dsp {
                 ctx.mem
                     .kernel_write(cfg + CFG_BUFFERS_DIRTY, &0u16.to_le_bytes())?;
             }
+            let format = Format::from_word(config.u16(CFG_FORMAT));
             if !s.playing {
                 if let Some((id, len, _)) = s.queue.pop_front() {
                     s.cur_id = id;
                     s.cur_len = len;
                     s.pos = 0;
                     s.playing = true;
+                    voice.start(ctx.mem, &config, id, format, 0);
                 } else {
-                    let embed = rd_u32_dsp(ctx.mem, cfg + CFG_EMBED_LENGTH);
-                    if embed > 0 {
-                        s.cur_id = rd_u16(ctx.mem, cfg + CFG_EMBED_ID);
-                        s.cur_len = embed;
-                        s.pos = rd_u32_dsp(ctx.mem, cfg + CFG_PLAY_POSITION);
+                    let embedded = config.embedded();
+                    if embedded.len > 0 {
+                        s.cur_id = embedded.id;
+                        s.cur_len = embedded.len;
+                        s.pos = config.u32_dsp(CFG_PLAY_POSITION).min(embedded.len - 1);
                         s.playing = true;
+                        voice.pending.insert(embedded.id, embedded);
+                        voice.start(ctx.mem, &config, embedded.id, format, s.pos);
                         ctx.mem
                             .kernel_write(cfg + CFG_EMBED_LENGTH, &0u32.to_le_bytes())?;
                     }
                 }
             }
             if s.playing && s.cur_len > 0 {
-                s.pos = s.pos.saturating_add(SAMPLES_PER_FRAME);
-                while s.playing && s.pos >= s.cur_len {
-                    s.pos -= s.cur_len;
-                    s.last_id = s.cur_id;
-                    s.dirty = true;
-                    if let Some((id, len, _)) = s.queue.pop_front() {
-                        s.cur_id = id;
-                        s.cur_len = len;
-                    } else {
-                        s.playing = false;
+                let coefficients = adpcm_coefficients(ctx.mem, region, i);
+                let rate = config.f32(CFG_RATE);
+                // A rate that is not a sane number plays nothing rather than stalling the loop.
+                let rate = if rate.is_finite() {
+                    rate.clamp(0.0, MAX_RATE)
+                } else {
+                    0.0
+                };
+                let (left, right) = (config.f32(CFG_GAIN), config.f32(CFG_GAIN + 4));
+                for n in 0..SAMPLES_PER_FRAME as usize {
+                    voice.phase += rate;
+                    while voice.phase >= 1.0 && s.playing {
+                        voice.phase -= 1.0;
+                        voice.step(&coefficients);
+                        s.pos += 1;
+                        if s.pos < s.cur_len {
+                            continue;
+                        }
+                        // The current buffer is over: on to the next queued one, around again
+                        // if it loops, or stop.
+                        s.last_id = s.cur_id;
+                        s.pos = 0;
+                        if let Some((id, len, _)) = s.queue.pop_front() {
+                            s.dirty = true;
+                            s.cur_id = id;
+                            s.cur_len = len;
+                            voice.start(ctx.mem, &config, id, format, 0);
+                        } else if voice.looping {
+                            voice.restart();
+                        } else {
+                            s.playing = false;
+                            s.dirty = true;
+                            voice.stop();
+                        }
                     }
+                    let [l, r] = voice.sample();
+                    mix[0][n] += l * left;
+                    mix[1][n] += r * right;
                 }
             }
-            let dsp_pos = s.pos.rotate_right(16); // u32_dsp storage is middle-endian
+            let dsp_pos = s.pos.rotate_right(16); // stored as two words, high first
             let mut buf = [0u8; 12];
             buf[0] = 1; // is_enabled
             buf[1] = u8::from(s.dirty);
-            buf[2..4].copy_from_slice(&rd_u16(ctx.mem, cfg + CFG_SYNC).to_le_bytes());
+            buf[2..4].copy_from_slice(&config.u16(CFG_SYNC).to_le_bytes());
             buf[4..8].copy_from_slice(&dsp_pos.to_le_bytes());
             buf[8..10].copy_from_slice(&s.cur_id.to_le_bytes());
             buf[10..12].copy_from_slice(&s.last_id.to_le_bytes());
             s.dirty = false;
             ctx.mem.kernel_write(st, &buf)?;
         }
+        // The output structure holds the left channel's samples, then the right's.
+        let pcm = mix.map(|ch| ch.map(|v| v.clamp(-32768.0, 32767.0) as i16));
+        let mut out = Vec::with_capacity(SAMPLES_PER_FRAME as usize * 4);
+        for sample in pcm.iter().flatten() {
+            out.extend(sample.to_le_bytes());
+        }
+        ctx.mem.kernel_write(region + FINAL_MIX_OFFSET, &out)?;
+        if let Some(sink) = &self.audio {
+            audio::push_frame(sink, &pcm[0], &pcm[1]);
+        }
         Ok(())
+    }
+}
+
+/// The 16 ADPCM coefficients of input `source` (zeros if the structure is not mapped).
+fn adpcm_coefficients(mem: &AddressSpace, region: u32, source: usize) -> [i16; 16] {
+    let mut out = [0i16; 16];
+    if let Ok(raw) = mem.read_bytes(region + ADPCM_COEF_OFFSET + source as u32 * 32, 32) {
+        for (c, b) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+            *c = i16::from_le_bytes(*b);
+        }
+    }
+    out
+}
+
+/// A buffer an input was told to play.
+#[derive(Clone, Copy, Debug, Default)]
+struct BufferInfo {
+    /// Physical address of the sample data.
+    addr: u32,
+    /// Length in samples.
+    len: u32,
+    /// ADPCM state to start from, when the application supplied one.
+    adpcm: Option<AdpcmState>,
+    looping: bool,
+    id: u16,
+}
+
+/// One input's 192-byte configuration, as the application wrote it.
+struct SourceConfig<'a>(&'a [u8]);
+
+impl SourceConfig<'_> {
+    fn u16(&self, at: u32) -> u16 {
+        let at = at as usize;
+        u16::from_le_bytes([self.0[at], self.0[at + 1]])
+    }
+
+    /// A 32-bit value stored as two 16-bit words, high word first.
+    fn u32_dsp(&self, at: u32) -> u32 {
+        u32::from(self.u16(at)) << 16 | u32::from(self.u16(at + 2))
+    }
+
+    fn f32(&self, at: u32) -> f32 {
+        let at = at as usize;
+        f32::from_le_bytes([self.0[at], self.0[at + 1], self.0[at + 2], self.0[at + 3]])
+    }
+
+    fn enabled(&self) -> bool {
+        self.0[CFG_ENABLE as usize] != 0
+    }
+
+    /// The ADPCM data block at `at`: predictor/scale byte, padding, y[n-1], y[n-2].
+    fn adpcm(&self, at: u32) -> AdpcmState {
+        AdpcmState {
+            header: self.0[at as usize],
+            history: [self.u16(at + 2) as i16, self.u16(at + 4) as i16],
+        }
+    }
+
+    /// Slot `slot` of the buffer queue.
+    fn buffer(&self, slot: u32) -> BufferInfo {
+        let at = CFG_BUFFERS + slot * BUF_SIZE;
+        BufferInfo {
+            addr: self.u32_dsp(at),
+            len: self.u32_dsp(at + BUF_LENGTH),
+            adpcm: (self.0[(at + BUF_ADPCM_DIRTY) as usize] != 0)
+                .then(|| self.adpcm(at + BUF_ADPCM)),
+            looping: self.0[(at + BUF_LOOP) as usize] != 0,
+            id: self.u16(at + BUF_ID),
+        }
+    }
+
+    /// The embedded buffer (the one an input starts with).
+    fn embedded(&self) -> BufferInfo {
+        let flags = self.u16(CFG_EMBED_FLAGS);
+        BufferInfo {
+            addr: self.u32_dsp(CFG_EMBED_ADDR),
+            len: self.u32_dsp(CFG_EMBED_LENGTH),
+            adpcm: (flags & 1 != 0).then(|| self.adpcm(CFG_EMBED_ADPCM)),
+            looping: flags & 2 != 0,
+            id: self.u16(CFG_EMBED_ID),
+        }
+    }
+
+    /// The buffer with id `id`, if the configuration still describes it.
+    fn find(&self, id: u16) -> Option<BufferInfo> {
+        (0..4)
+            .map(|slot| self.buffer(slot))
+            .chain([self.embedded()])
+            .find(|b| b.id == id && b.len > 0)
+    }
+}
+
+/// Decoding state of one input. It is not part of a snapshot: an input that was playing when a
+/// snapshot was taken stays silent until its next buffer starts.
+#[derive(Clone, Debug, Default)]
+struct Voice {
+    /// Buffers queued but not started, by id (where their data is).
+    pending: HashMap<u16, BufferInfo>,
+    decoder: Option<Decoder>,
+    /// The buffer being played, to start it again when it loops.
+    current: BufferInfo,
+    format: Format,
+    looping: bool,
+    adpcm: AdpcmState,
+    /// The two most recent input samples, for interpolation.
+    previous: [i16; 2],
+    next: [i16; 2],
+    /// Fraction of an input sample elapsed since `previous`.
+    phase: f32,
+}
+
+impl Voice {
+    /// Starts playing buffer `id` at sample `start`.
+    fn start(
+        &mut self,
+        mem: &AddressSpace,
+        config: &SourceConfig<'_>,
+        id: u16,
+        format: Format,
+        start: u32,
+    ) {
+        let info = self.pending.remove(&id).or_else(|| config.find(id));
+        self.decoder = None;
+        self.looping = false;
+        let Some(info) = info else {
+            return;
+        };
+        self.current = info;
+        self.format = format;
+        self.looping = info.looping;
+        if let Some(state) = info.adpcm {
+            self.adpcm = state;
+        }
+        // Buffers are in linear memory, given by physical address.
+        self.decoder = phys_to_virt(info.addr)
+            .and_then(|at| mem.read_bytes(at, format.byte_len(info.len)).ok())
+            .map(|data| Decoder::new(data, format, start));
+    }
+
+    /// Plays the current buffer again from its beginning.
+    fn restart(&mut self) {
+        if let Some(state) = self.current.adpcm {
+            self.adpcm = state;
+        }
+        if let Some(d) = self.decoder.take() {
+            self.decoder = Some(d.rewound());
+        }
+    }
+
+    fn stop(&mut self) {
+        self.decoder = None;
+        self.pending.clear();
+    }
+
+    /// Moves on by one input sample.
+    fn step(&mut self, coefficients: &[i16; 16]) {
+        self.previous = self.next;
+        self.next = match &mut self.decoder {
+            Some(d) => d.next(&mut self.adpcm, coefficients),
+            None => [0, 0],
+        };
+    }
+
+    /// The output at the current phase, linearly interpolated between the two nearest input
+    /// samples.
+    fn sample(&self) -> [f32; 2] {
+        let t = self.phase.clamp(0.0, 1.0);
+        [0, 1].map(|c| {
+            let (a, b) = (f32::from(self.previous[c]), f32::from(self.next[c]));
+            a + (b - a) * t
+        })
     }
 }
 
@@ -346,10 +557,6 @@ impl HleService for Dsp {
         self.audio_tick(ctx, region)?;
         ctx.mem
             .kernel_write(region + DSP_STATUS_OFFSET, &[0u8; 32])?;
-        ctx.mem.kernel_write(
-            region + FINAL_MIX_OFFSET,
-            &vec![0u8; SAMPLES_PER_FRAME as usize * 4],
-        )?;
         let events: Vec<u32> = self
             .interrupt_events
             .iter()
@@ -542,6 +749,28 @@ mod tests {
             .write_bytes(cfg + CFG_EMBED_LENGTH, &[0, 0, 0x90, 0x01])
             .unwrap();
         bed.mem.write_bytes(cfg + CFG_EMBED_ID, &[7, 0]).unwrap();
+        // Mono PCM16 at the output rate, full volume on the left and half on the right; the
+        // samples are a constant 1000 in linear memory (physical 0x2000_0000).
+        bed.mem.write_bytes(cfg + CFG_FORMAT, &[5, 0]).unwrap();
+        bed.mem
+            .write_bytes(cfg + CFG_RATE, &1.0f32.to_le_bytes())
+            .unwrap();
+        bed.mem
+            .write_bytes(cfg + CFG_GAIN, &1.0f32.to_le_bytes())
+            .unwrap();
+        bed.mem
+            .write_bytes(cfg + CFG_GAIN + 4, &0.5f32.to_le_bytes())
+            .unwrap();
+        bed.mem
+            .write_bytes(cfg + CFG_EMBED_ADDR, &[0x00, 0x20, 0, 0])
+            .unwrap();
+        let data = phys_to_virt(0x2000_0000).unwrap();
+        bed.mem.map_zeroed(data, 0x1000, Perm::RW).unwrap();
+        bed.mem
+            .write_bytes(data, &1000i16.to_le_bytes().repeat(400))
+            .unwrap();
+        let sink = audio::SharedAudio::default();
+        dsp.audio = Some(sink.clone());
         let status = REGION0 + SRC_STATUS_OFFSET + 3 * 12;
         // 160 samples a frame: still playing after two frames, finished after the third.
         bed.poll(&mut dsp, 1);
@@ -552,6 +781,15 @@ mod tests {
             (1, &[7, 0][..], &[0, 0][..])
         );
         assert!(dsp.sources[3].playing);
+        // The mix is in the region (left block, then right) and in the sink (interleaved).
+        let mix = bed.mem.read_bytes(REGION0 + FINAL_MIX_OFFSET, 640).unwrap();
+        let at = |i: usize| i16::from_le_bytes([mix[2 * i], mix[2 * i + 1]]);
+        assert_eq!((at(100), at(160 + 100)), (1000, 500));
+        {
+            let q = sink.lock().unwrap();
+            assert_eq!(q.len(), 2 * 2 * audio::SAMPLES_PER_FRAME);
+            assert_eq!((q[200], q[201]), (1000, 500));
+        }
         bed.poll(&mut dsp, 3);
         let st = bed.mem.read_bytes(status, 12).unwrap();
         assert_eq!((st[1], &st[10..12]), (1, &[7, 0][..]), "buffer 7 finished");

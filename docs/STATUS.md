@@ -9,7 +9,7 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 
 - **Arranque completo hasta el juego:** carga de la ROM, ldr:ro (CRS/CRO con relocaciones),
   servicios HLE (APT, cfg, fs con RomFS y datos de guardado en memoria, hid con entrada
-  guiada, gsp, dsp mínimo, ptm, err:f, srv).
+  guiada, gsp, dsp con mezcla de audio, ptm, err:f, srv).
 - **Pantalla:** título con animación (revelado del logo, bokeh), brasas de partículas
   (shader de geometría), selección de idioma, cuadros de diálogo con texto, pantalla de
   teclado para el nombre.
@@ -18,6 +18,35 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
   combinadores de textura, prueba alfa/profundidad, mezcla, escritura diferida de buffers.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
+
+## Actualización 2026-12-04 (sonido)
+
+El juego no sonaba porque el DSP HLE solo llevaba la cuenta de los búferes sin producir muestras.
+Ahora `Dsp::audio_tick` decodifica y mezcla de verdad:
+
+- **Decodificación** (`crates/kitsune-hle/src/audio.rs`): PCM8, PCM16 (mono y estéreo) y ADPCM de
+  4 bits, con los coeficientes que el juego escribe por fuente en la región compartida
+  (región+0x4F24) y el estado ADPCM de cada búfer.
+- **Mezcla** (`dsp.rs`): por cada fuente activa se lee su configuración de 192 bytes (formato,
+  multiplicador de frecuencia, ganancias, búfer embebido y cola de 4 búferes), se remuestrea con
+  interpolación lineal y se suma con las ganancias izquierda/derecha de la primera mezcla. El
+  resultado (160 muestras por fotograma de audio, 32728 Hz) se escribe en la mezcla final de la
+  región (+0xA80) y se entrega a un sumidero compartido (`audio::SharedAudio`).
+- **Salida**: `play` reproduce el sumidero por el dispositivo de salida por defecto (cpal,
+  dependencia de desarrollo, anotada en `THIRD_PARTY_NOTICES.md`), remuestreando a la frecuencia
+  del dispositivo; sin dispositivo de audio sigue funcionando en silencio. `boot --wav archivo`
+  vuelca el audio a un WAV estéreo de 16 bits.
+
+Observado con `boot --frames 3300 --wav`: efectos de menú al pulsar A y música de la pantalla de
+título (dos fuentes ADPCM mono, una por canal), sin saturación. Comprobado solo con mediciones de
+la señal (RMS, cruces por cero), no escuchado contra una consola.
+
+**No implementado:** filtros (simple y bicuadrático), mezclas auxiliares, volumen maestro y
+efectos (reverberación/retardo), y las banderas de cambio de la configuración (su significado no
+está en la página de 3dbrew consultada; se lee la configuración entera cada fotograma). Las voces
+en curso no van en los savestates: tras cargar uno, un sonido que estaba sonando se pierde hasta
+que el juego encola el siguiente búfer. Si la emulación va más lenta que el tiempo real, el
+sonido se entrecorta. **Sin verificar en hardware.**
 
 ## Actualización 2026-12-04 (pantalla de título comparada con una referencia)
 
@@ -660,7 +689,7 @@ y `/tmp/kitsu-state.txt` (frame, captures, contadores GPU, y por hilo: `pc`/`lr`
 de espera); un presupuesto de ~120 M pasos por frame hace que un hilo en busy-wait pare pronto con
 `StepLimit` en vez de congelar.
 
-`boot` (en `crates/kitsune-hle/examples/boot.rs`): `--frames`, `--screens`, `--snap`,`--press`, `--touch`, `--trace-svcs`, `--profile`, `--cover desde:fotogramas:archivo`,
+`boot` (en `crates/kitsune-hle/examples/boot.rs`): `--wav archivo` (audio), `--frames`, `--screens`, `--snap`,`--press`, `--touch`, `--trace-svcs`, `--profile`, `--cover desde:fotogramas:archivo`,
 `--watch` (`pc`/`lr`/`sp` exactos del acceso, fotograma, tick, pila, bytes y dirección de inicio
 de la escritura, sin single-stepping), `--watch-from`, `--watch-read`, `--trace-pc`,
 `--trace-pc-from` (registrado por el intérprete con `lr`, `sp` y 96 palabras de pila, sin cambiar la

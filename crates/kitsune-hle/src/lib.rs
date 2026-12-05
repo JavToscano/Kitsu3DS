@@ -29,6 +29,7 @@ macro_rules! service_state {
 }
 
 pub mod apt;
+pub mod audio;
 pub mod cfg;
 pub mod dsp;
 pub mod errf;
@@ -76,6 +77,18 @@ pub fn register_all_with_io(
     screens: Option<gsp::SharedFrames>,
     input: Option<hid::SharedInput>,
 ) {
+    register_all_with_av(kernel, rom, shared_font, screens, input, None);
+}
+
+/// Like [`register_all_with_io`], and publishes the audio the DSP mixes into `audio`.
+pub fn register_all_with_av(
+    kernel: &mut Kernel,
+    rom: Option<RomImage>,
+    shared_font: Option<Vec<u8>>,
+    screens: Option<gsp::SharedFrames>,
+    input: Option<hid::SharedInput>,
+    audio: Option<audio::SharedAudio>,
+) {
     let mut apt = Apt::new();
     if let Some(font) = shared_font {
         apt.set_shared_font(font);
@@ -95,7 +108,10 @@ pub fn register_all_with_io(
         Some(sink) => Gsp::with_sink(sink),
         None => Gsp::new(),
     }));
-    kernel.register_service(Box::new(Dsp::new()));
+    kernel.register_service(Box::new(match audio {
+        Some(sink) => Dsp::with_audio(sink),
+        None => Dsp::new(),
+    }));
     kernel.register_service(Box::new(errf::ErrF));
     kernel.register_service(Box::new(Ro::new()));
     kernel.register_service(Box::new(stub::Stub::new("frd:u")));
