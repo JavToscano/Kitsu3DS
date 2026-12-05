@@ -16,6 +16,7 @@ macro_rules! debug_env {
 }
 
 pub mod format;
+pub mod lighting;
 pub mod pica;
 pub mod screen;
 pub mod shader;

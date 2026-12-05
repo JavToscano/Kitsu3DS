@@ -19,6 +19,33 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (iluminación por fragmento: hierba alta, modelos de Pokémon)
+
+- **Hierba alta negra y roja en la Ruta 101/102.** Esos dibujos (y 53 de 112 en ese fotograma)
+  usan la iluminación por fragmento del PICA: el combinador lee el color primario y secundario de
+  fragmento (fuentes 1 y 2), que no existían y se sustituían por el color de vértice (basura).
+  Nuevo módulo `kitsune-gpu/src/lighting.rs`, escrito a partir de los registros documentados en
+  3dbrew: luces (ambiente, difusa, dos especulares, direccional o posicional, dos caras), tablas
+  D0/D1/RR/RG/RB/FR/SP/DA con entrada, valor absoluto y escala, configuración del entorno de luz,
+  fresnel al alfa, recorte de brillos, factor geométrico y mapa de relieve (la textura como normal,
+  que es como el juego hace el sombreado tipo dibujo de los Pokémon). El rasterizador interpola
+  ahora el cuaternión de la normal y el vector de vista (18 atributos en vez de 11).
+- Las tablas de iluminación se guardan al final del estado de `gsp`; los estados anteriores se
+  siguen cargando (el juego vuelve a enviar las tablas en cada fotograma).
+- No implementado: sombras, mapa de tangentes, entrada `cos φ`.
+- **Puntitos negros.** Los que se veían sobre los modelos (p. ej. Poochyena en combate) eran de la
+  misma causa y ya no salen. Se probó además una cobertura de triángulos con aritmética entera y
+  regla de bordes; no cambiaba esos puntos y abría una grieta nueva, así que no se incluyó.
+
+Verificado en `boot` (no en hardware): arranque en frío hasta el combate con el binario nuevo
+(estados `tests/local/L0`…`L7.state`); hierba verde en la Ruta 101 y, con un estado del usuario,
+en la Ruta 102; Pokémon iniciales y Poochyena sombreados. Coste medido: 300 fotogramas del mapa en
+3,5 s frente a 3,3 s antes (medición local).
+
+Sin verificar: el agua del estanque de la Ruta 102 y la pantalla «Pokémon cercanos» del DexNav
+(reportadas por el usuario; no se logró llegar a ellas con entrada guiada). De noche el mapa sale
+ahora bastante más oscuro y azulado que antes; no se ha comparado con una consola.
+
 ## Actualización 2026-12-05 (franjas en la elección, combate nocturno, pantalla inferior centrada)
 
 - **Franjas verticales al seleccionar un Pokémon inicial.** El efecto de brillo copia el destino
@@ -43,9 +70,6 @@ pide el puerto `ssl:C` (Initialize `0x0001` y GenerateRandomData `0x0011`, 8 byt
 llamaba a `svcBreak`. Ahora `ssl:C` es un stub que responde con éxito (los 8 bytes quedan como
 estaban, no son aleatorios). Verificado en `boot`: menú → Guardar → Sí → vuelve al mapa. No se ha
 comprobado que la partida guardada se cargue después.
-
-Pendiente, reportado por el usuario: hierba alta negra y roja en la Ruta 101; puntitos negros
-en la imagen.
 
 ## Actualización 2026-12-04 (cierre al elegir el Pokémon inicial)
 

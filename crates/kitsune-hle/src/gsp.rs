@@ -452,6 +452,7 @@ impl HleService for Gsp {
                 .collect::<Vec<_>>(),
         );
         w.put(&self.lcd_force_black);
+        self.pica.save_lighting(w);
         Ok(())
     }
 
@@ -476,6 +477,7 @@ impl HleService for Gsp {
             })
             .collect::<Result<_>>()?;
         self.lcd_force_black = r.get()?;
+        self.pica.load_lighting(r)?;
         Ok(())
     }
 

@@ -12,6 +12,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::format::PixelFormat;
+use crate::lighting::{LUT_COUNT, Lighting, Luts, RawLuts, decode_luts};
 use crate::shader::{Registers, Shader, f24_to_f32};
 use crate::texture::{Sampler, Texture, TextureFormat, Wrap};
 use kitsune_errors::Result;
@@ -66,9 +67,12 @@ struct Vertex {
     /// Clip-space position.
     pos: [f32; 4],
     /// Interpolated attributes: color rgba (0..4), texcoord0 uvw (4..7), texcoord1 uv (7..9),
-    /// texcoord2 uv (9..11).
-    attr: [f32; 11],
+    /// texcoord2 uv (9..11), normal quaternion xyzw (11..15), view vector (15..18).
+    attr: [f32; NATTR],
 }
+
+/// Number of interpolated vertex attributes.
+const NATTR: usize = 18;
 
 /// Where the colour buffer lives; its pixels are held by the render thread.
 #[derive(Clone)]
@@ -717,6 +721,9 @@ pub struct Pica {
     /// The epoch at which each decoded texture was last compared with its source bytes.
     texture_checked: HashMap<(u32, usize, usize, u32), u64>,
     worker: RenderPool,
+    /// Fragment lighting look-up tables as written, and decoded (until one is written again).
+    lut_raw: Box<RawLuts>,
+    luts: Mutex<Option<Arc<Luts>>>,
     /// What has been done so far.
     pub stats: Stats,
     /// Log lines about skipped or unusual work (bounded).
@@ -778,6 +785,8 @@ impl Pica {
             texture_epoch: 0,
             texture_checked: HashMap::new(),
             worker: RenderPool::spawn(),
+            lut_raw: Box::new([[0; 256]; LUT_COUNT]),
+            luts: Mutex::new(None),
             stats: Stats::default(),
             notes: Vec::new(),
             trace: false,
@@ -1086,6 +1095,34 @@ impl Pica {
         Ok(())
     }
 
+    /// Writes the lighting look-up tables. They are kept apart from [`Pica::save_state`], at
+    /// the end of the owner's state, so snapshots older than fragment lighting still load.
+    pub fn save_lighting(&self, w: &mut kitsune_memory::state::Writer) {
+        w.put(&self.lut_raw);
+    }
+
+    /// Restores what [`Pica::save_lighting`] wrote, or clears the tables when `r` has nothing
+    /// left (an older snapshot).
+    pub fn load_lighting(&mut self, r: &mut kitsune_memory::state::Reader<'_>) -> Result<()> {
+        self.lut_raw = if r.is_empty() {
+            Box::new([[0; 256]; LUT_COUNT])
+        } else {
+            r.get()?
+        };
+        *self.luts.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    }
+
+    /// The light environment of the next draw, when fragment lighting is enabled.
+    fn lighting(&self) -> Option<Lighting> {
+        if self.regs[0x8F] & 1 == 0 {
+            return None;
+        }
+        let mut cache = self.luts.lock().unwrap_or_else(|e| e.into_inner());
+        let luts = cache.get_or_insert_with(|| Arc::from(decode_luts(&self.lut_raw)));
+        Lighting::from_regs(&self.regs[..], luts)
+    }
+
     /// Restores what [`Pica::save_state`] wrote. Cached render targets and decoded textures are
     /// dropped; they are rebuilt from memory on demand.
     pub fn load_state(&mut self, r: &mut kitsune_memory::state::Reader<'_>) -> Result<()> {
@@ -1167,6 +1204,17 @@ impl Pica {
                 self.flush(mem)?;
                 self.target = None;
                 self.depth = None;
+            }
+            // Lighting look-up table data goes to the entry GPUREG_LIGHTING_LUT_INDEX names
+            // (table in bits 8..=12, entry in bits 0..=7), which then moves on by one.
+            0x1C8..=0x1CF => {
+                let index = self.regs[0x1C5];
+                let (table, entry) = ((index >> 8) as usize & 0x1F, index as usize & 0xFF);
+                if table < LUT_COUNT {
+                    self.lut_raw[table][entry] = value & 0xFF_FFFF;
+                    *self.luts.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                self.regs[0x1C5] = (index & !0xFF) | ((entry as u32 + 1) & 0xFF);
             }
             0x280..=0x2AF => self.gs.write(id - 0x280, v, value),
             0x2B0..=0x2DF => self.vs.write(id - 0x2B0, v, value),
@@ -1619,6 +1667,26 @@ impl Pica {
             r[0x104],
             r[0x8F]
         ));
+        if self.regs[0x8F] & 1 != 0 {
+            let first = tris.first().map(|t| t[0].attr);
+            let r = &self.regs;
+            let line = format!(
+                "  light cfg {:#x} {:#x} abs {:#x} sel {:#x} scale {:#x} ambient {:#x} count {} \
+                 perm {:#x} light0 {:x?} quat {:.3?} view {:.3?}",
+                r[0x1C3],
+                r[0x1C4],
+                r[0x1D0],
+                r[0x1D1],
+                r[0x1D2],
+                r[0x1C0],
+                (r[0x1C2] & 7) + 1,
+                r[0x1D9],
+                &r[0x140..0x14C],
+                first.map(|a| [a[11], a[12], a[13], a[14]]),
+                first.map(|a| [a[15], a[16], a[17]]),
+            );
+            self.note(line);
+        }
         let (prepared, n, tested) = setup_triangles(&job.state, &tris);
         self.stats.triangles += n;
         self.stats.tested += tested;
@@ -1838,8 +1906,20 @@ impl Pica {
             );
         }
         let vp = r[0x68];
+        let lighting = self.lighting();
+        let program = compile_stages(&stages, r[0xE0], lighting.is_some());
+        let uses_light = lighting.is_some() && program.iter().any(|c| c.reads(8) || c.reads(9));
+        if let Some(unit) = lighting
+            .as_ref()
+            .and_then(Lighting::bump_unit)
+            .filter(|_| uses_light)
+        {
+            uses_tex[unit] = true;
+        }
         DrawState {
-            program: compile_stages(&stages, r[0xE0]),
+            uses_light,
+            program,
+            lighting,
             buffer_color: unpack_color(r[0xFD]),
             tex2_uses_tc1: r[0x80] & (1 << 13) != 0,
             uses_tex,
@@ -1897,6 +1977,8 @@ fn decode_outputs(map: &[u32; 7], out: &VertexRegs) -> Vertex {
                 0xF => v.attr[8] = val,
                 0x16 => v.attr[9] = val,
                 0x17 => v.attr[10] = val,
+                4..=7 => v.attr[(sem + 7) as usize] = val,
+                0x12..=0x14 => v.attr[(sem - 3) as usize] = val,
                 _ => {}
             }
         }
@@ -2185,13 +2267,13 @@ fn geometry_main(jobs: &std::sync::mpsc::Receiver<GeometryMsg>, shared: &PoolSha
 struct Prepared {
     s: [[f32; 3]; 3],
     /// Attributes divided by clip-space w, for perspective-correct interpolation.
-    aow: [[f32; 11]; 3],
+    aow: [[f32; NATTR]; 3],
     inv_w: [f32; 3],
     /// All three vertices have the same w: attributes are linear in screen space.
     affine: bool,
     /// Raw vertex attributes, and their differences from the third vertex's.
-    attr: [[f32; 11]; 3],
-    da: [[f32; 11]; 2],
+    attr: [[f32; NATTR]; 3],
+    da: [[f32; NATTR]; 2],
     inv_area: f32,
     edges: [[f32; 3]; 2],
     /// Inclusive window-space bounds (y counts from the bottom).
@@ -2265,10 +2347,24 @@ fn prepare(st: &DrawState, tri: &[Vertex; 3]) -> Option<Prepared> {
     if min_x > max_x || min_y > max_y {
         return None;
     }
-    let mut aow = [[0.0f32; 11]; 3];
-    for (i, v) in tri.iter().enumerate() {
-        for k in 0..11 {
-            aow[i][k] = v.attr[k] * inv_w[i];
+    let mut attrs = [tri[0].attr, tri[1].attr, tri[2].attr];
+    if st.lighting.is_some() {
+        // A quaternion and its negative are the same rotation: bring the three to the same
+        // side so interpolating between them does not pass through zero.
+        let [first, rest @ ..] = &mut attrs;
+        for other in rest {
+            let dot: f32 = (11..15).map(|k| first[k] * other[k]).sum();
+            if dot < 0.0 {
+                for q in &mut other[11..15] {
+                    *q = -*q;
+                }
+            }
+        }
+    }
+    let mut aow = [[0.0f32; NATTR]; 3];
+    for (i, v) in attrs.iter().enumerate() {
+        for k in 0..NATTR {
+            aow[i][k] = v[k] * inv_w[i];
         }
     }
     // Barycentric weights are linear in the pixel position: w = (a * x + b * y + c) / area.
@@ -2286,11 +2382,11 @@ fn prepare(st: &DrawState, tri: &[Vertex; 3]) -> Option<Prepared> {
     ];
     let affine = (inv_w[0] - inv_w[1]).abs() <= inv_w[0] * 1e-6
         && (inv_w[0] - inv_w[2]).abs() <= inv_w[0] * 1e-6;
-    let mut raw = [[0.0f32; 11]; 3];
-    let mut da = [[0.0f32; 11]; 2];
-    for k in 0..11 {
-        for (i, v) in tri.iter().enumerate() {
-            raw[i][k] = v.attr[k];
+    let mut raw = [[0.0f32; NATTR]; 3];
+    let mut da = [[0.0f32; NATTR]; 2];
+    for k in 0..NATTR {
+        for (i, v) in attrs.iter().enumerate() {
+            raw[i][k] = v[k];
         }
         da[0][k] = raw[0][k] - raw[2][k];
         da[1][k] = raw[1][k] - raw[2][k];
@@ -2326,8 +2422,12 @@ struct FragBatch {
     /// Texture coordinates of each fragment for the three units.
     uv: [[[f32; 2]; BATCH]; 3],
     /// Combiner inputs by slot (see [`CStage`]): 0 primary colour, 1-3 textures, 4 zero,
-    /// 5 buffer, 6 stage constant, 7 previous stage (the pipeline's result at the end).
-    slots: [[[f32; 4]; BATCH]; 8],
+    /// 5 buffer, 6 stage constant, 7 previous stage (the pipeline's result at the end),
+    /// 8 and 9 the primary and secondary colours of fragment lighting.
+    slots: [[[f32; 4]; BATCH]; 10],
+    /// Normal quaternion and view vector of each fragment, for lighting.
+    quat: [[f32; 4]; BATCH],
+    view: [[f32; 3]; BATCH],
     /// The three inputs of the stage being evaluated, and scratch for a separate alpha function.
     inp: [[[f32; 4]; BATCH]; 3],
     tmp: [[f32; 4]; BATCH],
@@ -2341,7 +2441,9 @@ impl FragBatch {
             d24: [0; BATCH],
             depth: [0.0; BATCH],
             uv: [[[0.0; 2]; BATCH]; 3],
-            slots: [[[0.0; 4]; BATCH]; 8],
+            slots: [[[0.0; 4]; BATCH]; 10],
+            quat: [[0.0; 4]; BATCH],
+            view: [[0.0; 3]; BATCH],
             inp: [[[0.0; 4]; BATCH]; 3],
             tmp: [[0.0; 4]; BATCH],
         })
@@ -2403,12 +2505,12 @@ fn raster_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>, fb: &
             let mut w0 = w0_start + d0 * skip;
             let mut w1 = w1_start + d1 * skip;
             // Affine triangles step their attributes with one addition per pixel.
-            let mut cur = [0.0f32; 11];
-            let mut gx = [0.0f32; 11];
+            let mut cur = [0.0f32; NATTR];
+            let mut gx = [0.0f32; NATTR];
             // All attributes are interpolated, needed or not: nothing reads the others, and
             // fixed lanes compute the lot in less time than picking the needed ones takes.
             if p.affine {
-                for k in 0..11 {
+                for k in 0..NATTR {
                     cur[k] = p.attr[2][k] + p.da[0][k] * w0 + p.da[1][k] * w1;
                     gx[k] = p.da[0][k] * d0 + p.da[1][k] * d1;
                 }
@@ -2439,7 +2541,7 @@ fn raster_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>, fb: &
                             // Perspective-correct attributes.
                             let den = w0 * p.inv_w[0] + w1 * p.inv_w[1] + w2 * p.inv_w[2];
                             let inv = 1.0 / den;
-                            for k in 0..11 {
+                            for k in 0..NATTR {
                                 attr[k] =
                                     (w0 * p.aow[0][k] + w1 * p.aow[1][k] + w2 * p.aow[2][k]) * inv;
                             }
@@ -2461,6 +2563,8 @@ fn raster_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>, fb: &
                         } else {
                             [attr[9], attr[10]]
                         };
+                        fb.quat[j] = [attr[11], attr[12], attr[13], attr[14]];
+                        fb.view[j] = [attr[15], attr[16], attr[17]];
                         fb.n = j + 1;
                         if fb.n == BATCH {
                             shade(st, band, fb);
@@ -2468,7 +2572,7 @@ fn raster_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>, fb: &
                     }
                 }
                 if p.affine {
-                    for k in 0..11 {
+                    for k in 0..NATTR {
                         cur[k] += gx[k];
                     }
                 }
@@ -2514,7 +2618,7 @@ fn clip(poly: &[Vertex], plane: usize) -> Vec<Vertex> {
             for k in 0..4 {
                 v.pos[k] = a.pos[k] + (b.pos[k] - a.pos[k]) * t;
             }
-            for k in 0..11 {
+            for k in 0..NATTR {
                 v.attr[k] = a.attr[k] + (b.attr[k] - a.attr[k]) * t;
             }
             out.push(v);
@@ -2578,6 +2682,9 @@ struct Stage {
 struct DrawState {
     /// The active combiner stages, in order.
     program: Vec<CStage>,
+    /// Fragment lighting, when enabled, and whether any stage reads its colours.
+    lighting: Option<Lighting>,
+    uses_light: bool,
     buffer_color: [f32; 4],
     tex2_uses_tc1: bool,
     uses_tex: [bool; 3],
@@ -2640,6 +2747,15 @@ fn shade(st: &DrawState, band: &mut Band<'_>, fb: &mut FragBatch) {
             // No stage reads a unit that is not in use.
             _ if !st.uses_tex[u] => {}
             _ => out.fill(ZERO),
+        }
+    }
+    if let Some(lighting) = st.lighting.as_ref().filter(|_| st.uses_light) {
+        let bump = lighting.bump_unit();
+        for j in 0..n {
+            let texel = bump.map(|unit| fb.slots[unit + 1][j]);
+            let (primary, secondary) = lighting.shade(fb.quat[j], fb.view[j], texel);
+            fb.slots[8][j] = primary;
+            fb.slots[9][j] = secondary;
         }
     }
     texenv(st, fb, n);
@@ -2778,8 +2894,12 @@ impl CStage {
     }
 }
 
-fn slot_of(id: u32, stage: usize) -> u8 {
+fn slot_of(id: u32, stage: usize, lit: bool) -> u8 {
     match id {
+        // The fragment lighting colours; with lighting off the primary one reads as the
+        // vertex colour, as before lighting was implemented.
+        1 if lit => 8,
+        2 if lit => 9,
         0 | 1 => 0,
         3 => 1,
         4 => 2,
@@ -2822,7 +2942,7 @@ fn alpha_select(op: u32) -> (u8, bool) {
     }
 }
 
-fn compile_stages(stages: &[Stage; 6], update: u32) -> Vec<CStage> {
+fn compile_stages(stages: &[Stage; 6], update: u32, lit: bool) -> Vec<CStage> {
     let mut out = Vec::new();
     for (i, st) in stages.iter().enumerate() {
         if st.identity {
@@ -2845,10 +2965,10 @@ fn compile_stages(stages: &[Stage; 6], update: u32) -> Vec<CStage> {
             buffer_alpha: false,
         };
         for k in 0..3 {
-            c.rgb_slot[k] = slot_of((st.source >> (4 * k)) & 0xF, i);
+            c.rgb_slot[k] = slot_of((st.source >> (4 * k)) & 0xF, i, lit);
             let (sel, inv) = rgb_select((st.operand >> (4 * k)) & 0xF);
             c.rgb_sel[k] = sel;
-            c.a_slot[k] = slot_of((st.source >> (16 + 4 * k)) & 0xF, i);
+            c.a_slot[k] = slot_of((st.source >> (16 + 4 * k)) & 0xF, i, lit);
             let (asel, ainv) = alpha_select((st.operand >> (12 + 4 * k)) & 7);
             c.a_sel[k] = asel;
             for lane in 0..4 {
@@ -2957,7 +3077,7 @@ fn texenv(st: &DrawState, fb: &mut FragBatch, n: usize) {
             }
         }
         if cfg.buffer_rgb || cfg.buffer_alpha {
-            let [.., buffer, _, previous] = slots;
+            let [_, _, _, _, _, buffer, _, previous, ..] = slots;
             if !buffer_written && !(cfg.buffer_rgb && cfg.buffer_alpha) {
                 buffer[..n].fill(st.buffer_color);
             }
@@ -3058,7 +3178,11 @@ mod bench {
             let st = p.draw_state([Some((tex, sampler)), None, None], w, h);
             let corner = |x: f32, y: f32, u: f32, v: f32| Vertex {
                 pos: [x, y, -0.5, 1.0],
-                attr: [1.0, 1.0, 1.0, 1.0, u, v, 0.0, 0.0, 0.0, 0.0, 0.0],
+                attr: {
+                    let mut attr = [0.0; NATTR];
+                    attr[..6].copy_from_slice(&[1.0, 1.0, 1.0, 1.0, u, v]);
+                    attr
+                },
             };
             let quad = [
                 [
