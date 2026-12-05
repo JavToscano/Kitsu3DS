@@ -37,9 +37,15 @@ Two workspace rules get in the way:
   grow one kind of instruction at a time, each step checked against the interpreter.
 - Thumb code, the debugging aids (tracing, coverage, watched addresses) and the tail of a
   time slice shorter than the next block go to the interpreter.
-- Code that changes: a block remembers the words it was translated from. The memory's code
-  epoch (which changes on any write to an executable page and on any mapping change) tells
-  when to compare them again; a block leaves as soon as a write of its own changes the epoch.
+- Code that changes: the memory's code epoch changes on any write to an executable page and
+  on any mapping change. When it does, every translation is discarded and what still runs is
+  translated again as it is reached (measured: no change at all in 600 frames of play, many
+  while the game loads). A block leaves as soon as a write of its own changes the epoch.
+- Blocks are linked: a way out of a block that always continues at the same address is made
+  to jump straight to the block that starts there the first time it is taken. A count of the
+  instructions left in the time slice travels in a host register; a block takes its length
+  off on the way in and does not start if that is more than what is left, so a slice still
+  ends exactly where the interpreter would end it.
 - `kitsune-jit` is the third crate that overrides the workspace lint (after `kitsune-gl`,
   ADR-014, and `kitsune-android`, ADR-015): `unsafe_code = "allow"`, with
   `unsafe_op_in_unsafe_fn` and Clippy's `undocumented_unsafe_blocks` denied. The `unsafe` is:

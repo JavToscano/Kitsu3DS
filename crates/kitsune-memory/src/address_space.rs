@@ -427,6 +427,30 @@ impl AddressSpace {
         }
     }
 
+    /// Where the host keeps the bytes of the page that holds `address`, for a caller that
+    /// reads them (or, with `write`, writes them) itself instead of through this type, as
+    /// translated code does. `None` if the page is not mapped with that permission, and also
+    /// when an access must not go unseen: a watch or the write journal is on, or the write
+    /// would be to a page that holds code. The answer holds until the code epoch changes or
+    /// a watch or the journal starts.
+    pub fn host_page(&mut self, address: u32, write: bool) -> Option<*mut u8> {
+        if self.observing || !self.read_watched.is_empty() {
+            return None;
+        }
+        let page = self.pages[(address / PAGE_SIZE) as usize].as_mut()?;
+        let allowed = if write {
+            page.perm.contains(Perm::W) && !page.perm.contains(Perm::X)
+        } else {
+            page.perm.contains(Perm::R)
+        };
+        allowed.then_some(page.data.as_mut_ptr())
+    }
+
+    /// Whether writes are being recorded (a watched address or the journal).
+    pub fn observes_writes(&self) -> bool {
+        self.observing
+    }
+
     /// Reads `len` bytes (read permission required on every page touched).
     pub fn read_bytes(&self, address: u32, len: usize) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(len);

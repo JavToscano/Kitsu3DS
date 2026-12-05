@@ -112,6 +112,21 @@ impl Arena {
         Some(at)
     }
 
+    /// Replaces the instruction at `at`, which was written before.
+    pub fn patch(&mut self, at: usize, word: u32) {
+        assert!(at < self.used);
+        // SAFETY: `at` is inside the written part of the mapping; as for `push`, the mapping
+        // is ours alone and no translated code runs while this writes.
+        unsafe {
+            #[cfg(target_vendor = "apple")]
+            pthread_jit_write_protect_np(0);
+            self.base.add(at).write(word);
+            #[cfg(target_vendor = "apple")]
+            pthread_jit_write_protect_np(1);
+        }
+        self.flush(at, 1);
+    }
+
     /// Tells the processor that `len` instructions from `at` are new.
     fn flush(&self, at: usize, len: usize) {
         #[cfg(target_vendor = "apple")]

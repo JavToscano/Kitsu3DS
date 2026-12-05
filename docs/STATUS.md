@@ -20,6 +20,34 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (código nativo: bloques enlazados y memoria sin llamadas)
+
+- **Qué cambió.** Dos cosas en `kitsune-jit`. (1) Una salida de bloque que siempre continúa
+  en la misma dirección salta directamente al bloque siguiente la primera vez que se toma,
+  sin volver a Rust; lo que queda del turno viaja en un registro del procesador y un bloque
+  no empieza si no cabe, así que los turnos siguen acabando donde los acaba el intérprete.
+  (2) Las cargas y guardados traducidos miran una lista de páginas en el contexto y acceden
+  a la memoria del juego directamente; solo llaman a Rust la primera vez que tocan una
+  página, cuando el acceso cruza dos, o cuando la página tiene código o hay algo vigilando
+  la memoria (`AddressSpace::host_page` dice cuándo se puede).
+- **Código que cambia.** Medido: la época de código no cambia ni una vez en 600 fotogramas
+  de juego; cuando cambia se descarta toda la traducción.
+- **Comprobado (Mac, local).** La prueba de programas aleatorios sigue pasando; hashes y
+  pantallas de los catorce estados, iguales a los del intérprete.
+- **Medido (Mac, local, 200 millones de instrucciones del juego).** Exterior: intérprete
+  1061 ms, traducido 554 ms. Combate: 1176 ms y 585 ms. Es 1,9-2,0 veces más rápido (la
+  versión anterior, 1,4).
+- **Medido (AYN Thor, local, combate a velocidad normal, 5 s).** Hilo de emulación: 18,0
+  miles de millones de instrucciones y 9,9 de ciclos (intérprete: 23,6 y 10,8). El perfil
+  de ese hilo dice por qué baja poco: el código del juego es ya solo un tercio de sus ciclos
+  (9 % código traducido, 22 % instrucciones que aún pasan por el intérprete y la búsqueda
+  de bloques); el resto es preparar los dibujos (`Pica::draw` 11 %, copias de memoria 13 %),
+  el núcleo y el controlador gráfico.
+- **Qué falta.** Lo que aún pasa por el intérprete (coma flotante 17 % de las instrucciones,
+  transferencias de varios registros 4 %, saltos por registro 2 %). Y, para el calor, lo
+  que más pesa sigue fuera de este hilo: los seis hilos de vértices suman tres veces más
+  trabajo que él.
+
 ## Actualización 2026-12-05 (el código del juego se traduce a código nativo: primera versión)
 
 - **Qué hay.** Un crate nuevo, `kitsune-jit` (ADR-016), traduce el código ARM del juego a

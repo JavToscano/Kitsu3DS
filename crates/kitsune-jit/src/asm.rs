@@ -25,6 +25,8 @@ pub const ZR: u32 = 31;
 pub enum Sh {
     /// Left.
     Lsl = 0,
+    /// Right, zeros in.
+    Lsr = 1,
 }
 
 /// A forward branch waiting for its target.
@@ -97,6 +99,22 @@ impl Asm {
             Sh::Lsl,
             0,
         );
+    }
+
+    /// `rd = rn - (rm shifted)`.
+    pub fn sub_shifted(&mut self, rd: u32, rn: u32, rm: u32, sh: Sh, amount: u32) {
+        self.shifted(0x4B00_0000, rd, rn, rm, sh, amount);
+    }
+
+    /// `rd = value` (64-bit), in one to four instructions.
+    pub fn mov_imm_x(&mut self, rd: u32, value: u64) {
+        self.put(0xD280_0000 | ((value as u32 & 0xFFFF) << 5) | rd);
+        for part in 1..4 {
+            let bits = (value >> (16 * part)) as u32 & 0xFFFF;
+            if bits != 0 {
+                self.put(0xF280_0000 | (part << 21) | (bits << 5) | rd);
+            }
+        }
     }
 
     /// `rd = rn + rm + carry`, optionally setting the flags.
@@ -175,7 +193,56 @@ impl Asm {
 
     /// `rd` = bit `bit` of `rn`.
     pub fn bit(&mut self, rd: u32, rn: u32, bit: u32) {
-        self.put(0x5300_0000 | (bit << 16) | (bit << 10) | (rn << 5) | rd);
+        self.field(rd, rn, bit, 1);
+    }
+
+    /// `rd` = the `width` bits of `rn` from bit `low` up.
+    pub fn field(&mut self, rd: u32, rn: u32, low: u32, width: u32) {
+        self.put(0x5300_0000 | (low << 16) | ((low + width - 1) << 10) | (rn << 5) | rd);
+    }
+
+    /// `rd = rn + (rm << amount)` (64-bit).
+    pub fn add_x_shifted(&mut self, rd: u32, rn: u32, rm: u32, amount: u32) {
+        self.put(0x8B00_0000 | (rm << 16) | (amount << 10) | (rn << 5) | rd);
+    }
+
+    /// `rd = rn + 4096` (64-bit).
+    pub fn add_x_page(&mut self, rd: u32, rn: u32) {
+        self.put(0x9140_0400 | (rn << 5) | rd);
+    }
+
+    /// `rd = rn ^ rm` (64-bit).
+    pub fn eor_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.put(0xCA00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    /// Loads two 64-bit registers from `rn + offset`.
+    pub fn load_pair_at(&mut self, a: u32, b: u32, rn: u32, offset: u32) {
+        self.put(0xA940_0000 | ((offset / 8) << 15) | (b << 10) | (rn << 5) | a);
+    }
+
+    /// Loads (`load`) or stores `1 << width` bytes at `rn + rm` (64-bit registers; the value
+    /// is the 32-bit `rt`, zero-extended when loaded).
+    pub fn transfer_indexed(&mut self, load: bool, width: u32, rt: u32, rn: u32, rm: u32) {
+        let base = 0x3820_6800 | (width << 30) | (u32::from(load) << 22);
+        self.put(base | (rm << 16) | (rn << 5) | rt);
+    }
+
+    /// `rt` = the host's flags, in bits 31-28.
+    pub fn get_flags(&mut self, rt: u32) {
+        self.put(0xD53B_4200 | rt);
+    }
+
+    /// A jump to be given its target later, taken if the 64-bit `rt` is not zero.
+    pub fn cbnz_x(&mut self, rt: u32) -> Patch {
+        self.put(0xB500_0000 | rt);
+        Patch(self.here() - 1)
+    }
+
+    /// A jump to be given its target later, taken if bit 12 of `rt` is set.
+    pub fn tbnz_bit12(&mut self, rt: u32) -> Patch {
+        self.put(0x3760_0000 | rt);
+        Patch(self.here() - 1)
     }
 
     /// `rd = 1` if `cond` holds, else 0.
@@ -257,7 +324,7 @@ impl Asm {
 
     /// Jumps by `words` instructions from this one.
     pub fn b(&mut self, words: i64) {
-        self.put(0x1400_0000 | (words as u32 & 0x03FF_FFFF));
+        self.put(jump(words));
     }
 
     /// A jump to be given its target later, taken if `cond` holds.
@@ -282,12 +349,17 @@ impl Asm {
     pub fn land(&mut self, patch: Patch) {
         let words = (self.here() - patch.0) as u32;
         let word = &mut self.code[patch.0];
-        if *word >> 24 == 0xB7 {
+        if *word & 0x7E00_0000 == 0x3600_0000 {
             *word |= (words & 0x3FFF) << 5;
         } else {
             *word |= (words & 0x7_FFFF) << 5;
         }
     }
+}
+
+/// The word of a jump by `words` instructions from itself.
+pub fn jump(words: i64) -> u32 {
+    0x1400_0000 | (words as u32 & 0x03FF_FFFF)
 }
 
 #[cfg(test)]
@@ -322,6 +394,19 @@ mod tests {
         assert_eq!(one(|a| a.add_imm(0, 1, 8, false, false)), 0x1100_2020);
         assert_eq!(one(|a| a.cmp_zero(11)), 0x7100_017F);
         assert_eq!(one(|a| a.ret()), 0xD65F_03C0);
+        assert_eq!(one(|a| a.field(10, 1, 12, 8)), 0x530C_4C2A);
+        assert_eq!(one(|a| a.add_x_shifted(10, 20, 10, 4)), 0x8B0A_128A);
+        assert_eq!(one(|a| a.add_x_page(10, 10)), 0x9140_054A);
+        assert_eq!(one(|a| a.eor_x(11, 11, 9)), 0xCA09_016B);
+        assert_eq!(one(|a| a.load_pair_at(11, 12, 10, 64)), 0xA944_314B);
+        assert_eq!(one(|a| a.transfer_indexed(true, 2, 0, 12, 13)), 0xB86D_6980);
+        assert_eq!(
+            one(|a| a.transfer_indexed(false, 0, 2, 12, 13)),
+            0x382D_6982
+        );
+        assert_eq!(one(|a| a.get_flags(22)), 0xD53B_4216);
+        assert_eq!(one(|a| a.sub_shifted(9, 9, 0, Sh::Lsr, 8)), 0x4B40_2129);
+        assert_eq!(one(|a| a.mov_imm_x(2, 0x1234)), 0xD282_4682);
     }
 
     #[test]
@@ -329,6 +414,13 @@ mod tests {
         let mut a = Asm::default();
         a.mov_imm(9, 0x0010_0004);
         assert_eq!(a.code, [0x52A0_0209, 0x7280_0089]);
+    }
+
+    #[test]
+    fn a_wide_address_is_built_in_parts() {
+        let mut a = Asm::default();
+        a.mov_imm_x(2, 0x0001_2345_0000_6789);
+        assert_eq!(a.code, [0xD28C_F122, 0xF2C4_68A2, 0xF2E0_0022]);
     }
 
     #[test]
