@@ -2263,6 +2263,11 @@ fn geometry_main(jobs: &std::sync::mpsc::Receiver<GeometryMsg>, shared: &PoolSha
     }
 }
 
+/// Subpixel positions per pixel (four fraction bits).
+const SUBPIXEL: i64 = 16;
+/// Largest subpixel coordinate kept, so edge functions stay far inside an `i64`.
+const MAX_FIXED: f32 = (1u64 << 28) as f32;
+
 /// Screen-space setup data for one triangle.
 struct Prepared {
     s: [[f32; 3]; 3],
@@ -2276,6 +2281,11 @@ struct Prepared {
     da: [[f32; NATTR]; 2],
     inv_area: f32,
     edges: [[f32; 3]; 2],
+    /// Integer edge functions `[a, b, c]` over positions in subpixels, one per vertex (the edge
+    /// opposite to it): a pixel is covered when all three are non-negative at its centre.
+    cover: [[i64; 3]; 3],
+    /// One over twice the triangle's area in subpixels: turns an edge function into a weight.
+    inv_area2: f32,
     /// Inclusive window-space bounds (y counts from the bottom).
     min_x: i32,
     max_x: i32,
@@ -2324,11 +2334,39 @@ fn prepare(st: &DrawState, tri: &[Vertex; 3]) -> Option<Prepared> {
             depth,
         ];
     }
-    let area =
-        (s[1][0] - s[0][0]) * (s[2][1] - s[0][1]) - (s[2][0] - s[0][0]) * (s[1][1] - s[0][1]);
-    if area == 0.0 {
+    // Positions snap to sixteenths of a pixel, and coverage is decided on those with integer
+    // edge functions, so two triangles sharing an edge agree exactly on the pixels along it.
+    let mut fixed = [[0i64; 2]; 3];
+    for (f, p) in fixed.iter_mut().zip(&mut s) {
+        for k in 0..2 {
+            f[k] = (p[k] * SUBPIXEL as f32)
+                .round()
+                .clamp(-MAX_FIXED, MAX_FIXED) as i64;
+            p[k] = f[k] as f32 / SUBPIXEL as f32;
+        }
+    }
+    let [f0, f1, f2] = fixed;
+    let area2 = (f1[0] - f0[0]) * (f2[1] - f0[1]) - (f2[0] - f0[0]) * (f1[1] - f0[1]);
+    if area2 == 0 {
         return None;
     }
+    let area = area2 as f32 / (SUBPIXEL * SUBPIXEL) as f32;
+    let sign = area2.signum();
+    let cover = [(f1, f2), (f2, f0), (f0, f1)].map(|(a, b)| {
+        let (ea, eb) = (sign * (a[1] - b[1]), sign * (b[0] - a[0]));
+        // A pixel centre exactly on an edge: when blending, it must be drawn by only one of
+        // the two triangles the edge separates, or it is blended twice (a line of darker dots
+        // along the diagonal of a translucent quad). Their edge functions there are opposite,
+        // so the signs of the coefficients pick exactly one. Opaque triangles keep the edge
+        // on both sides: drawing it twice changes nothing, and meshes whose pieces do not
+        // meet at shared vertices show no cracks.
+        let owned = !st.blend || ea > 0 || (ea == 0 && eb > 0);
+        [
+            ea,
+            eb,
+            sign * (a[0] * b[1] - b[0] * a[1]) - i64::from(!owned),
+        ]
+    });
     match st.cull {
         1 if area > 0.0 => return None,
         2 if area < 0.0 => return None,
@@ -2400,6 +2438,8 @@ fn prepare(st: &DrawState, tri: &[Vertex; 3]) -> Option<Prepared> {
         da,
         inv_area: 1.0 / area,
         edges,
+        cover,
+        inv_area2: 1.0 / area2.abs() as f32,
         min_x,
         max_x,
         min_y,
@@ -2501,9 +2541,14 @@ fn raster_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>, fb: &
             }
             // One pixel of slack on each side absorbs rounding; the per-pixel test stays.
             let (first_x, last_x) = (p.min_x + (lo - 1).max(0), (p.min_x + hi + 1).min(p.max_x));
+            let (cx, cy) = (
+                SUBPIXEL * i64::from(first_x) + SUBPIXEL / 2,
+                SUBPIXEL * i64::from(y) + SUBPIXEL / 2,
+            );
+            let mut e = p.cover.map(|[a, b, c]| a * cx + b * cy + c);
+            let step = p.cover.map(|[a, ..]| a * SUBPIXEL);
             let skip = (first_x - p.min_x) as f32;
-            let mut w0 = w0_start + d0 * skip;
-            let mut w1 = w1_start + d1 * skip;
+            let (w0, w1) = (w0_start + d0 * skip, w1_start + d1 * skip);
             // Affine triangles step their attributes with one addition per pixel.
             let mut cur = [0.0f32; NATTR];
             let mut gx = [0.0f32; NATTR];
@@ -2519,8 +2564,10 @@ fn raster_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>, fb: &
             let depth_enabled = dm & 1 != 0;
             let row_base = (row as usize - band.first_row) * band.width;
             for x in first_x..=last_x {
-                let w2 = 1.0 - w0 - w1;
-                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                if e[0] >= 0 && e[1] >= 0 && e[2] >= 0 {
+                    let w0 = e[0] as f32 * p.inv_area2;
+                    let w1 = e[1] as f32 * p.inv_area2;
+                    let w2 = 1.0 - w0 - w1;
                     let depth = if depth_enabled {
                         w0 * p.s[0][2] + w1 * p.s[1][2] + w2 * p.s[2][2]
                     } else {
@@ -2576,8 +2623,9 @@ fn raster_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>, fb: &
                         cur[k] += gx[k];
                     }
                 }
-                w0 += d0;
-                w1 += d1;
+                for i in 0..3 {
+                    e[i] += step[i];
+                }
             }
         }
         // No pixel is covered twice by one triangle, so its fragments can wait for each other;

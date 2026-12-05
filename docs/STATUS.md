@@ -19,6 +19,24 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (puntitos oscuros en la diagonal de la pantalla)
+
+Síntoma (reportado como «al lanzar un ataque va dejando puntitos en su trayectoria»): durante
+Ascuas, una fila de píxeles oscuros sueltos cruzaba la pantalla. No seguían al ataque: estaban en
+la diagonal de la pantalla. El velo translúcido que oscurece la escena es un rectángulo de dos
+triángulos, y los píxeles cuyo centro cae justo en el borde común se dibujaban (y mezclaban) dos
+veces, porque la cobertura se decidía con pesos en coma flotante y `>= 0` en los tres bordes.
+
+Arreglo (`pica.rs`, `prepare`/`raster_band`): las posiciones se ajustan a 1/16 de píxel y la
+cobertura se decide con funciones de borde enteras. Con mezcla activa, un píxel sobre un borde
+pertenece solo a uno de los dos triángulos (según el signo de los coeficientes del borde). Sin
+mezcla el borde sigue contando para ambos: pintarlo dos veces no cambia nada y, con la regla
+estricta, un modelo opaco mostraba una grieta de un píxel. La regla exacta del hardware no está
+documentada; esta elección no se ha comparado con una consola.
+
+Verificado en `boot`: Ascuas en el combate sin los puntos; combate, elección de inicial, Ruta 101,
+Ruta 102 de noche, camión y casa sin cambios visibles. 300 fotogramas del mapa en 3,7 s.
+
 ## Actualización 2026-12-05 (iluminación por fragmento: hierba alta, modelos de Pokémon)
 
 - **Hierba alta negra y roja en la Ruta 101/102.** Esos dibujos (y 53 de 112 en ese fotograma)
