@@ -90,4 +90,9 @@ Two workspace rules get in the way:
   several registers, branches to a register, loads at a register offset, signed and literal
   loads): same checks, same results as the interpreter; about 2.3 to 2.5 times the
   interpreter's speed on the development Mac for the game's code alone.
+- Single-precision floating point: the host's operation stands only when no operand is a
+  denormal and the result is a zero or a normal number; everything else goes to the
+  interpreter before anything changed. Random programs heavy in floating point, with NaNs,
+  infinities and denormals in the registers, agree with the interpreter; about 4 times the
+  interpreter's speed on the development Mac for the game's code alone.
 - Sound, long play sessions, other devices: Pending.

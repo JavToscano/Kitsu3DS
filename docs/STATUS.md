@@ -20,6 +20,45 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (código nativo: coma flotante)
+
+El traductor emite ya código propio para la coma flotante de precisión simple: suma, resta,
+producto, división, las multiplicaciones acumuladas, raíz, valor absoluto, negación,
+comparaciones, conversiones con enteros (hacia cero), `VLDR`/`VSTR`, `VLDM`/`VSTM`
+(`VPUSH`/`VPOP`), movimientos con los registros enteros y la lectura de FPSCR (incluidas las
+banderas de una comparación). La operación del procesador anfitrión vale como resultado solo
+en el caso corriente (ningún operando denormal, resultado cero o normal); NaN, infinitos,
+denormales, desbordamientos, FPSCR con modos no soportados o la unidad apagada van al
+intérprete antes de cambiar nada. La doble precisión sigue en el intérprete.
+
+De paso, la prueba aleatoria contra el intérprete:
+
+- ahora sigue tras cada instrucción que falla (antes un fallo temprano acababa el programa y
+  la cobertura real era mucho menor de lo que su comprobación daba a entender: contaba
+  acumulado); compara unas 80 000 instrucciones por ejecución, con un segundo programa
+  cargado de coma flotante con valores incómodos (NaN, infinitos, denormales, límites);
+- destapó un pánico del intérprete: convertir a doble un entero guardado en s16-s31 leía fuera
+  del banco de registros. Corregido, con su prueba en `kitsune-arm`.
+
+Comprobado: hashes de estado e imágenes iguales a los del intérprete (600 cuadros desde dos
+estados, 400 desde otros doce); 282 pruebas, fmt y clippy (Mac y Android) limpios.
+
+Medido (Mac de desarrollo, por 200 M de instrucciones del juego, local):
+
+| | mundo (L7) | batalla |
+|---|---|---|
+| intérprete | 1062 ms | 1162 ms |
+| traductor, paso anterior | 458 ms | 452 ms |
+| traductor, con coma flotante | 261 ms | 308 ms |
+
+Quedan en el intérprete, dentro de los bloques, el 3-4 % de las instrucciones.
+
+AYN Thor (batalla, modo normal, 5 s, una medición): hilo de emulación 14,0 mil M de
+instrucciones y 9,1 mil M de ciclos (intérprete 23,6 / 10,8). El código del juego ya es una
+parte pequeña de ese hilo; lo que pesa es dibujar (`Pica::draw`, copias de memoria) y, sobre
+todo, los hilos de geometría (65,7 mil M de instrucciones, 24,6 mil M de ciclos). Velocidad
+percibida, sonido y temperatura en sesiones largas: Pending.
+
 ## Actualización 2026-12-05 (código nativo: transferencias de varios registros y saltos por registro)
 
 El traductor (`kitsune-jit`, ADR-016) ya no deja al intérprete:

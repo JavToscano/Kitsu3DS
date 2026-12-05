@@ -265,7 +265,9 @@ impl Cpu {
         self.vfp.s[usize::from(i)] = v.to_bits();
     }
     fn d_f64(&self, i: u8) -> f64 {
-        let i = usize::from(i) * 2;
+        // (A conversion from an integer names a single-precision register, up to 31, where
+        // the others name a double: its value as a double is read too, and not used.)
+        let i = usize::from(i & 15) * 2;
         f64::from_bits((u64::from(self.vfp.s[i + 1]) << 32) | u64::from(self.vfp.s[i]))
     }
     fn set_d_f64(&mut self, i: u8, v: f64) {

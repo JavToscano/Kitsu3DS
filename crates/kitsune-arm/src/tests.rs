@@ -766,3 +766,12 @@ fn the_by_address_cache_follows_code_that_changes() {
     );
     assert_eq!(run_at(&mut mem, 0x0020_0000), 7);
 }
+
+/// The integer a conversion to double precision reads can sit in any single-precision
+/// register, also those past the fifteenth.
+#[test]
+fn vfp_integer_in_a_high_single_register_converts_to_double() {
+    // mov r0, #7; vmov s31, r0; vcvt.f64.s32 d0, s31; svc 1
+    let (c, _, _) = run(&[0xE3A0_0007, 0xEE0F_0A90, 0xEEB8_0BEF, 0xEF00_0001]);
+    assert_eq!(d(&c, 0), 7.0);
+}

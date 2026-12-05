@@ -9,8 +9,8 @@
 //! outlive a call, x22 the host's flags across one, w23 what is left of the time slice, w8-w15
 //! scratch, x16 the address of a helper.
 
-use crate::asm::{Asm, CS, Cond, EQ, MI, NE, Patch, Sh, VS, ZR};
-use kitsune_arm::decode::{DpOp, MemKind, MemOffset, Operand2, Shift};
+use crate::asm::{Asm, CS, Cond, EQ, FloatOp, MI, NE, Patch, Sh, VS, ZR};
+use kitsune_arm::decode::{DpOp, MemKind, MemOffset, Operand2, Shift, VfpOp};
 use kitsune_arm::{Condition, Cpu, Decoded, Inst};
 use std::mem::offset_of;
 
@@ -77,6 +77,18 @@ const Z: u32 = offset_of!(Cpu, z) as u32;
 const C: u32 = offset_of!(Cpu, c) as u32;
 const V: u32 = offset_of!(Cpu, v) as u32;
 
+const FPSCR: u32 = offset_of!(Cpu, vfp.fpscr) as u32;
+const FPEXC: u32 = offset_of!(Cpu, vfp.fpexc) as u32;
+
+/// Where a single-precision register's bits are in the `Cpu`.
+fn single(r: u8) -> u32 {
+    (offset_of!(Cpu, vfp.s) + 4 * usize::from(r)) as u32
+}
+
+/// What FPSCR must not ask for if floating point is to run: a rounding mode other than to
+/// nearest, short vectors or trapped exceptions (the interpreter refuses them).
+const FPSCR_UNSUPPORTED: u32 = (3 << 22) | (7 << 16) | 0x1F00;
+
 /// Whether the `Cpu` is laid out as the translated code assumes: the four flags one after the
 /// other, starting at a multiple of four.
 pub const fn layout_fits() -> bool {
@@ -132,6 +144,21 @@ fn native(inst: &Inst) -> bool {
         } => !user && rn != 15 && regs != 0 && (load || regs & 0x8000 == 0),
         Inst::BranchExchange { rm, .. } => rm != 15,
         Inst::Branch { .. } => true,
+        Inst::Vfp {
+            op, double: false, ..
+        } => !matches!(
+            op,
+            VfpOp::CvtSingleToDouble
+                | VfpOp::CvtDoubleToSingle
+                | VfpOp::CvtToInt {
+                    round_zero: false,
+                    ..
+                }
+        ),
+        Inst::VfpMem { .. } => true,
+        Inst::VfpBlock { rn, words, .. } => rn != 15 && words != 0,
+        Inst::VfpMovCore { rt, .. } => rt != 15,
+        Inst::VfpMrs { reg, .. } => reg == 1,
         _ => false,
     }
 }
@@ -195,7 +222,13 @@ struct Translator<'a> {
     /// Transfers of several registers that go to the interpreter when their memory is not
     /// one page translated code can reach: the jumps there, where to come back to, and the
     /// instruction's number.
-    several_slow: Vec<([Patch; 2], usize, u32)>,
+    /// The last says the instruction leaves the game's flags in the host's on the straight
+    /// path, so they are put there after the interpreter ran it too.
+    several_slow: Vec<(Vec<Patch>, usize, u32, bool)>,
+    /// What the code so far has seen about floating point on every way to here, with
+    /// nothing since that can have changed it: 1, that it is enabled; 2, also that FPSCR
+    /// asks for nothing unsupported.
+    vfp_checked: u8,
     /// Jumps taken when a helper says to leave with what it returned.
     leaving: Vec<Patch>,
     /// Instructions in the block, and where they were decoded to.
@@ -524,10 +557,8 @@ impl Translator<'_> {
             (false, true) => (true, bytes),
         };
         self.a.add_imm(1, 8, by, below, false);
-        let absent = self.find_page(!load);
-        self.a.add_imm(14, 13, bytes - 1, false, false);
-        let straddles = self.a.tbnz_bit12(14);
-        self.a.add_x_shifted(12, 12, 13, 0);
+        let mut bails = Vec::new();
+        self.words_in_a_page(!load, bytes, &mut bails);
         // Registers go lowest first to ascending addresses. Nothing can fail from here on,
         // so loads can go straight to their registers.
         let mut at = 0;
@@ -554,8 +585,209 @@ impl Translator<'_> {
             // The PC came last and is still in w9.
             self.exchange(index);
         }
-        self.several_slow
-            .push(([absent, straddles], self.a.here(), index));
+        self.several_slow.push((bails, self.a.here(), index, false));
+    }
+
+    /// Finds the `bytes` bytes from the address in w1 in one page translated code can reach
+    /// (for writing if `write`), leaving their host address in x12. The jumps added to
+    /// `bails` are taken if they are not.
+    fn words_in_a_page(&mut self, write: bool, bytes: u32, bails: &mut Vec<Patch>) {
+        bails.push(self.find_page(write));
+        self.a.add_imm(14, 13, bytes - 1, false, false);
+        bails.push(self.a.tbnz_bit12(14));
+        self.a.add_x_shifted(12, 12, 13, 0);
+    }
+
+    /// Sees that floating point is enabled and, for arithmetic (`level` 2), that FPSCR asks
+    /// for nothing unsupported, unless the block has already seen it. `always` says this
+    /// instruction is not skipped by its condition, so that what it sees holds for those
+    /// after it.
+    fn vfp_guard(&mut self, level: u8, always: bool, bails: &mut Vec<Patch>) {
+        if self.vfp_checked < 1 {
+            self.a.ldr(9, CPU, FPEXC);
+            bails.push(self.a.test_bit(9, 30, false));
+        }
+        if level == 2 && self.vfp_checked < 2 {
+            self.a.ldr(9, CPU, FPSCR);
+            self.a.mov_imm(10, FPSCR_UNSUPPORTED);
+            self.a.and(9, 9, 10);
+            bails.push(self.a.cbnz(9));
+        }
+        if always {
+            self.vfp_checked = self.vfp_checked.max(level);
+        }
+    }
+
+    /// Bails if the single-precision bits in `r` are a denormal number (or the smallest
+    /// normal one, which costs nothing to send the slow way too).
+    fn not_denormal(&mut self, r: u32, bails: &mut Vec<Patch>) {
+        self.a.lsl(9, r, 1);
+        self.a.add_imm(9, 9, 1, true, false);
+        self.a.lsr(9, 9, 24);
+        bails.push(self.a.cbz(9));
+    }
+
+    /// Bails unless the single-precision bits in `r` are a zero or a normal number.
+    fn plain(&mut self, r: u32, bails: &mut Vec<Patch>) {
+        self.a.lsl(9, r, 1);
+        let zero = self.a.cbz(9);
+        // With one added to the exponent, the exponents of denormals and of infinities and
+        // NaNs become 1 and 0.
+        self.a.mov_imm(10, 1 << 24);
+        self.a.add(9, 9, 10, false);
+        self.a.lsr(9, 9, 25);
+        bails.push(self.a.cbz(9));
+        self.a.land(zero);
+    }
+
+    /// One arithmetic operation on the bits in w8 and w11 into w12, the way the interpreter's
+    /// short path does it: the host's operation is the answer when no operand is a denormal
+    /// and the result is a zero or a normal number. (Then no operand was a NaN, an infinity
+    /// only gave a zero by dividing by it, and nothing was flushed or flagged.)
+    fn float_arith(&mut self, op: FloatOp, bails: &mut Vec<Patch>) {
+        self.not_denormal(8, bails);
+        self.not_denormal(11, bails);
+        self.a.bits_to_float(0, 8);
+        self.a.bits_to_float(1, 11);
+        self.a.float(op, 2, 0, 1);
+        self.a.float_to_bits(12, 2);
+        self.plain(12, bails);
+    }
+
+    /// A single-precision data-processing instruction. Whatever is not the common case
+    /// (see [`Translator::float_arith`]) goes to the interpreter, before anything changed.
+    fn float(&mut self, index: u32, always: bool, op: VfpOp, d: u8, n: u8, m: u8) {
+        self.clobber();
+        let mut bails = Vec::new();
+        self.vfp_guard(2, always, &mut bails);
+        let negate = |t: &mut Self| {
+            t.a.mov_imm(10, 1 << 31);
+            t.a.eor(12, 12, 10);
+        };
+        match op {
+            VfpOp::Add | VfpOp::Sub | VfpOp::Mul | VfpOp::Div | VfpOp::Nmul => {
+                self.a.ldr(8, CPU, single(n));
+                self.a.ldr(11, CPU, single(m));
+                let host = match op {
+                    VfpOp::Add => FloatOp::Add,
+                    VfpOp::Sub => FloatOp::Sub,
+                    VfpOp::Div => FloatOp::Div,
+                    _ => FloatOp::Mul,
+                };
+                self.float_arith(host, &mut bails);
+                if op == VfpOp::Nmul {
+                    negate(self);
+                }
+            }
+            VfpOp::Mla | VfpOp::Mls | VfpOp::Nmla | VfpOp::Nmls => {
+                self.a.ldr(8, CPU, single(n));
+                self.a.ldr(11, CPU, single(m));
+                self.float_arith(FloatOp::Mul, &mut bails);
+                // The destination with the product: d + p, d - p, -(d + p) or p - d.
+                if op == VfpOp::Nmls {
+                    self.a.mov(8, 12);
+                    self.a.ldr(11, CPU, single(d));
+                } else {
+                    self.a.mov(11, 12);
+                    self.a.ldr(8, CPU, single(d));
+                }
+                let host = if op == VfpOp::Mla || op == VfpOp::Nmla {
+                    FloatOp::Add
+                } else {
+                    FloatOp::Sub
+                };
+                self.float_arith(host, &mut bails);
+                if op == VfpOp::Nmla {
+                    negate(self);
+                }
+            }
+            VfpOp::Mov => self.a.ldr(12, CPU, single(m)),
+            VfpOp::Abs => {
+                self.a.ldr(12, CPU, single(m));
+                self.a.field(12, 12, 0, 31);
+            }
+            VfpOp::Neg => {
+                self.a.ldr(12, CPU, single(m));
+                negate(self);
+            }
+            VfpOp::Sqrt => {
+                // A negative number gives a NaN, which is not a plain result.
+                self.a.ldr(8, CPU, single(m));
+                self.not_denormal(8, &mut bails);
+                self.a.bits_to_float(0, 8);
+                self.a.float_sqrt(2, 0);
+                self.a.float_to_bits(12, 2);
+                self.plain(12, &mut bails);
+            }
+            VfpOp::Cmp { zero, .. } => {
+                self.a.ldr(8, CPU, single(d));
+                self.not_denormal(8, &mut bails);
+                self.a.bits_to_float(0, 8);
+                if zero {
+                    self.a.float_compare(0, None);
+                } else {
+                    self.a.ldr(11, CPU, single(m));
+                    self.not_denormal(11, &mut bails);
+                    self.a.bits_to_float(1, 11);
+                    self.a.float_compare(0, Some(1));
+                }
+                // The host's flags after a comparison are the ones FPSCR takes; overflow
+                // set means one was a NaN.
+                self.a.get_flags(10);
+                bails.push(self.a.test_bit(10, 28, true));
+                self.a.ldr(9, CPU, FPSCR);
+                self.a.field(9, 9, 0, 28);
+                self.a.orr(9, 9, 10);
+                self.a.str(9, CPU, FPSCR);
+            }
+            VfpOp::CvtFromInt { signed } => {
+                self.a.ldr(8, CPU, single(m));
+                self.a.int_to_float(0, 8, signed);
+                self.a.float_to_bits(12, 0);
+            }
+            VfpOp::CvtToInt { signed, .. } => {
+                // Only numbers that fit: an exponent below that of 2^31 (2^32 unsigned, and
+                // then nothing negative).
+                self.a.ldr(8, CPU, single(m));
+                self.not_denormal(8, &mut bails);
+                if !signed {
+                    bails.push(self.a.test_bit(8, 31, true));
+                }
+                self.a.lsl(9, 8, 1);
+                self.a.lsr(9, 9, 24);
+                self.a
+                    .add_imm(9, 9, if signed { 158 } else { 159 }, true, false);
+                bails.push(self.a.test_bit(9, 31, false));
+                self.a.bits_to_float(0, 8);
+                self.a.float_to_int(12, 0, signed);
+            }
+            VfpOp::CvtSingleToDouble | VfpOp::CvtDoubleToSingle => {
+                unreachable!("conversions between precisions are not translated")
+            }
+        }
+        if !matches!(op, VfpOp::Cmp { .. }) {
+            self.a.str(12, CPU, single(d));
+        }
+        if !bails.is_empty() {
+            self.several_slow.push((bails, self.a.here(), index, false));
+        }
+    }
+
+    /// Words between memory and consecutive single-precision registers from `first`
+    /// (`VLDR`, `VSTR`, `VLDM`, `VSTM`), the lowest address in w1 and the flags already in
+    /// the `Cpu`: here when they are all in one page translated code can reach.
+    fn float_words(&mut self, load: bool, first: u8, words: u32, bails: &mut Vec<Patch>) {
+        self.words_in_a_page(!load, 4 * words, bails);
+        for i in 0..words {
+            let register = single(first + i as u8);
+            if load {
+                self.a.ldr(9, 12, 4 * i);
+                self.a.str(9, CPU, register);
+            } else {
+                self.a.ldr(9, CPU, register);
+                self.a.str(9, 12, 4 * i);
+            }
+        }
     }
 
     /// Has the interpreter run instruction `index`. The jump is taken if that ends the block.
@@ -591,7 +823,9 @@ impl Translator<'_> {
 
     fn instruction(&mut self, index: u32, d: Decoded) {
         if !native(&d.inst) {
-            // The interpreter looks at the condition itself.
+            // The interpreter looks at the condition itself. (What it runs may change how
+            // floating point is set up.)
+            self.vfp_checked = 0;
             self.clobber();
             let from = self.interpret(index);
             self.leaving.push(from);
@@ -642,6 +876,95 @@ impl Translator<'_> {
                     self.a.str(10, CPU, reg(14));
                 }
                 self.exchange(index);
+            }
+            Inst::Vfp {
+                op, d: rd, n, m, ..
+            } => {
+                self.float(index, skip.is_none(), op, rd, n, m);
+            }
+            Inst::VfpMem {
+                load,
+                double,
+                up,
+                rn,
+                d: rd,
+                offset,
+            } => {
+                self.clobber();
+                let mut bails = Vec::new();
+                self.vfp_guard(1, skip.is_none(), &mut bails);
+                if rn == 15 {
+                    self.a
+                        .mov_imm(8, self.pc.wrapping_add(4 * index).wrapping_add(8) & !3);
+                } else {
+                    self.a.ldr(8, CPU, reg(rn));
+                }
+                self.a.add_imm(1, 8, u32::from(offset) * 4, !up, false);
+                let (first, words) = if double { (rd * 2, 2) } else { (rd, 1) };
+                self.float_words(load, first, words, &mut bails);
+                self.several_slow.push((bails, self.a.here(), index, false));
+            }
+            Inst::VfpBlock {
+                load,
+                double,
+                pre,
+                up,
+                writeback,
+                rn,
+                d: rd,
+                words,
+            } => {
+                self.clobber();
+                let mut bails = Vec::new();
+                self.vfp_guard(1, skip.is_none(), &mut bails);
+                let bytes = u32::from(words) * 4;
+                self.a.ldr(8, CPU, reg(rn));
+                // Only "decrement before" starts below the base.
+                let down = pre && !up;
+                self.a
+                    .add_imm(1, 8, if down { bytes } else { 0 }, true, false);
+                let first = if double { rd * 2 } else { rd };
+                self.float_words(load, first, u32::from(words), &mut bails);
+                if writeback {
+                    self.a.add_imm(8, 8, bytes, down, false);
+                    self.a.str(8, CPU, reg(rn));
+                }
+                self.several_slow.push((bails, self.a.here(), index, false));
+            }
+            Inst::VfpMovCore { to_core, n, rt } => {
+                self.clobber();
+                let mut bails = Vec::new();
+                self.vfp_guard(1, skip.is_none(), &mut bails);
+                let (from, to) = if to_core {
+                    (single(n), reg(rt))
+                } else {
+                    (reg(rt), single(n))
+                };
+                self.a.ldr(9, CPU, from);
+                self.a.str(9, CPU, to);
+                if !bails.is_empty() {
+                    self.several_slow.push((bails, self.a.here(), index, false));
+                }
+            }
+            Inst::VfpMrs { rt, .. } => {
+                self.clobber();
+                let mut bails = Vec::new();
+                self.vfp_guard(1, skip.is_none(), &mut bails);
+                self.a.ldr(9, CPU, FPSCR);
+                if rt == 15 {
+                    // The top four bits are the flags, where the host keeps its own.
+                    self.a.set_flags(9);
+                } else {
+                    self.a.str(9, CPU, reg(rt));
+                }
+                if !bails.is_empty() {
+                    self.several_slow
+                        .push((bails, self.a.here(), index, rt == 15));
+                }
+                if rt == 15 {
+                    self.host_valid = true;
+                    self.stored = false;
+                }
             }
             _ => unreachable!("not an instruction the translator emits"),
         }
@@ -700,12 +1023,16 @@ impl Translator<'_> {
             self.set_pc(self.pc.wrapping_add(4 * slow.index));
             self.leave(slow.index, FAILED);
         }
-        for (from, back, index) in std::mem::take(&mut self.several_slow) {
+        for (from, back, index, flags_to_host) in std::mem::take(&mut self.several_slow) {
             for from in from {
                 self.a.land(from);
             }
             let ends = self.interpret(index);
             self.leaving.push(ends);
+            if flags_to_host {
+                self.host_valid = false;
+                self.load_flags();
+            }
             let back = back as i64 - self.a.here() as i64;
             self.a.b(back);
         }
@@ -764,6 +1091,7 @@ pub fn translate(
         stored: true,
         slow: Vec::new(),
         several_slow: Vec::new(),
+        vfp_checked: 0,
         leaving: Vec::new(),
         len: insts.len() as u32,
         insts,

@@ -29,6 +29,16 @@ pub enum Sh {
     Lsr = 1,
 }
 
+/// A floating-point operation on two registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum FloatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
 /// A forward branch waiting for its target.
 #[derive(Clone, Copy)]
 pub struct Patch(usize);
@@ -351,6 +361,63 @@ impl Asm {
     }
 
     /// Makes `patch` jump to the next instruction emitted.
+    /// Branches if bit `bit` of `rt` is clear (`set` false) or set.
+    pub fn test_bit(&mut self, rt: u32, bit: u32, set: bool) -> Patch {
+        debug_assert!(bit < 32);
+        self.put(0x3600_0000 | (u32::from(set) << 24) | (bit << 19) | rt);
+        Patch(self.here() - 1)
+    }
+
+    /// Branches if `rt` is zero.
+    pub fn cbz(&mut self, rt: u32) -> Patch {
+        self.put(0x3400_0000 | rt);
+        Patch(self.here() - 1)
+    }
+
+    /// The single-precision register `sd` takes the bits of `rn`.
+    pub fn bits_to_float(&mut self, sd: u32, rn: u32) {
+        self.put(0x1E27_0000 | (rn << 5) | sd);
+    }
+
+    /// `rd` takes the bits of the single-precision register `sn`.
+    pub fn float_to_bits(&mut self, rd: u32, sn: u32) {
+        self.put(0x1E26_0000 | (sn << 5) | rd);
+    }
+
+    /// A single-precision operation on two registers.
+    pub fn float(&mut self, op: FloatOp, sd: u32, sn: u32, sm: u32) {
+        let base = match op {
+            FloatOp::Mul => 0x1E20_0800,
+            FloatOp::Div => 0x1E20_1800,
+            FloatOp::Add => 0x1E20_2800,
+            FloatOp::Sub => 0x1E20_3800,
+        };
+        self.put(base | (sm << 16) | (sn << 5) | sd);
+    }
+
+    /// Compares two single-precision registers, or one with zero.
+    pub fn float_compare(&mut self, sn: u32, sm: Option<u32>) {
+        self.put(match sm {
+            Some(sm) => 0x1E20_2000 | (sm << 16) | (sn << 5),
+            None => 0x1E20_2008 | (sn << 5),
+        });
+    }
+
+    /// The integer in `rn` as a single-precision number.
+    pub fn int_to_float(&mut self, sd: u32, rn: u32, signed: bool) {
+        self.put(if signed { 0x1E22_0000 } else { 0x1E23_0000 } | (rn << 5) | sd);
+    }
+
+    /// The single-precision number in `sn` as an integer, rounded towards zero.
+    pub fn float_to_int(&mut self, rd: u32, sn: u32, signed: bool) {
+        self.put(if signed { 0x1E38_0000 } else { 0x1E39_0000 } | (sn << 5) | rd);
+    }
+
+    /// The square root of a single-precision register.
+    pub fn float_sqrt(&mut self, sd: u32, sn: u32) {
+        self.put(0x1E21_C000 | (sn << 5) | sd);
+    }
+
     pub fn land(&mut self, patch: Patch) {
         let words = (self.here() - patch.0) as u32;
         let word = &mut self.code[patch.0];
@@ -399,6 +466,37 @@ mod tests {
         assert_eq!(one(|a| a.add_imm(0, 1, 8, false, false)), 0x1100_2020);
         assert_eq!(one(|a| a.cmp_zero(11)), 0x7100_017F);
         assert_eq!(one(|a| a.ret()), 0xD65F_03C0);
+        assert_eq!(
+            one(|a| {
+                let _ = a.test_bit(9, 30, false);
+            }),
+            0x36F0_0009
+        );
+        assert_eq!(
+            one(|a| {
+                let _ = a.test_bit(10, 28, true);
+            }),
+            0x37E0_000A
+        );
+        assert_eq!(
+            one(|a| {
+                let _ = a.cbz(9);
+            }),
+            0x3400_0009
+        );
+        assert_eq!(one(|a| a.bits_to_float(0, 8)), 0x1E27_0100);
+        assert_eq!(one(|a| a.float_to_bits(12, 2)), 0x1E26_004C);
+        assert_eq!(one(|a| a.float(FloatOp::Add, 2, 0, 1)), 0x1E21_2802);
+        assert_eq!(one(|a| a.float(FloatOp::Sub, 2, 0, 1)), 0x1E21_3802);
+        assert_eq!(one(|a| a.float(FloatOp::Mul, 2, 0, 1)), 0x1E21_0802);
+        assert_eq!(one(|a| a.float(FloatOp::Div, 2, 0, 1)), 0x1E21_1802);
+        assert_eq!(one(|a| a.float_compare(0, Some(1))), 0x1E21_2000);
+        assert_eq!(one(|a| a.float_compare(0, None)), 0x1E20_2008);
+        assert_eq!(one(|a| a.int_to_float(0, 8, true)), 0x1E22_0100);
+        assert_eq!(one(|a| a.int_to_float(0, 8, false)), 0x1E23_0100);
+        assert_eq!(one(|a| a.float_to_int(12, 0, true)), 0x1E38_000C);
+        assert_eq!(one(|a| a.float_to_int(12, 0, false)), 0x1E39_000C);
+        assert_eq!(one(|a| a.float_sqrt(2, 0)), 0x1E21_C002);
         assert_eq!(one(|a| a.field(10, 1, 12, 8)), 0x530C_4C2A);
         assert_eq!(one(|a| a.add_x_shifted(10, 20, 10, 4)), 0x8B0A_128A);
         assert_eq!(one(|a| a.add_x_page(10, 10)), 0x9140_054A);

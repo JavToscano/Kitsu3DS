@@ -55,6 +55,8 @@ struct Ctx {
     /// The code epoch when the block was entered.
     epoch: u64,
     error: Option<KitsuneError>,
+    /// Instructions of blocks that the interpreter ran.
+    helped: u64,
 }
 
 /// A page translated code can reach by itself.
@@ -104,6 +106,7 @@ extern "C" fn interpret(
     // SAFETY: as above.
     let mem = unsafe { &mut *ctx.mem };
     cpu.regs[15] = pc;
+    ctx.helped += 1;
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cpu.execute_decoded(mem, pc, d)
     }));
@@ -216,6 +219,8 @@ pub struct Stats {
     pub interpreted: u64,
     /// Blocks translated.
     pub blocks: u64,
+    /// Instructions inside blocks that were handed to the interpreter all the same.
+    pub helped: u64,
 }
 
 /// The translator and the code it has made.
@@ -303,6 +308,7 @@ impl Jit {
                 svc: 0,
                 epoch: 0,
                 error: None,
+                helped: 0,
             })),
             stats: Stats::default(),
         })
@@ -471,6 +477,7 @@ impl Jit {
                     let ran = u64::from(slice - ctx.left_in_slice);
                     done += ran;
                     self.stats.translated += ran;
+                    self.stats.helped += std::mem::take(&mut ctx.helped);
                     why
                 }
                 None => SHORT,
