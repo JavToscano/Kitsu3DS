@@ -10,5 +10,12 @@ license.workspace = true
 kitsune-errors = { path = "../kitsune-errors" }
 kitsune-memory = { path = "../kitsune-memory" }
 
-[lints]
-workspace = true
+# `unsafe` is allowed in one module, `src/lanes.rs`, for the processor's vector instructions
+# (docs/adr/ADR-017-vector-shader.md); the crate denies it everywhere else.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

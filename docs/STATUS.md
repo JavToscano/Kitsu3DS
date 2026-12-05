@@ -20,6 +20,24 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (calor: sombreado de vértices vectorial)
+
+El ejecutor de sombreadores de vértices decodifica cada instrucción una vez por dibujo y opera
+sobre los cuatro números de un registro a la vez con los registros vectoriales del procesador
+(ADR-017; `kitsune-gpu/src/lanes.rs`, único módulo del crate con `unsafe`). En otros
+anfitriones usa la misma lógica en Rust llano; una prueba compara ambas versiones y otra el
+ejecutor nuevo con el anterior sobre programas aleatorios.
+
+Comprobado: mismas imágenes y hashes que antes (600 cuadros desde dos estados, 400 desde otros
+doce).
+
+AYN Thor (batalla, modo normal, 5 s, una medición de cada): hilos de geometría de 65,7 a 46,2
+mil M de instrucciones (-30 %) y de 24,6 a 22,1 mil M de ciclos (-10 %); toda la app de 37,8 a
+31,5 mil M de ciclos sumando el traductor de hoy. El juego ejecuta ~1,6 M de instrucciones de
+sombreador por cuadro y lo que queda es sobre todo un salto difícil de predecir por cada una:
+el siguiente paso para el calor es traducir los sombreadores a código nativo, como el código
+del juego. Temperatura en sesiones largas: Pending.
+
 ## Actualización 2026-12-05 (app: carátulas descargadas)
 
 La biblioteca muestra la carátula del juego en vez del icono de 48 píxeles ampliado. La app la

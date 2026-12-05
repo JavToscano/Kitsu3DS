@@ -12,7 +12,7 @@
 
 use crate::format::PixelFormat;
 use crate::lighting::{LUT_COUNT, Lighting, Luts, RawLuts, decode_luts};
-use crate::shader::{Registers, Shader, f24_to_f32};
+use crate::shader::{Registers, Runner, Shader, f24_to_f32};
 use crate::texture::{Sampler, Texture, TextureFormat, Wrap};
 use kitsune_errors::Result;
 use kitsune_memory::AddressSpace;
@@ -542,16 +542,9 @@ type VertexRegs = [[f32; 4]; 16];
 
 /// Runs the vertex shader over `inputs`, one fresh register set per vertex.
 fn shade_vertices(shader: &Shader, inputs: &[VertexRegs]) -> Vec<VertexRegs> {
-    // One register set for the whole draw, put back to its starting state for each vertex.
-    let mut regs = Registers::default();
-    inputs
-        .iter()
-        .map(|input| {
-            regs.start_vertex(input);
-            shader.run(&mut regs);
-            regs.output
-        })
-        .collect()
+    // One runner for the whole draw: the program is decoded as it is first walked.
+    let mut runner = Runner::new(shader);
+    inputs.iter().map(|input| runner.shade(input)).collect()
 }
 
 /// One attribute read from a vertex buffer: where it is inside a vertex, how it is stored and
@@ -2108,6 +2101,7 @@ impl GeometryStage {
     fn run(&self, raw: &[VertexRegs], map: &[u32; 7]) -> Vec<[Vertex; 3]> {
         let per_call = (self.n_attr / self.vs_outputs.max(1)).max(1);
         let mut tris = Vec::new();
+        let mut runner = Runner::new(&self.shader);
         for group in raw.chunks(per_call) {
             if group.len() < per_call {
                 break;
@@ -2118,7 +2112,7 @@ impl GeometryStage {
                 let dst = ((self.perm >> (4 * k)) & 0xF) as usize;
                 regs.input[dst] = group[vtx][out];
             }
-            self.shader.run(&mut regs);
+            runner.run(&mut regs);
             for t in &regs.emitted {
                 tris.push([
                     decode_outputs(map, &t[0]),
