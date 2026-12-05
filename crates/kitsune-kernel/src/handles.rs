@@ -101,6 +101,13 @@ impl HandleTable {
     pub fn insert(&mut self, object: Object) -> u32 {
         let id = self.next_object;
         self.next_object += 1;
+        if std::env::var_os("KITSUNE_EVENT_TRACE").is_some() {
+            let kind = format!("{object:?}");
+            eprintln!(
+                "[obj] id={id} {}",
+                kind.chars().take(60).collect::<String>()
+            );
+        }
         self.objects.insert(id, object);
         self.refs.insert(id, 1);
         self.new_handle(id)

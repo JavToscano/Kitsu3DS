@@ -144,6 +144,15 @@ impl Kernel {
             }
             0x16 => {
                 let amount = cpu.regs[2] as i32;
+                if event_trace() {
+                    eprintln!(
+                        "[sem] release handle={} obj={:?} amount={amount} lr={:#x} tick={}",
+                        cpu.regs[1],
+                        self.handles.obj_id(cpu.regs[1]),
+                        cpu.regs[14],
+                        self.ticks
+                    );
+                }
                 match self.handles.get_mut(cpu.regs[1]) {
                     Some(Object::Semaphore { count, max }) if *count + amount <= *max => {
                         cpu.regs[1] = *count as u32;
@@ -167,19 +176,40 @@ impl Kernel {
                             signaled: false,
                             reset,
                         });
+                        if event_trace() {
+                            eprintln!(
+                                "[event] create handle={h} obj={:?} reset={reset:?} lr={:#x} tick={}",
+                                self.handles.obj_id(h),
+                                cpu.regs[14],
+                                self.ticks
+                            );
+                        }
                         set_result(cpu, ResultCode::SUCCESS);
                         cpu.regs[1] = h;
                     }
                     None => set_result(cpu, ResultCode::INVALID_ENUM_VALUE),
                 }
             }
-            0x18 | 0x19 => match self.handles.get_mut(cpu.regs[0]) {
-                Some(Object::Event { signaled, .. }) => {
-                    *signaled = number == 0x18;
-                    set_result(cpu, ResultCode::SUCCESS);
+            0x18 | 0x19 => {
+                let obj = self.handles.obj_id(cpu.regs[0]);
+                match self.handles.get_mut(cpu.regs[0]) {
+                    Some(Object::Event { signaled, .. }) => {
+                        if event_trace() {
+                            eprintln!(
+                                "[event] {} handle={} obj={:?} lr={:#x} tick={}",
+                                if number == 0x18 { "signal" } else { "clear" },
+                                cpu.regs[0],
+                                obj,
+                                cpu.regs[14],
+                                self.ticks
+                            );
+                        }
+                        *signaled = number == 0x18;
+                        set_result(cpu, ResultCode::SUCCESS);
+                    }
+                    _ => set_result(cpu, ResultCode::INVALID_HANDLE),
                 }
-                _ => set_result(cpu, ResultCode::INVALID_HANDLE),
-            },
+            }
             0x1F => self.map_memory_block(cpu, mem),
             0x20 => self.unmap_memory_block(cpu, mem),
             0x21 => {
@@ -360,6 +390,14 @@ impl Kernel {
             return Ok(SvcOutcome::Continue);
         }
         let (addr, kind, value) = (cpu.regs[1], cpu.regs[2], cpu.regs[3] as i32);
+        if event_trace() {
+            eprintln!(
+                "[arb] addr={addr:#x} kind={kind} value={value} mem={:?} lr={:#x} tick={}",
+                mem.read_u32(addr).ok().map(|v| v as i32),
+                cpu.regs[14],
+                self.ticks
+            );
+        }
         if kind == 0 {
             self.signal_arbiter(addr, value);
             set_result(cpu, ResultCode::SUCCESS);
@@ -742,4 +780,10 @@ impl Kernel {
             }
         }
     }
+}
+
+/// Whether `KITSUNE_EVENT_TRACE` is set: prints event creation, signal and clear SVCs to stderr.
+fn event_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KITSUNE_EVENT_TRACE").is_some())
 }

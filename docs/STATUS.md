@@ -19,6 +19,26 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (diagnóstico del "bloqueo")
+
+- Añadido `KITSUNE_EVENT_TRACE=1` (kernel): imprime por stderr la creación de objetos, `CreateEvent`,
+  `SignalEvent`/`ClearEvent`, `ReleaseSemaphore` y cada `ArbitrateAddress` (dirección, tipo, valor,
+  memoria, lr, tick).
+- **Corrección al diagnóstico anterior:** el estado "todos los hilos esperan" (hilos 1-6 con las
+  mismas esperas) es el **estado de reposo normal**: es idéntico ya en el fotograma 120. No es un
+  deadlock. Identificados los objetos: 6 = semáforo del hilo 2 (nunca se libera en toda la
+  ejecución), 11/12 = eventos de APT, 15 = evento propio del juego (nunca señalizado por SVC),
+  41 = evento de interrupción de GSP, 45 = interrupción de DSP (se limpia/señaliza cada ~1,3 M
+  ticks; el hilo 6 sigue ciclando). El hilo principal sigue vivo: espera el árbitro `0x5f2ca4`
+  (kind 1) y el hilo 4 lo señaliza (kind 0) en cada vblank (6995 veces en 7000 fotogramas).
+- La repro de la sección de Birch está desactualizada: con `start` el menú de idioma no pasa de
+  "Begin game"; hace falta `--press A@1400` (y A@1700/2000/2300). Tras eso aparece Birch.
+- En ejecución headless, los pulsos de A (de 4 a 295 fotogramas, con huecos) **no** avanzan el primer
+  diálogo de Birch; mantener A pulsado sí avanza una página y luego se queda (necesita otro flanco).
+  Causa sin determinar; pendiente probar el mismo guion en `play`. Hasta entonces no está probado
+  que el juego se bloquee tras el nombre en esta versión.
+- `KITSUNE_NO_GPU=1` acelera el avance headless ~2x (7000 fotogramas: 28 s frente a 57 s).
+
 ## Actualización 2026-12-01 (trabajo de esta sesión)
 
 - **Frontend de escritorio en tiempo real** (`cargo run --release -p kitsune-hle --example play
@@ -528,6 +548,7 @@ rango del bosque), `KITSUNE_FOREST_WRITE` (escrituras DMA/fill/transfer/flush en
 `KITSUNE_PICA_BREAK=reg:<hex>|draw:<hex>` (punto de ruptura con volcado de estado),
 `KITSUNE_PRESENT_DEBUG` (traza la sustitución del origen de la transferencia superior por la imagen
 del Pica, `Gsp::presentation_source`),
+`KITSUNE_EVENT_TRACE` (eventos, semáforos y árbitros del kernel),
 `KITSUNE_RO_IMPORTS`.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC
