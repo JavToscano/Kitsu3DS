@@ -16,8 +16,8 @@ use crate::shader::{Registers, Shader, f24_to_f32};
 use crate::texture::{Sampler, Texture, TextureFormat, Wrap};
 use kitsune_errors::Result;
 use kitsune_memory::AddressSpace;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Converts a physical address (VRAM or FCRAM) to the guest virtual address the emulator maps.
 pub fn phys_to_virt(phys: u32) -> Option<u32> {
@@ -125,10 +125,11 @@ struct Buffers {
     color_rows: Option<(usize, usize)>,
 }
 
-/// Rows per stripe; stripes are dealt to the workers round-robin so uneven coverage balances.
-const STRIPE_ROWS: usize = 4;
+/// Rows per stripe: few enough that the threads stay evenly loaded, enough that walking a draw's
+/// triangles once per stripe stays cheap.
+const STRIPE_ROWS: usize = 8;
 
-/// A horizontal slice of the render buffers, owned by one worker.
+/// A horizontal slice of the render buffers.
 struct Stripe {
     first_row: usize,
     pixels: Vec<[u8; 4]>,
@@ -139,27 +140,154 @@ struct Stripe {
 }
 
 type Job = (DrawState, Vec<Prepared>);
+/// Draws handed over together.
+type Batch = Arc<Vec<Arc<Job>>>;
 
-enum WorkerMsg {
-    Color {
-        width: usize,
-        stripes: Vec<(usize, Vec<[u8; 4]>)>,
-    },
-    Depth(Vec<(usize, Vec<u32>)>),
-    Batch(Arc<Vec<Arc<Job>>>),
-    Fetch(std::sync::mpsc::Sender<Vec<Stripe>>),
+/// What the rasterising threads share: the stripes of the render buffers and the draws queued
+/// for them. Every stripe receives every batch, in order; which thread applies them is decided
+/// as they go, so a slow core never holds the others back.
+#[derive(Default)]
+struct PoolState {
+    width: usize,
+    /// The stripes, top to bottom; `None` while a thread is drawing into one.
+    stripes: Vec<Option<Stripe>>,
+    /// Per stripe, how many batches (counted since the pool started) it has received.
+    done: Vec<usize>,
+    /// Batches some stripe still needs; the first one is number `base`.
+    batches: VecDeque<Batch>,
+    base: usize,
+    /// Stripes currently taken by a thread.
+    out: usize,
+    /// Where the next search for work starts, so consecutive takers spread over the stripes.
+    cursor: usize,
+    shutdown: bool,
 }
 
-/// Worker threads that rasterise draws while the emulated CPU carries on. Each worker permanently
-/// owns a fixed set of row stripes of the render buffers, so no pixel is ever shared; messages
-/// reach every worker in order, so a fetch sees every earlier draw applied.
+impl PoolState {
+    fn total(&self) -> usize {
+        self.base + self.batches.len()
+    }
+
+    /// Takes a stripe that is behind, with the batches it is missing.
+    fn take(&mut self) -> Option<(usize, Stripe, Vec<Batch>)> {
+        let (n, total) = (self.stripes.len(), self.total());
+        for k in 0..n {
+            let i = (self.cursor + k) % n;
+            if self.done[i] < total
+                && let Some(stripe) = self.stripes[i].take()
+            {
+                let work = self
+                    .batches
+                    .iter()
+                    .skip(self.done[i] - self.base)
+                    .cloned()
+                    .collect();
+                self.cursor = i + 1;
+                self.out += 1;
+                return Some((i, stripe, work));
+            }
+        }
+        None
+    }
+
+    /// Returns a stripe after `applied` more batches.
+    fn give(&mut self, i: usize, stripe: Stripe, applied: usize) {
+        self.stripes[i] = Some(stripe);
+        self.done[i] += applied;
+        self.out -= 1;
+    }
+
+    /// Whether every stripe is back and up to date.
+    fn idle(&self) -> bool {
+        let total = self.total();
+        self.out == 0 && self.done.iter().all(|&d| d == total)
+    }
+
+    /// Forgets the batches every stripe has received.
+    fn trim(&mut self) {
+        let reached = self.done.iter().copied().min().unwrap_or(self.total());
+        while self.base < reached && self.batches.pop_front().is_some() {
+            self.base += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct PoolShared {
+    state: Mutex<PoolState>,
+    /// Signalled when batches arrive (or the pool shuts down).
+    work: Condvar,
+    /// Signalled when a stripe comes back.
+    returned: Condvar,
+}
+
+impl PoolShared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        // The state stays consistent between operations, so a poisoned lock is still usable.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Applies `work` to one stripe.
+fn render_stripe(width: usize, st: &mut Stripe, work: &[Batch]) {
+    for job in work.iter().flat_map(|batch| batch.iter()) {
+        let mut band = Band {
+            first_row: st.first_row,
+            width,
+            pixels: &mut st.pixels,
+            depth: st.depth.as_deref_mut(),
+            fragments: 0,
+            color_dirty: false,
+            depth_dirty: false,
+        };
+        render_band(&job.0, &job.1, &mut band);
+        st.fragments += band.fragments;
+        st.color_dirty |= band.color_dirty;
+        st.depth_dirty |= band.depth_dirty;
+    }
+}
+
+fn worker_main(shared: &PoolShared) {
+    let mut state = shared.lock();
+    loop {
+        if state.shutdown {
+            return;
+        }
+        let Some((i, mut stripe, work)) = state.take() else {
+            state = shared
+                .work
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            continue;
+        };
+        let width = state.width;
+        drop(state);
+        render_stripe(width, &mut stripe, &work);
+        state = shared.lock();
+        state.give(i, stripe, work.len());
+        shared.returned.notify_all();
+    }
+}
+
+/// Threads that rasterise draws while the emulated CPU carries on. The render buffers are cut
+/// into stripes of rows; a stripe is drawn into by one thread at a time and receives the draws
+/// in submission order, so the picture does not depend on how the work was shared out.
 struct RenderPool {
-    workers: Vec<std::sync::mpsc::SyncSender<WorkerMsg>>,
+    shared: Arc<PoolShared>,
     /// Draws not yet handed to the workers (small draws are sent in groups).
     pending: Vec<Arc<Job>>,
     pending_area: u64,
     width: usize,
     height: usize,
+}
+
+impl Drop for RenderPool {
+    fn drop(&mut self) {
+        self.shared.lock().shutdown = true;
+        self.shared.work.notify_all();
+    }
 }
 
 impl RenderPool {
@@ -174,25 +302,17 @@ impl RenderPool {
                     .saturating_sub(1)
                     .clamp(1, 8)
             });
-        let workers = (0..n)
-            .map(|_| {
-                let (tx, rx) = std::sync::mpsc::sync_channel::<WorkerMsg>(64);
-                std::thread::spawn(move || worker_main(rx));
-                tx
-            })
-            .collect();
+        let shared = Arc::new(PoolShared::default());
+        for _ in 0..n {
+            let shared = shared.clone();
+            std::thread::spawn(move || worker_main(&shared));
+        }
         Self {
-            workers,
+            shared,
             pending: Vec::new(),
             pending_area: 0,
             width: 0,
             height: 0,
-        }
-    }
-
-    fn broadcast(&self, make: impl Fn() -> WorkerMsg) {
-        for w in &self.workers {
-            let _ = w.send(make());
         }
     }
 
@@ -203,7 +323,11 @@ impl RenderPool {
         }
         let batch = Arc::new(std::mem::take(&mut self.pending));
         self.pending_area = 0;
-        self.broadcast(|| WorkerMsg::Batch(batch.clone()));
+        let mut state = self.shared.lock();
+        state.trim();
+        state.batches.push_back(batch);
+        drop(state);
+        self.shared.work.notify_all();
     }
 
     fn draw(&mut self, job: Job) {
@@ -214,42 +338,76 @@ impl RenderPool {
         }
     }
 
-    /// Installs the colour buffer (rows split among the workers).
-    fn install_color(&mut self, width: usize, height: usize, pixels: Vec<[u8; 4]>) {
+    /// Hands over the pending draws and waits until every stripe has received everything,
+    /// rasterising on this thread too instead of just waiting.
+    fn finish(&mut self) -> std::sync::MutexGuard<'_, PoolState> {
         self.submit();
-        self.width = width;
-        self.height = height;
-        let n = self.workers.len();
-        let mut per: Vec<Vec<(usize, Vec<[u8; 4]>)>> = vec![Vec::new(); n];
-        for (i, chunk) in pixels.chunks(STRIPE_ROWS * width).enumerate() {
-            per[i % n].push((i * STRIPE_ROWS, chunk.to_vec()));
-        }
-        for (w, stripes) in self.workers.iter().zip(per) {
-            let _ = w.send(WorkerMsg::Color { width, stripes });
+        let mut state = self.shared.lock();
+        loop {
+            if let Some((i, mut stripe, work)) = state.take() {
+                let width = state.width;
+                drop(state);
+                render_stripe(width, &mut stripe, &work);
+                state = self.shared.lock();
+                state.give(i, stripe, work.len());
+            } else if state.idle() {
+                state.trim();
+                return state;
+            } else {
+                state = self
+                    .shared
+                    .returned
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
         }
     }
 
+    /// Installs the colour buffer, cut into stripes.
+    fn install_color(&mut self, width: usize, height: usize, pixels: Vec<[u8; 4]>) {
+        let stripes: Vec<Option<Stripe>> = pixels
+            .chunks(STRIPE_ROWS * width)
+            .enumerate()
+            .map(|(i, chunk)| {
+                Some(Stripe {
+                    first_row: i * STRIPE_ROWS,
+                    pixels: chunk.to_vec(),
+                    depth: None,
+                    fragments: 0,
+                    color_dirty: false,
+                    depth_dirty: false,
+                })
+            })
+            .collect();
+        let mut state = self.finish();
+        state.width = width;
+        state.done = vec![state.total(); stripes.len()];
+        state.stripes = stripes;
+        drop(state);
+        self.width = width;
+        self.height = height;
+    }
+
     fn install_depth(&mut self, depth: Vec<u32>) {
-        self.submit();
-        let n = self.workers.len();
-        let mut per: Vec<Vec<(usize, Vec<u32>)>> = vec![Vec::new(); n];
-        for (i, chunk) in depth.chunks(STRIPE_ROWS * self.width).enumerate() {
-            per[i % n].push((i * STRIPE_ROWS, chunk.to_vec()));
+        let rows = STRIPE_ROWS * self.width;
+        let mut state = self.finish();
+        if rows == 0 {
+            return;
         }
-        for (w, stripes) in self.workers.iter().zip(per) {
-            let _ = w.send(WorkerMsg::Depth(stripes));
+        for (stripe, chunk) in state.stripes.iter_mut().zip(depth.chunks(rows)) {
+            if let Some(stripe) = stripe {
+                stripe.depth = Some(chunk.to_vec());
+            }
         }
     }
 
     /// Waits for every queued draw and takes the buffers back.
     fn fetch(&mut self) -> Option<Buffers> {
-        self.submit();
-        let (reply, results) = std::sync::mpsc::channel();
-        for w in &self.workers {
-            let _ = w.send(WorkerMsg::Fetch(reply.clone()));
-        }
-        drop(reply);
         let (width, height) = (self.width, self.height);
+        let mut state = self.finish();
+        let stripes = std::mem::take(&mut state.stripes);
+        state.done.clear();
+        drop(state);
         if width == 0 {
             return None;
         }
@@ -262,29 +420,27 @@ impl RenderPool {
             color_rows: None,
         };
         let mut have_stripes = false;
-        for stripes in results.iter().take(self.workers.len()) {
-            for st in stripes {
-                have_stripes = true;
-                let at = st.first_row * width;
-                b.pixels[at..at + st.pixels.len()].copy_from_slice(&st.pixels);
-                if let Some(d) = st.depth {
-                    let all = b.depth.get_or_insert_with(|| vec![0; width * height]);
-                    all[at..at + d.len()].copy_from_slice(&d);
-                }
-                b.fragments += st.fragments;
-                b.color_dirty |= st.color_dirty;
-                b.depth_dirty |= st.depth_dirty;
-                if st.color_dirty {
-                    let rows = st.pixels.len() / width;
-                    // Only rows the GPU actually covered (the scene's background), not sparse
-                    // stray draws that would otherwise stretch the range over a stale border.
-                    if st.fragments * 4 >= (rows * width) as u64 {
-                        let (lo, hi) = (st.first_row, st.first_row + rows.saturating_sub(1));
-                        b.color_rows = Some(match b.color_rows {
-                            Some((a, c)) => (a.min(lo), c.max(hi)),
-                            None => (lo, hi),
-                        });
-                    }
+        for st in stripes.into_iter().flatten() {
+            have_stripes = true;
+            let at = st.first_row * width;
+            b.pixels[at..at + st.pixels.len()].copy_from_slice(&st.pixels);
+            if let Some(d) = st.depth {
+                let all = b.depth.get_or_insert_with(|| vec![0; width * height]);
+                all[at..at + d.len()].copy_from_slice(&d);
+            }
+            b.fragments += st.fragments;
+            b.color_dirty |= st.color_dirty;
+            b.depth_dirty |= st.depth_dirty;
+            if st.color_dirty {
+                let rows = st.pixels.len() / width;
+                // Only rows the GPU actually covered (the scene's background), not sparse
+                // stray draws that would otherwise stretch the range over a stale border.
+                if st.fragments * 4 >= (rows * width) as u64 {
+                    let (lo, hi) = (st.first_row, st.first_row + rows.saturating_sub(1));
+                    b.color_rows = Some(match b.color_rows {
+                        Some((a, c)) => (a.min(lo), c.max(hi)),
+                        None => (lo, hi),
+                    });
                 }
             }
         }
@@ -292,58 +448,96 @@ impl RenderPool {
     }
 }
 
-fn worker_main(rx: std::sync::mpsc::Receiver<WorkerMsg>) {
-    let mut width = 0usize;
-    let mut stripes: Vec<Stripe> = Vec::new();
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            WorkerMsg::Color {
-                width: w,
-                stripes: s,
-            } => {
-                width = w;
-                stripes = s
-                    .into_iter()
-                    .map(|(first_row, pixels)| Stripe {
-                        first_row,
-                        pixels,
-                        depth: None,
-                        fragments: 0,
-                        color_dirty: false,
-                        depth_dirty: false,
-                    })
-                    .collect();
-            }
-            WorkerMsg::Depth(parts) => {
-                for (first_row, d) in parts {
-                    if let Some(st) = stripes.iter_mut().find(|s| s.first_row == first_row) {
-                        st.depth = Some(d);
+/// The input registers of one vertex, and the output registers its shader run leaves.
+type VertexRegs = [[f32; 4]; 16];
+
+/// One slice of a draw's vertices for a vertex worker: the program, the inputs, and where the
+/// outputs go (tagged with the slice's position).
+type VertexJob = (
+    Arc<Shader>,
+    usize,
+    Vec<VertexRegs>,
+    std::sync::mpsc::Sender<(usize, Vec<VertexRegs>)>,
+);
+
+/// Runs the vertex shader over `inputs`, one fresh register set per vertex.
+fn shade_vertices(shader: &Shader, inputs: &[VertexRegs]) -> Vec<VertexRegs> {
+    inputs
+        .iter()
+        .map(|input| {
+            let mut regs = Registers::default();
+            regs.input = *input;
+            shader.run(&mut regs);
+            regs.output
+        })
+        .collect()
+}
+
+/// Helper threads that share the vertex shader work of large draws with the calling thread.
+/// Vertices are independent of each other, so the result does not depend on how they are split.
+struct VertexPool {
+    workers: Vec<std::sync::mpsc::Sender<VertexJob>>,
+}
+
+/// Draws with fewer vertices than this are shaded on the calling thread: handing them out costs
+/// more than it saves.
+const PARALLEL_VERTICES: usize = 192;
+
+impl VertexPool {
+    fn spawn() -> Self {
+        let n = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .saturating_sub(1)
+            .min(3);
+        let workers = (0..n)
+            .map(|_| {
+                let (tx, rx) = std::sync::mpsc::channel::<VertexJob>();
+                std::thread::spawn(move || {
+                    while let Ok((shader, part, inputs, reply)) = rx.recv() {
+                        let _ = reply.send((part, shade_vertices(&shader, &inputs)));
                     }
-                }
-            }
-            WorkerMsg::Batch(jobs) => {
-                for job in jobs.iter() {
-                    for st in stripes.iter_mut() {
-                        let mut band = Band {
-                            first_row: st.first_row,
-                            width,
-                            pixels: &mut st.pixels,
-                            depth: st.depth.as_deref_mut(),
-                            fragments: 0,
-                            color_dirty: false,
-                            depth_dirty: false,
-                        };
-                        render_band(&job.0, &job.1, &mut band);
-                        st.fragments += band.fragments;
-                        st.color_dirty |= band.color_dirty;
-                        st.depth_dirty |= band.depth_dirty;
-                    }
-                }
-            }
-            WorkerMsg::Fetch(reply) => {
-                let _ = reply.send(std::mem::take(&mut stripes));
+                });
+                tx
+            })
+            .collect();
+        Self { workers }
+    }
+
+    /// The shader's output registers for every vertex of `inputs`, in the same order.
+    fn run(&self, shader: &Shader, inputs: Vec<VertexRegs>) -> Vec<VertexRegs> {
+        if inputs.len() < PARALLEL_VERTICES || self.workers.is_empty() {
+            return shade_vertices(shader, &inputs);
+        }
+        let parts = self.workers.len() + 1;
+        let per = inputs.len().div_ceil(parts);
+        let shared = Arc::new(shader.clone());
+        let (reply, results) = std::sync::mpsc::channel();
+        let mut chunks = inputs.chunks(per);
+        let own = chunks.next().unwrap_or(&[]);
+        let mut sent = 0;
+        for (i, (chunk, worker)) in chunks.zip(&self.workers).enumerate() {
+            if worker
+                .send((shared.clone(), i + 1, chunk.to_vec(), reply.clone()))
+                .is_ok()
+            {
+                sent += 1;
             }
         }
+        drop(reply);
+        let mut done: Vec<Option<Vec<VertexRegs>>> = vec![None; parts];
+        done[0] = Some(shade_vertices(shader, own));
+        for (part, out) in results.iter().take(sent) {
+            done[part] = Some(out);
+        }
+        // A slice whose worker is gone is shaded here, so the output is always complete.
+        let mut all = Vec::with_capacity(inputs.len());
+        for (part, chunk) in inputs.chunks(per).enumerate() {
+            match done.get_mut(part).and_then(Option::take) {
+                Some(out) => all.extend(out),
+                None => all.extend(shade_vertices(shader, chunk)),
+            }
+        }
+        all
     }
 }
 
@@ -480,6 +674,7 @@ pub struct Pica {
     frame_order: u64,
     textures: HashMap<(u32, usize, usize, u32), Arc<Texture>>,
     worker: RenderPool,
+    vertex_pool: VertexPool,
     /// What has been done so far.
     pub stats: Stats,
     /// Log lines about skipped or unusual work (bounded).
@@ -537,6 +732,7 @@ impl Pica {
             frame_order: 0,
             textures: HashMap::new(),
             worker: RenderPool::spawn(),
+            vertex_pool: VertexPool::spawn(),
             stats: Stats::default(),
             notes: Vec::new(),
             trace: false,
@@ -710,7 +906,7 @@ impl Pica {
         if let Some(t) = target.as_ref()
             && let Some(base) = phys_to_virt(t.addr)
         {
-            if std::env::var_os("KITSUNE_FOREST_WRITE").is_some()
+            if crate::debug_env!("KITSUNE_FOREST_WRITE").is_some()
                 && (0x1F10_0000..=0x1F27_0000).contains(&base)
             {
                 eprintln!("forest write flush {base:#010x} {}x{}", t.width, t.height);
@@ -728,7 +924,7 @@ impl Pica {
                     }
                 }
             }
-            if let Ok(spec) = std::env::var("KITSUNE_DUMP_TARGET")
+            if let Some(spec) = crate::debug_env!("KITSUNE_DUMP_TARGET")
                 && let Some((phys, path)) = spec.split_once(':')
                 && u32::from_str_radix(phys.trim_start_matches("0x"), 16).ok() == Some(t.addr)
             {
@@ -878,7 +1074,7 @@ impl Pica {
         if self.debug_break == Some(DebugBreak::Reg(id as u32)) {
             self.debug_dump("reg");
         }
-        if let Ok(spec) = std::env::var("KITSUNE_REG_TRACE")
+        if let Some(spec) = crate::debug_env!("KITSUNE_REG_TRACE")
             && u32::from_str_radix(spec.trim_start_matches("0x"), 16).ok() == Some(id as u32)
         {
             eprintln!("reg {id:#05x} = {v:#010x} (value {value:#x} mask {mask:#x})");
@@ -946,7 +1142,7 @@ impl Pica {
             _ => return false,
         };
         let mut addr = self.regs[0x11D] << 3;
-        if let Ok(spec) = std::env::var("KITSUNE_FORCE_COLORBUF") {
+        if let Some(spec) = crate::debug_env!("KITSUNE_FORCE_COLORBUF") {
             let mut parts = spec.split(':');
             let from = parts
                 .next()
@@ -1052,7 +1248,7 @@ impl Pica {
         let param = self.regs[param_r];
         let format = TextureFormat::from_id(self.regs[type_r] & 0xF)?;
         let phys = (self.regs[addr_r] & 0x0FFF_FFFF) << 3;
-        if std::env::var_os("KITSUNE_TEX_SCAN").is_some()
+        if crate::debug_env!("KITSUNE_TEX_SCAN").is_some()
             && (0x1810_0000..=0x1826_FFFF).contains(&phys)
         {
             eprintln!(
@@ -1118,7 +1314,7 @@ impl Pica {
         {
             self.debug_dump("draw");
         }
-        if std::env::var_os("KITSUNE_DRAW_TARGETS").is_some()
+        if crate::debug_env!("KITSUNE_DRAW_TARGETS").is_some()
             && let Some(t) = &self.target
         {
             let (addr, width, height, format) = (t.addr, t.width, t.height, t.format);
@@ -1156,18 +1352,19 @@ impl Pica {
             (first..first + count).collect()
         };
         // Vertex shader per unique vertex.
-        let mut cache: HashMap<usize, [[f32; 4]; 16]> = HashMap::new();
-        let mut raws = Vec::with_capacity(indices.len());
-        for &ix in &indices {
-            let r = if let Some(r) = cache.get(&ix) {
-                *r
-            } else {
-                let r = self.shade_raw(mem, ix);
-                cache.insert(ix, r);
-                r
-            };
-            raws.push(r);
-        }
+        let mut slots: HashMap<usize, usize> = HashMap::new();
+        let mut inputs = Vec::new();
+        let order: Vec<usize> = indices
+            .iter()
+            .map(|&ix| {
+                *slots.entry(ix).or_insert_with(|| {
+                    inputs.push(self.vertex_inputs(mem, ix));
+                    inputs.len() - 1
+                })
+            })
+            .collect();
+        let shaded = self.vertex_pool.run(&self.vs.shader, inputs);
+        let raws: Vec<[[f32; 4]; 16]> = order.iter().map(|&slot| shaded[slot]).collect();
         let mode = (self.regs[0x25E] >> 8) & 3;
         let geometry = self.regs[0x229] & 3 == 2;
         let mut tris: Vec<[Vertex; 3]> = Vec::new();
@@ -1325,7 +1522,7 @@ impl Pica {
 
     /// Fetches the attributes of vertex `index` from the attribute buffers, runs the vertex
     /// shader, and maps its outputs through the output map.
-    fn shade_raw(&mut self, mem: &AddressSpace, index: usize) -> [[f32; 4]; 16] {
+    fn vertex_inputs(&self, mem: &AddressSpace, index: usize) -> [[f32; 4]; 16] {
         let base = (self.regs[0x200] & 0x0FFF_FFFF) << 3;
         let fmt_low = u64::from(self.regs[0x201]);
         let fmt_high = u64::from(self.regs[0x202]);
@@ -1381,8 +1578,7 @@ impl Pica {
                 at += (size * cnt) as u32;
             }
         }
-        self.vs.shader.run(&mut regs);
-        regs.output
+        regs.input
     }
 
     /// Maps shader output registers through the output map (which semantic each output register
@@ -1567,7 +1763,19 @@ impl Pica {
 
     /// Clips a triangle and turns each resulting triangle into screen-space setup data.
     fn setup_triangle(&mut self, st: &DrawState, tri: &[Vertex; 3], out: &mut Vec<Prepared>) {
-        // Clip against the near (z <= 0) and far (z >= -w) planes in homogeneous space.
+        // Clip against the near (z <= 0) and far (z >= -w) planes in homogeneous space. Most
+        // triangles are entirely between them and need no clipping.
+        if tri
+            .iter()
+            .all(|v| v.pos[2] <= 0.0 && v.pos[2] + v.pos[3] >= 0.0)
+        {
+            self.stats.triangles += 1;
+            if let Some(p) = prepare(st, tri) {
+                self.stats.tested += p.pixels();
+                out.push(p);
+            }
+            return;
+        }
         let mut poly: Vec<Vertex> = tri.to_vec();
         for plane in 0..2 {
             poly = clip(&poly, plane);
@@ -1961,6 +2169,17 @@ fn fragment(
     depth: f32,
     attr: &[f32; 11],
 ) {
+    // A fragment the depth test rejects is discarded whatever its colour, so test before
+    // texturing: hidden surfaces then cost one comparison.
+    let index = row * band.width + x;
+    let dm = st.depth_ctl;
+    let d24 = (clamp01(depth) * 16_777_215.0) as u32;
+    if dm & 1 != 0
+        && let Some(d) = band.depth.as_deref()
+        && !compare((dm >> 4) & 7, d24, d[index])
+    {
+        return;
+    }
     let primary = [
         clamp01(attr[0]),
         clamp01(attr[1]),
@@ -1999,20 +2218,14 @@ fn fragment(
     if at & 1 != 0 && !compare((at >> 4) & 7, a8, (at >> 8) & 0xFF) {
         return;
     }
-    let index = row * band.width + x;
-    // Depth test.
-    let dm = st.depth_ctl;
-    let d24 = (clamp01(depth) * 16_777_215.0) as u32;
+    // Depth write (the test passed above).
     if let Some(d) = band.depth.as_deref_mut()
         && dm & 1 != 0
+        && dm & (1 << 12) != 0
+        && st.depth_write
     {
-        if !compare((dm >> 4) & 7, d24, d[index]) {
-            return;
-        }
-        if dm & (1 << 12) != 0 && st.depth_write {
-            d[index] = d24;
-            band.depth_dirty = true;
-        }
+        d[index] = d24;
+        band.depth_dirty = true;
     }
     // Colour write with blending.
     if !st.color_write {
@@ -2404,6 +2617,23 @@ mod bench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_out_the_vertices_does_not_change_the_result() {
+        let shader = Shader::default();
+        let inputs: Vec<VertexRegs> = (0..1000)
+            .map(|i| {
+                let mut regs = [[0.0f32; 4]; 16];
+                regs[0] = [i as f32, 1.0, -2.0, 0.5];
+                regs[1] = [0.25, i as f32 * 0.5, 3.0, 1.0];
+                regs
+            })
+            .collect();
+        let alone = shade_vertices(&shader, &inputs);
+        let shared = VertexPool::spawn().run(&shader, inputs);
+        assert_eq!(shared.len(), 1000);
+        assert!(alone == shared);
+    }
 
     #[test]
     fn linear_fog_factor_is_clamped_and_respects_z_flip() {

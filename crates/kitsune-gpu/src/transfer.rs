@@ -13,7 +13,7 @@ fn unsupported(msg: &str) -> KitsuneError {
 
 /// Reports a write that lands in the intro's forest VRAM region (debugging aid).
 fn forest_write(kind: &str, dst: u32, detail: &str) {
-    if std::env::var_os("KITSUNE_FOREST_WRITE").is_some()
+    if crate::debug_env!("KITSUNE_FOREST_WRITE").is_some()
         && (0x1F07_0000..=0x1F27_FFFF).contains(&dst)
     {
         eprintln!("forest write {kind} dst {dst:#010x} {detail}");
@@ -165,8 +165,8 @@ pub fn display_transfer(mem: &mut AddressSpace, t: DisplayTransfer) -> Result<()
         ));
     }
     let (ibpp, obpp) = (in_fmt.bytes(), out_fmt.bytes());
-    let src_addr = match std::env::var("KITSUNE_FORCE_TRANSFER_SRC") {
-        Ok(spec) => {
+    let src_addr = match crate::debug_env!("KITSUNE_FORCE_TRANSFER_SRC") {
+        Some(spec) => {
             let mut parts = spec.split(':');
             let from = parts
                 .next()
@@ -182,7 +182,7 @@ pub fn display_transfer(mem: &mut AddressSpace, t: DisplayTransfer) -> Result<()
                 _ => t.src,
             }
         }
-        Err(_) => t.src,
+        None => t.src,
     };
     let src = mem.read_bytes(src_addr, in_w * in_h * ibpp)?;
     let mut dst = vec![0u8; out_w * out_h * obpp];

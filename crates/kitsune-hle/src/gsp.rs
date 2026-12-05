@@ -236,7 +236,7 @@ impl Gsp {
         {
             ctx.log(Self::NAME, format!("render target write-back failed: {e}"));
         }
-        if std::env::var_os("KITSUNE_GX_TRACE").is_some() {
+        if kitsune_gpu::debug_env!("KITSUNE_GX_TRACE").is_some() {
             eprintln!("gx {:x?}", w);
         }
         let result = match w[0] as u8 {
@@ -253,9 +253,9 @@ impl Gsp {
                 }
                 r
             }
-            1 if std::env::var_os("KITSUNE_NO_GPU").is_some() => Ok(()),
+            1 if kitsune_gpu::debug_env!("KITSUNE_NO_GPU").is_some() => Ok(()),
             1 => {
-                if std::env::var_os("KITSUNE_GX_SCAN").is_some()
+                if kitsune_gpu::debug_env!("KITSUNE_GX_SCAN").is_some()
                     && let Ok(bytes) = ctx.mem.read_bytes(w[1], (w[2] & !7) as usize)
                 {
                     let (mut shift, mut virt) = (0u32, 0u32);
@@ -286,7 +286,7 @@ impl Gsp {
                     out_dim: w[4],
                     flags: w[5],
                 };
-                if std::env::var_os("KITSUNE_XFER").is_some() {
+                if kitsune_gpu::debug_env!("KITSUNE_XFER").is_some() {
                     eprintln!(
                         "xfer display src {:#010x} dst {:#010x} in {:#x} out {:#x} flags {:#x}",
                         orig.src, orig.dst, orig.in_dim, orig.out_dim, orig.flags
@@ -296,7 +296,7 @@ impl Gsp {
             }
             4 => {
                 self.dirty = true;
-                if std::env::var_os("KITSUNE_XFER").is_some() {
+                if kitsune_gpu::debug_env!("KITSUNE_XFER").is_some() {
                     eprintln!(
                         "xfer texture src {:#010x} dst {:#010x} size {:#x} in {:#x} out {:#x}",
                         w[1], w[2], w[3], w[4], w[5]
@@ -397,7 +397,7 @@ impl Gsp {
                 *w = ctx.mem.read_u32(entry + i as u32 * 4)?;
             }
             let command = GxCommand { client, words };
-            if self.commands.len() < 400 || std::env::var_os("KITSUNE_GX_ALL").is_some() {
+            if self.commands.len() < 400 || kitsune_gpu::debug_env!("KITSUNE_GX_ALL").is_some() {
                 ctx.log(
                     Self::NAME,
                     format!("GX command {:#04x} {:x?}", command.id(), words),
@@ -533,7 +533,7 @@ impl HleService for Gsp {
         ctx: &mut ServiceContext<'_>,
     ) -> Result<IpcResponse> {
         let ok = ResultCode::SUCCESS;
-        if std::env::var_os("KITSUNE_GSP_TRACE").is_some() {
+        if kitsune_gpu::debug_env!("KITSUNE_GSP_TRACE").is_some() {
             eprintln!(
                 "gsp cmd {:#07x} normal {:x?} translate {:x?}",
                 request.command_id, request.normal, request.translate

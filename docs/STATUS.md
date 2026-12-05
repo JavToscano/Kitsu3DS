@@ -19,6 +19,46 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (velocidad: el sonido se entrecortaba)
+
+El sonido se cortaba porque la emulación iba por debajo del tiempo real (medido en un Mac de
+4+6 núcleos): `play` daba 30 fps en la pantalla de título y 40 fps en Villa Raíz. Dos causas:
+
+- **`play` presentaba la ventana en el mismo hilo que emulaba**, y presentar espera al refresco
+  de pantalla: un fotograma de 23 ms se alargaba a 33 ms. Ahora la emulación va en su propio
+  hilo, al ritmo de la consola, y la ventana solo muestra el último fotograma.
+- **El renderizador por software**, cuyo cuello de botella era el hilo que procesa las listas de
+  comandos, no el rasterizado:
+  - el shader de vértices de los dibujos grandes se reparte entre el hilo principal y hasta tres
+    auxiliares (`VertexPool`);
+  - las franjas del búfer de render ya no pertenecen a un hilo fijo: cualquier hilo libre toma
+    la siguiente franja atrasada (`PoolState`), y el hilo principal rasteriza también mientras
+    espera, de modo que un núcleo lento no retiene a los demás;
+  - los triángulos que no necesitan recorte no pasan por el recortador (sin reservas de memoria);
+  - los fragmentos que la prueba de profundidad rechaza se descartan antes de texturizar;
+  - las variables de entorno de depuración se leen una sola vez por punto de uso
+    (`kitsune_gpu::debug_env!`): antes había una búsqueda real en cada escritura de registro.
+
+`boot`, ms por fotograma (300 fotogramas desde cada savestate; 16,7 ms es tiempo real):
+
+| Escena | Antes | Ahora |
+|---|---|---|
+| Pantalla de título | 29,1 | 23,6 |
+| Villa Raíz | 25,8 | 18,1 |
+| Camión | 13,1 | 10,5 |
+
+`play` (con ventana y sonido) va ahora al 70-78 % de la velocidad real en el título, al 87-91 %
+en Villa Raíz y al 100 % en el camión.
+
+Las capturas y el WAV de esas escenas (y de la intro con Birch) son idénticos byte a byte a los
+de antes de optimizar. **Sigue sin llegar a tiempo real en el título y en Villa Raíz**: ahí lo
+que limita es el coste por fragmento (unos 0,9 M de fragmentos por fotograma en el título, a
+15-37 ns cada uno según `bench_fragments`). Para que eso no rompa el sonido, la salida de audio
+de `play` sigue el ritmo de la emulación: si va lenta, el sonido se ralentiza (baja de tono) en
+vez de entrecortarse, y tras quedarse sin muestras espera a tener 50 ms antes de reanudar.
+`play` avisa por consola cada 5 s cuando la emulación va por debajo del 97 % de la velocidad
+real.
+
 ## Actualización 2026-12-04 (sonido)
 
 El juego no sonaba porque el DSP HLE solo llevaba la cuenta de los búferes sin producir muestras.
@@ -45,8 +85,7 @@ la señal (RMS, cruces por cero), no escuchado contra una consola.
 efectos (reverberación/retardo), y las banderas de cambio de la configuración (su significado no
 está en la página de 3dbrew consultada; se lee la configuración entera cada fotograma). Las voces
 en curso no van en los savestates: tras cargar uno, un sonido que estaba sonando se pierde hasta
-que el juego encola el siguiente búfer. Si la emulación va más lenta que el tiempo real, el
-sonido se entrecorta. **Sin verificar en hardware.**
+que el juego encola el siguiente búfer. **Sin verificar en hardware.**
 
 ## Actualización 2026-12-04 (pantalla de título comparada con una referencia)
 

@@ -5,6 +5,16 @@
 //! DMA, texture copies, display transfers (tiling and pixel format conversion) and decoding the
 //! LCD framebuffers into RGBA images. 3D rendering is not implemented yet.
 
+/// The value of a debugging environment variable, read once per call site: these are consulted on
+/// hot paths (every register write, draw or transfer), where a real lookup each time is measurable.
+#[macro_export]
+macro_rules! debug_env {
+    ($name:literal) => {{
+        static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        VALUE.get_or_init(|| std::env::var($name).ok()).as_deref()
+    }};
+}
+
 pub mod format;
 pub mod pica;
 pub mod screen;

@@ -1,5 +1,6 @@
 //! Real-time desktop frontend for development: opens a window, runs the kernel one 60 Hz frame at
-//! a time and feeds the HID service from the host keyboard and mouse.
+//! a time on its own thread, plays its sound and feeds the HID service from the host keyboard and
+//! mouse.
 //!
 //! Usage: `play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state]`
 //!
@@ -19,7 +20,9 @@
 #[path = "../../kitsune-arm/tests/common/mod.rs"]
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::{Process, STACK_TOP, load_process};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -38,50 +41,42 @@ const WIDTH: usize = 400;
 /// Window height: the two 240-pixel screens stacked.
 const HEIGHT: usize = 480;
 
+/// What the window thread tells the emulation thread.
+#[derive(Default)]
+struct Control {
+    /// Buttons held.
+    pad: u32,
+    /// Touch on the bottom screen, if any.
+    touch: Option<(u16, u16)>,
+    /// A snapshot was requested (F5) / should be loaded (F9).
+    save: bool,
+    load: bool,
+    /// The window is gone.
+    quit: bool,
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let path = args
-        .get(1)
-        .expect("usage: play <dump.3ds> [--shared-font <file>]");
-
-    let Process {
-        name,
-        entry,
-        mut memory,
-        system_mode,
-        priority,
-        ..
-    } = load_process(std::path::Path::new(path));
-
-    let source = Arc::new(SeekSource::new(std::fs::File::open(path).unwrap()).unwrap());
-    let ncsd = Ncsd::parse(&*source).unwrap();
-    let ncch = Ncch::parse(&*source, ncsd.partition(0).unwrap().offset).unwrap();
-    let romfs = ncch.romfs(&*source).unwrap();
-    let mut rom = RomImage::new(source.clone(), romfs.level3_offset, romfs.level3_size);
-    // The ExeFS icon (SMDH), which titles read back for local wireless play.
-    if let Some((offset, size)) = ncch.exefs(&*source).ok().and_then(|e| e.file_range("icon")) {
-        rom = rom.with_icon(offset, size);
+    if args.len() < 2 {
+        println!("usage: play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state]");
+        return;
     }
-    let rom = Some(rom);
-
-    let shared_font = args
-        .iter()
-        .position(|a| a == "--shared-font")
-        .and_then(|i| args.get(i + 1))
-        .map(|p| std::fs::read(p).expect("cannot read the shared font file"));
-
-    let mut kernel = Kernel::new(KernelConfig::old3ds(system_mode).expect("system mode"));
     let frames_sink: SharedFrames = SharedFrames::default();
-    let input = Arc::new(Mutex::new(InputScript::default()));
     let audio_sink = SharedAudio::default();
-    kitsune_hle::register_all_with_av(
-        &mut kernel,
-        rom,
-        shared_font,
-        Some(frames_sink.clone()),
-        Some(input.clone()),
-        Some(audio_sink.clone()),
-    );
+    let control = Arc::new(Mutex::new(Control::default()));
+    let stopped = Arc::new(AtomicBool::new(false));
+
+    // The emulation runs on its own thread at the console's pace: presenting a window frame
+    // waits for the display, which would otherwise stretch every slow frame to the next refresh.
+    let emulation = {
+        let (frames_sink, audio_sink) = (frames_sink.clone(), audio_sink.clone());
+        let (control, stopped) = (control.clone(), stopped.clone());
+        std::thread::spawn(move || {
+            emulate(&args, &frames_sink, audio_sink, &control);
+            stopped.store(true, Ordering::Relaxed);
+        })
+    };
+
     // Kept alive for the whole run: dropping the stream stops the sound.
     let _audio_stream = match open_speaker(audio_sink) {
         Ok(stream) => Some(stream),
@@ -90,26 +85,6 @@ fn main() {
             None
         }
     };
-    kernel.install(&mut memory).unwrap();
-    kernel
-        .create_main_thread(&mut memory, entry, STACK_TOP, priority)
-        .unwrap();
-
-    let state_file = args
-        .iter()
-        .position(|a| a == "--state")
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-        .unwrap_or_else(|| "tests/local/kitsu.state".to_string());
-    let mut frame: u64 = 0;
-    if args.iter().any(|a| a == "--load-state") {
-        load_snapshot(&state_file, &mut kernel, &mut memory, &mut frame);
-    }
-
-    println!("{name}, main thread priority {priority:#x}");
-    println!("Arrows=DPad  Z/X/C/V=A/B/X/Y  Enter=Start  Backspace=Select  Q/E=L/R");
-    println!("Left mouse on the lower half = touch the bottom screen. Escape quits.");
-    println!("F5 saves and F9 loads the snapshot {state_file}.");
 
     let mut window = Window::new(
         "Kitsu3DS (dev)",
@@ -123,26 +98,9 @@ fn main() {
     )
     .expect("cannot open a window");
     window.set_target_fps(60);
-
     let mut buffer = vec![0u32; WIDTH * HEIGHT];
-    // A normal frame runs a few million interpreter steps. A guest busy-wait would blow through
-    // this budget, so returning `StepLimit` quickly and dumping the state shows which thread spins.
-    let step_budget: u64 = 120_000_000;
 
-    while window.is_open() && !window.is_key_down(Key::Escape) {
-        if window.is_key_pressed(Key::F5, KeyRepeat::No) {
-            match kernel.save_state(&mut memory) {
-                Ok(data) => match std::fs::write(&state_file, &data) {
-                    Ok(()) => println!("saved {state_file} at frame {frame}"),
-                    Err(e) => println!("cannot write {state_file}: {e}"),
-                },
-                Err(e) => println!("cannot take a snapshot: {e}"),
-            }
-        }
-        if window.is_key_pressed(Key::F9, KeyRepeat::No) {
-            load_snapshot(&state_file, &mut kernel, &mut memory, &mut frame);
-        }
-
+    while window.is_open() && !window.is_key_down(Key::Escape) && !stopped.load(Ordering::Relaxed) {
         // Host keyboard -> 3DS pad (held state, so holding A/B fast-forwards dialogue).
         let k = |key| window.is_key_down(key);
         let mut pad = 0u32;
@@ -175,6 +133,128 @@ fn main() {
                     None
                 }
             });
+        if let Ok(mut c) = control.lock() {
+            c.pad = pad;
+            c.touch = touch;
+            c.save |= window.is_key_pressed(Key::F5, KeyRepeat::No);
+            c.load |= window.is_key_pressed(Key::F9, KeyRepeat::No);
+        }
+
+        // Present the latest screens (top above bottom).
+        if let Ok(sink) = frames_sink.lock() {
+            if let Some(top) = &sink.top {
+                blit(&mut buffer, top, 0, 0);
+            }
+            if let Some(bottom) = &sink.bottom {
+                blit(&mut buffer, bottom, 0, 240);
+            }
+        }
+        if window.update_with_buffer(&buffer, WIDTH, HEIGHT).is_err() {
+            break;
+        }
+    }
+    if let Ok(mut c) = control.lock() {
+        c.quit = true;
+    }
+    let _ = emulation.join();
+}
+
+/// Loads the title named by `args` and runs it one frame at a time, at the console's frame rate
+/// when the host keeps up, until the window asks to quit or the emulation stops.
+fn emulate(
+    args: &[String],
+    frames_sink: &SharedFrames,
+    audio_sink: SharedAudio,
+    control: &Mutex<Control>,
+) {
+    let path = &args[1];
+    let Process {
+        name,
+        entry,
+        mut memory,
+        system_mode,
+        priority,
+        ..
+    } = load_process(std::path::Path::new(path));
+
+    let source = Arc::new(SeekSource::new(std::fs::File::open(path).unwrap()).unwrap());
+    let ncsd = Ncsd::parse(&*source).unwrap();
+    let ncch = Ncch::parse(&*source, ncsd.partition(0).unwrap().offset).unwrap();
+    let romfs = ncch.romfs(&*source).unwrap();
+    let mut rom = RomImage::new(source.clone(), romfs.level3_offset, romfs.level3_size);
+    // The ExeFS icon (SMDH), which titles read back for local wireless play.
+    if let Some((offset, size)) = ncch.exefs(&*source).ok().and_then(|e| e.file_range("icon")) {
+        rom = rom.with_icon(offset, size);
+    }
+    let rom = Some(rom);
+
+    let shared_font = args
+        .iter()
+        .position(|a| a == "--shared-font")
+        .and_then(|i| args.get(i + 1))
+        .map(|p| std::fs::read(p).expect("cannot read the shared font file"));
+
+    let mut kernel = Kernel::new(KernelConfig::old3ds(system_mode).expect("system mode"));
+    let input = Arc::new(Mutex::new(InputScript::default()));
+    kitsune_hle::register_all_with_av(
+        &mut kernel,
+        rom,
+        shared_font,
+        Some(frames_sink.clone()),
+        Some(input.clone()),
+        Some(audio_sink),
+    );
+    kernel.install(&mut memory).unwrap();
+    kernel
+        .create_main_thread(&mut memory, entry, STACK_TOP, priority)
+        .unwrap();
+
+    let state_file = args
+        .iter()
+        .position(|a| a == "--state")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| "tests/local/kitsu.state".to_string());
+    let mut frame: u64 = 0;
+    if args.iter().any(|a| a == "--load-state") {
+        load_snapshot(&state_file, &mut kernel, &mut memory, &mut frame);
+    }
+
+    println!("{name}, main thread priority {priority:#x}");
+    println!("Arrows=DPad  Z/X/C/V=A/B/X/Y  Enter=Start  Backspace=Select  Q/E=L/R");
+    println!("Left mouse on the lower half = touch the bottom screen. Escape quits.");
+    println!("F5 saves and F9 loads the snapshot {state_file}.");
+
+    // A normal frame runs a few million interpreter steps. A guest busy-wait would blow through
+    // this budget, so returning `StepLimit` quickly and dumping the state shows which thread spins.
+    let step_budget: u64 = 120_000_000;
+    let frame_time = Duration::from_secs_f64(TICKS_PER_FRAME as f64 / 268_111_856.0);
+    let mut deadline = Instant::now();
+    // Speed report: frames run and when the count started.
+    let (mut counted, mut since) = (0u32, Instant::now());
+
+    loop {
+        let (pad, touch, save, load) = {
+            let Ok(mut c) = control.lock() else { return };
+            if c.quit {
+                return;
+            }
+            let taken = (c.pad, c.touch, c.save, c.load);
+            (c.save, c.load) = (false, false);
+            taken
+        };
+        if save {
+            match kernel.save_state(&mut memory) {
+                Ok(data) => match std::fs::write(&state_file, &data) {
+                    Ok(()) => println!("saved {state_file} at frame {frame}"),
+                    Err(e) => println!("cannot write {state_file}: {e}"),
+                },
+                Err(e) => println!("cannot take a snapshot: {e}"),
+            }
+        }
+        if load {
+            load_snapshot(&state_file, &mut kernel, &mut memory, &mut frame);
+        }
 
         // Feed this frame's input, then run exactly one frame.
         {
@@ -193,33 +273,39 @@ fn main() {
             Ok(RunOutcome::TickLimit) => {}
             Ok(outcome) => {
                 println!("emulation stopped: {outcome:?}");
-                dump_state(&frames_sink, &kernel, &memory, frame);
-                break;
+                dump_state(frames_sink, &kernel, &memory, frame);
+                return;
             }
             Err(e) => {
                 println!("emulation error: {e}");
-                dump_state(&frames_sink, &kernel, &memory, frame);
-                break;
+                dump_state(frames_sink, &kernel, &memory, frame);
+                return;
             }
         }
         frame += 1;
 
-        // Present the two screens (top above bottom).
-        if let Ok(sink) = frames_sink.lock() {
-            if let Some(top) = &sink.top {
-                blit(&mut buffer, top, 0, 0);
-            }
-            if let Some(bottom) = &sink.bottom {
-                blit(&mut buffer, bottom, 0, 240);
-            }
-        }
-        if window.update_with_buffer(&buffer, WIDTH, HEIGHT).is_err() {
-            break;
-        }
         // Snapshot the current screens and thread states every ~2 s so a stuck state can be read
         // from /tmp without any input from the person in front of the window.
         if frame.is_multiple_of(120) {
-            dump_state(&frames_sink, &kernel, &memory, frame);
+            dump_state(frames_sink, &kernel, &memory, frame);
+        }
+        counted += 1;
+        if since.elapsed() >= Duration::from_secs(5) {
+            let speed =
+                f64::from(counted) * frame_time.as_secs_f64() / since.elapsed().as_secs_f64();
+            if speed < 0.97 {
+                println!("emulation at {:.0}% of real speed", speed * 100.0);
+            }
+            (counted, since) = (0, Instant::now());
+        }
+
+        // Keep the console's pace; after falling far behind, do not try to catch up.
+        deadline += frame_time;
+        let now = Instant::now();
+        if deadline > now {
+            std::thread::sleep(deadline - now);
+        } else if now - deadline > Duration::from_millis(100) {
+            deadline = now;
         }
     }
 }
@@ -243,8 +329,8 @@ fn open_speaker(sink: SharedAudio) -> Result<cpal::Stream, String> {
 }
 
 /// Builds the output stream for one device sample type. The callback resamples the DSP's
-/// 32728 Hz stereo to the device rate by linear interpolation and plays silence when the
-/// emulation has not produced enough.
+/// 32728 Hz stereo to the device rate by linear interpolation, following the pace at which the
+/// emulation produces it, and plays silence when there is nothing queued.
 fn speaker_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -255,33 +341,51 @@ where
 {
     let channels = usize::from(config.channels).max(1);
     let step = f64::from(SAMPLE_RATE) / f64::from(config.sample_rate);
-    // Samples (two per frame) of backlog above which the oldest are skipped, and what is kept:
-    // the emulation and the sound card run on different clocks, so the delay would only grow.
-    let (high, low) = (SAMPLE_RATE as usize / 2, SAMPLE_RATE as usize / 8);
+    // Queue levels, in samples (two per stereo frame). `target` (100 ms) is what the playback
+    // speed steers towards; above `high` the oldest samples are skipped.
+    let target = SAMPLE_RATE as usize / 5;
+    let high = SAMPLE_RATE as usize;
     let (mut previous, mut next, mut phase) = ([0f32; 2], [0f32; 2], 0f64);
+    // Playback speed relative to the DSP's rate. When the emulation runs slower than the console
+    // the queue drains, and the sound is slowed down with it (lower pitch) instead of breaking up.
+    let mut speed = 1f64;
+    // After running dry, stay silent until half the target is queued again.
+    let mut starved = true;
     device
         .build_output_stream(
             *config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 let mut queue = sink.lock().ok();
+                let fill = queue.as_ref().map_or(0, |q| q.len());
                 if let Some(q) = queue.as_mut()
-                    && q.len() > high
+                    && fill > high
                 {
-                    let excess = (q.len() - low) & !1;
-                    q.drain(..excess);
+                    q.drain(..(fill - target) & !1);
                 }
+                if starved && fill >= target / 2 {
+                    (starved, speed) = (false, 1.0);
+                }
+                if starved {
+                    (previous, next) = ([0.0; 2], [0.0; 2]);
+                    data.fill(T::from_sample(0f32));
+                    return;
+                }
+                let wanted = (fill.min(high) as f64 / target as f64).clamp(0.3, 1.05);
+                speed += (wanted - speed) * 0.05;
+                let step = step * speed;
                 for frame in data.chunks_mut(channels) {
                     phase += step;
                     while phase >= 1.0 {
                         phase -= 1.0;
                         previous = next;
-                        let mut pull = || {
-                            queue
-                                .as_mut()
-                                .and_then(|q| q.pop_front())
-                                .map_or(0.0, |s| f32::from(s) / 32768.0)
+                        let mut pull = || queue.as_mut().and_then(|q| q.pop_front());
+                        next = match (pull(), pull()) {
+                            (Some(l), Some(r)) => [f32::from(l) / 32768.0, f32::from(r) / 32768.0],
+                            _ => {
+                                starved = true;
+                                [0.0; 2]
+                            }
                         };
-                        next = [pull(), pull()];
                     }
                     let t = phase as f32;
                     let left = previous[0] + (next[0] - previous[0]) * t;
