@@ -38,8 +38,14 @@ Verificado en `boot` (no en hardware): recorrido completo desde arranque en frí
 con el binario nuevo (`chain.sh`, estados `tests/local/n0`…`n7.state`); el combate sale de día y
 la pantalla de elección sin franjas. `play` centrado no se ha probado de forma interactiva.
 
-Pendiente, reportado por el usuario: guardar la partida cierra el emulador; hierba alta negra y
-roja en la Ruta 101.
+**Guardar la partida cerraba el emulador** (resuelto): al confirmar, el juego carga `DllReport` y
+pide el puerto `ssl:C` (Initialize `0x0001` y GenerateRandomData `0x0011`, 8 bytes); al no existir
+llamaba a `svcBreak`. Ahora `ssl:C` es un stub que responde con éxito (los 8 bytes quedan como
+estaban, no son aleatorios). Verificado en `boot`: menú → Guardar → Sí → vuelve al mapa. No se ha
+comprobado que la partida guardada se cargue después.
+
+Pendiente, reportado por el usuario: hierba alta negra y roja en la Ruta 101; puntitos negros
+en la imagen.
 
 ## Actualización 2026-12-04 (cierre al elegir el Pokémon inicial)
 
