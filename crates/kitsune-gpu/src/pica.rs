@@ -700,6 +700,10 @@ pub struct Pica {
     fixed_index: usize,
     fixed_words: Vec<u32>,
     fixed: [[f32; 4]; 12],
+    /// Immediate-mode submission (fixed attribute index 0xF): the vertices complete so far and
+    /// not drawn yet, and the one being written with the number of attributes it has.
+    immediate: Vec<[[f32; 4]; 16]>,
+    immediate_vertex: ([[f32; 4]; 16], usize),
     target: Option<Target>,
     depth: Option<DepthTarget>,
     /// Colour buffers rendered into since the last [`Pica::begin_frame`].
@@ -762,6 +766,8 @@ impl Pica {
             vs: ShaderUnit::default(),
             gs: ShaderUnit::default(),
             fixed_index: 0,
+            immediate: Vec::new(),
+            immediate_vertex: ([[0.0, 0.0, 0.0, 1.0]; 16], 0),
             fixed_words: Vec::new(),
             fixed: [[0.0, 0.0, 0.0, 1.0]; 12],
             target: None,
@@ -861,6 +867,9 @@ impl Pica {
         let mut hops = 0;
         while let Some((addr, size)) = next.take() {
             timed(0, || self.run_buffer(mem, addr, size))?;
+            if !self.immediate.is_empty() {
+                self.draw_immediate(mem)?;
+            }
             next = self.pending_jump.take();
             hops += 1;
             if hops > MAX_JUMPS {
@@ -1127,6 +1136,11 @@ impl Pica {
         mask: u32,
     ) -> Result<()> {
         let id = id as usize & (REG_COUNT - 1);
+        // Vertices submitted in immediate mode are drawn with the state they were written
+        // under: anything else arriving ends the run.
+        if !self.immediate.is_empty() && !(0x233..=0x235).contains(&id) {
+            self.draw_immediate(mem)?;
+        }
         let old = self.regs[id];
         let mut v = old;
         for b in 0..4 {
@@ -1159,16 +1173,32 @@ impl Pica {
             0x232 => {
                 self.fixed_index = (v & 0xF) as usize;
                 self.fixed_words.clear();
+                self.immediate_vertex = ([[0.0, 0.0, 0.0, 1.0]; 16], 0);
             }
             0x233..=0x235 => {
                 self.fixed_words.push(value);
                 if self.fixed_words.len() == 3 {
                     let w = std::mem::take(&mut self.fixed_words);
                     let comps = unpack_f24x4(&w);
-                    if self.fixed_index < 12 {
-                        self.fixed[self.fixed_index] = comps;
+                    if self.fixed_index == 0xF {
+                        // Immediate mode (3dbrew, GPUREG_FIXEDATTRIB_INDEX): each value is the
+                        // next attribute of a vertex, which is submitted once it has as many as
+                        // GPUREG_VSH_NUM_ATTR says.
+                        let perm =
+                            u64::from(self.regs[0x2BB]) | (u64::from(self.regs[0x2BC]) << 32);
+                        let (vertex, n) = &mut self.immediate_vertex;
+                        vertex[((perm >> (4 * *n)) & 0xF) as usize] = comps;
+                        *n += 1;
+                        if *n > (self.regs[0x242] & 0xF) as usize {
+                            self.immediate.push(*vertex);
+                            self.immediate_vertex = ([[0.0, 0.0, 0.0, 1.0]; 16], 0);
+                        }
+                    } else {
+                        if self.fixed_index < 12 {
+                            self.fixed[self.fixed_index] = comps;
+                        }
+                        self.fixed_index += 1;
                     }
-                    self.fixed_index += 1;
                 }
             }
             // CMDBUF_JUMP0/1: continue in the command buffer set up in the SIZE/ADDR registers of
@@ -1185,8 +1215,8 @@ impl Pica {
                     self.stats.skipped += 1;
                 }
             }
-            0x22E => self.draw(mem, false)?,
-            0x22F => self.draw(mem, true)?,
+            0x22E => self.draw(mem, Some(false), Vec::new())?,
+            0x22F => self.draw(mem, Some(true), Vec::new())?,
             _ => {}
         }
         Ok(())
@@ -1383,7 +1413,20 @@ impl Pica {
         Some((t, sampler))
     }
 
-    fn draw(&mut self, mem: &mut AddressSpace, indexed: bool) -> Result<()> {
+    /// Draws the vertices submitted in immediate mode since the last draw.
+    fn draw_immediate(&mut self, mem: &mut AddressSpace) -> Result<()> {
+        let vertices = std::mem::take(&mut self.immediate);
+        self.draw(mem, None, vertices)
+    }
+
+    /// Draws from the attribute buffers (`indexed` says whether through the index buffer), or,
+    /// with `indexed` absent, the `immediate` vertices in the order given.
+    fn draw(
+        &mut self,
+        mem: &mut AddressSpace,
+        indexed: Option<bool>,
+        immediate: Vec<[[f32; 4]; 16]>,
+    ) -> Result<()> {
         self.stats.draws += 1;
         // Textures first: reading one may have to write the render targets back (and drop them).
         let units = timed(1, || self.texture_units(mem));
@@ -1412,7 +1455,9 @@ impl Pica {
         }
         let first = self.regs[0x22A] as usize;
         let base = (self.regs[0x200] & 0x0FFF_FFFF) << 3;
-        let indices: Vec<usize> = if indexed {
+        let indices: Vec<usize> = if indexed.is_none() {
+            Vec::new()
+        } else if indexed == Some(true) {
             let cfg = self.regs[0x227];
             let Some(at) = phys_to_virt(base + (cfg & 0x0FFF_FFFF)) else {
                 self.stats.skipped += 1;
@@ -1436,8 +1481,11 @@ impl Pica {
             (first..first + count).collect()
         };
         // Vertex shader per unique vertex.
-        let mut inputs = Vec::new();
+        let mut inputs = immediate;
         let order: Vec<usize> = timed(3, || {
+            if indexed.is_none() {
+                return (0..inputs.len()).collect();
+            }
             let (first, last) = indices
                 .iter()
                 .fold((usize::MAX, 0), |(lo, hi), &ix| (lo.min(ix), hi.max(ix)));
@@ -1473,7 +1521,7 @@ impl Pica {
                 indices.len(),
                 mode,
                 geometry,
-                indexed,
+                indexed == Some(true),
                 dim(r[0x11E]).0,
                 dim(r[0x11E]).1,
                 (r[0x117] >> 16) & 7,
@@ -3134,6 +3182,40 @@ mod tests {
         let mut pica = Pica::new();
         pica.run_list(&mut mem, BASE, list.len() as u32).unwrap();
         assert!(pica.stats.skipped > 0);
+    }
+
+    #[test]
+    fn immediate_mode_assembles_vertices_and_draws_them_when_the_run_ends() {
+        let mut mem = AddressSpace::new();
+        let mut pica = Pica::new();
+        let mut write = |pica: &mut Pica, reg: u32, value: u32| {
+            pica.write_register(&mut mem, reg, value, 0xF).unwrap();
+        };
+        // Two attributes per vertex, going to input registers 2 and 0.
+        write(&mut pica, 0x242, 1);
+        write(&mut pica, 0x2BB, 0x02);
+        write(&mut pica, 0x232, 0xF);
+        // (x, y, z, w) = (1, 0, 0, 1), then (0, 1, 0, 0): 24-bit floats, w first.
+        for words in [[0x3F00_0000, 0, 0x003F_0000], [0, 0x0000_3F00, 0]] {
+            assert!(pica.immediate.is_empty());
+            for (k, w) in words.into_iter().enumerate() {
+                write(&mut pica, 0x233 + k as u32, w);
+            }
+        }
+        assert_eq!(pica.immediate.len(), 1);
+        assert_eq!(pica.immediate[0][2], [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(pica.immediate[0][0], [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(
+            pica.fixed,
+            [[0.0, 0.0, 0.0, 1.0]; 12],
+            "not a fixed attribute"
+        );
+        // Any other register ends the run: the vertices are drawn (here there is no colour
+        // buffer to draw into, which the draw reports).
+        let draws = pica.stats.draws;
+        write(&mut pica, 0x245, 1);
+        assert!(pica.immediate.is_empty());
+        assert_eq!(pica.stats.draws, draws + 1);
     }
 
     #[test]

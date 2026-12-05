@@ -19,6 +19,37 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (vídeo de apertura: `y2r:u` y modo inmediato)
+
+Dejando correr la intro sin pulsar nada, el juego reproduce su vídeo de apertura y llega solo a
+la pantalla de título (antes terminaba con `svcBreak` al pedir `y2r:u`). Dos piezas nuevas:
+
+- **`y2r:u`** (`crates/kitsune-hle/src/y2r.rs`): el conversor YUV a RGB por el que el juego pasa
+  cada cuadro decodificado. Órdenes, formatos y los cuatro juegos de coeficientes estándar según
+  3dbrew. Entradas YUV 4:2:2 / 4:2:0 en planos (8 o 16 bits) y YUYV empaquetado; salidas RGB32,
+  RGB24, RGB555 y RGB565; rotación en cuartos de vuelta; alineación por líneas o por bloques de
+  8x8 en orden Z; unidades y huecos de transferencia. La conversión se hace entera en
+  `StartConversion` y el evento de fin se señala al momento; el hardware la hace mientras la
+  aplicación transmite. El difuminado se ignora. El redondeo del punto fijo y el orden dentro del
+  bloque no están verificados en hardware (el vídeo del juego sale derecho y con colores
+  plausibles). Su estado va en los snapshots; uno anterior carga con el conversor a cero.
+- **Modo inmediato de la GPU** (índice de atributo fijo 0xF, 3dbrew `GPUREG_FIXEDATTRIB_INDEX`):
+  el juego dibuja el cuadro del vídeo enviando los vértices por registros en vez de por búferes.
+  No estaba implementado y la pantalla quedaba en blanco. Los vértices se acumulan y se dibujan
+  cuando llega cualquier otro registro o termina la lista.
+
+El juego usa 400x240, YUV 4:2:0, coeficientes ITU-R BT.601 con escalado, salida RGB32 en bloques
+de 8x8 hacia una textura de 512 de ancho.
+
+**Límite conocido: velocidad.** Durante el vídeo `play` va a un 50 % del tiempo real (medido 17 s
+desde un snapshot a mitad del vídeo), y el sonido se ralentiza con él. El perfil muestra que el
+tiempo se va en el intérprete de ARM (el juego decodifica el vídeo por software), no en `y2r:u`
+ni en la GPU: mejorarlo pide un núcleo de CPU más rápido. Fuera del vídeo las escenas medidas
+siguen al 100 %.
+
+Comprobado: capturas del vídeo idénticas entre una corrida continua y otra que guarda y carga un
+snapshot a mitad; la salida del camión (captura y WAV) idéntica a la del commit anterior.
+
 ## Actualización 2026-12-04 (aviso de SD corrupta y reinicio del DSP)
 
 - **"The data in the SD Card is corrupted" al arrancar: corregido.** `fs:USER` daba por
@@ -35,10 +66,8 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
   reemplazos y bajas (manejador nulo) y la sesión siguiente recibe un evento de semáforo nuevo
   (el anterior lo cierra el juego; reutilizarlo acababa en `err:f` por manejador inválido). El
   valor 1 de `RecvData` sale de documentación pública de homebrew, no de hardware.
-- **Pendiente, encontrado al seguir ese camino:** tras reiniciar el DSP el juego pide `y2r:u`
-  (conversión YUV a RGB, para el vídeo de apertura), que no existe: el juego termina con
-  `svcBreak` en el fotograma ~4560 de un arranque en frío sin pulsar nada. Saltando la intro con
-  A se llega al título con normalidad.
+- **Encontrado al seguir ese camino (resuelto en la entrada de arriba):** tras reiniciar el DSP
+  el juego pide `y2r:u` para el vídeo de apertura.
 - **Música del título:** medida en `boot` desde un arranque en frío (intro saltada con A en el
   fotograma 3000): el flujo estéreo (fuentes 0 y 1) encadena sus búferes en orden, sin huecos ni
   reinicios, y `play` va al 100 % ahí. No se ha escuchado; si suena mal, no está localizado.

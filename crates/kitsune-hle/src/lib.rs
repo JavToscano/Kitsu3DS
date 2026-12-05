@@ -41,6 +41,7 @@ pub mod ptm;
 pub mod ro;
 pub mod savedata;
 pub mod stub;
+pub mod y2r;
 
 pub use apt::Apt;
 pub use cfg::Cfg;
@@ -51,6 +52,7 @@ pub use hid::Hid;
 pub use ndm::Ndm;
 pub use ptm::Ptm;
 pub use ro::Ro;
+pub use y2r::Y2r;
 
 use kitsune_kernel::Kernel;
 
@@ -114,6 +116,7 @@ pub fn register_all_with_av(
     }));
     kernel.register_service(Box::new(errf::ErrF));
     kernel.register_service(Box::new(Ro::new()));
+    kernel.register_service(Box::new(Y2r::new()));
     kernel.register_service(Box::new(stub::Stub::new("frd:u")));
     kernel.register_service(Box::new(stub::Stub::new("boss:U")));
     kernel.register_service(Box::new(stub::Stub::new("nwm::UDS")));
