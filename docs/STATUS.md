@@ -20,6 +20,38 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (código nativo: transferencias de varios registros y saltos por registro)
+
+El traductor (`kitsune-jit`, ADR-016) ya no deja al intérprete:
+
+- las transferencias de varios registros (LDM/STM: entradas y salidas de función), cuando todo
+  cae en una página ya conocida; si no, o si el registro base es raro, sigue yendo al intérprete;
+- los saltos a lo que guarda un registro (BX/BLX y la carga del PC desde la pila), con cambio a
+  Thumb incluido (el bloque termina y Thumb sigue en el intérprete);
+- las cargas y guardados con desplazamiento por registro, las cargas con signo y las cargas de
+  constantes relativas al PC.
+
+Comprobado: la prueba aleatoria contra el intérprete cubre ahora estas formas (300 rondas);
+los hashes de estado tras 600 cuadros desde dos estados y tras 400 desde otros doce, y las 24
+imágenes, son los del intérprete; 280 pruebas, fmt y clippy (Mac y Android) limpios.
+
+Medido (Mac de desarrollo, tiempo por 200 M de instrucciones del juego, local):
+
+| | mundo (L7) | batalla |
+|---|---|---|
+| intérprete | 1060 ms | 1142 ms |
+| traductor, paso anterior | 554 ms | 585 ms |
+| traductor, este paso | 458 ms | 452 ms |
+
+Instrucciones que aún pasan por el intérprete desde dentro de un bloque: sobre todo coma
+flotante (VFP), que es lo siguiente.
+
+AYN Thor (batalla, modo normal, 5 s, `simpleperf stat`, una medición): hilo de emulación
+16,2 mil M de instrucciones y 9,4 mil M de ciclos (paso anterior 18,0 / 9,9; intérprete
+23,6 / 10,8). Los hilos de geometría siguen siendo lo que más trabaja (65,8 mil M de
+instrucciones, 25,6 mil M de ciclos): el calor viene sobre todo de ahí. Velocidad percibida,
+sonido y temperatura en sesiones largas: Pending.
+
 ## Actualización 2026-12-05 (código nativo: bloques enlazados y memoria sin llamadas)
 
 - **Qué cambió.** Dos cosas en `kitsune-jit`. (1) Una salida de bloque que siempre continúa

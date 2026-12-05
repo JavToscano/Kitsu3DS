@@ -186,6 +186,11 @@ impl Asm {
         self.put(0x1300_7C00 | (amount << 16) | (rn << 5) | rd);
     }
 
+    /// `rd` = the low `bits` bits of `rn` (8 or 16), sign-extended.
+    pub fn sign_extend(&mut self, rd: u32, rn: u32, bits: u32) {
+        self.put(0x1300_0000 | ((bits - 1) << 10) | (rn << 5) | rd);
+    }
+
     /// `rd = rn` rotated right by `amount` (0-31).
     pub fn ror(&mut self, rd: u32, rn: u32, amount: u32) {
         self.put(0x1380_0000 | (rn << 16) | (amount << 10) | (rn << 5) | rd);
@@ -405,6 +410,8 @@ mod tests {
             0x382D_6982
         );
         assert_eq!(one(|a| a.get_flags(22)), 0xD53B_4216);
+        assert_eq!(one(|a| a.sign_extend(0, 0, 8)), 0x1300_1C00);
+        assert_eq!(one(|a| a.sign_extend(0, 0, 16)), 0x1300_3C00);
         assert_eq!(one(|a| a.sub_shifted(9, 9, 0, Sh::Lsr, 8)), 0x4B40_2129);
         assert_eq!(one(|a| a.mov_imm_x(2, 0x1234)), 0xD282_4682);
     }

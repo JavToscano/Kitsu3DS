@@ -86,4 +86,8 @@ Two workspace rules get in the way:
 - First version (data processing with immediate and plainly shifted operands, word, byte and
   halfword transfers at a constant offset, branches; everything else through the interpreter;
   each block entered from Rust): see `docs/STATUS.md` for the measurements.
+- Later steps (blocks linked to each other, memory reached without a call, transfers of
+  several registers, branches to a register, loads at a register offset, signed and literal
+  loads): same checks, same results as the interpreter; about 2.3 to 2.5 times the
+  interpreter's speed on the development Mac for the game's code alone.
 - Sound, long play sessions, other devices: Pending.

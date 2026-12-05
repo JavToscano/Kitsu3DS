@@ -71,6 +71,7 @@ fn reg(r: u8) -> u32 {
     (offset_of!(Cpu, regs) + 4 * usize::from(r)) as u32
 }
 
+const THUMB: u32 = offset_of!(Cpu, thumb) as u32;
 const N: u32 = offset_of!(Cpu, n) as u32;
 const Z: u32 = offset_of!(Cpu, z) as u32;
 const C: u32 = offset_of!(Cpu, c) as u32;
@@ -97,18 +98,39 @@ fn native(inst: &Inst) -> bool {
                 }
         }
         Inst::LoadStore {
+            load,
             kind,
             writeback,
             rn,
             rd,
-            offset: MemOffset::Imm(_),
+            offset,
             ..
         } => {
-            matches!(kind, MemKind::Word | MemKind::Byte | MemKind::Half)
-                && rn != 15
+            let plain_offset = match offset {
+                MemOffset::Imm(_) => true,
+                MemOffset::Reg { rm, shift, amount } => {
+                    rm != 15 && !(shift == Shift::Ror && amount == 0)
+                }
+            };
+            let kind_fits = match kind {
+                MemKind::Word | MemKind::Byte | MemKind::Half => true,
+                MemKind::SignedByte | MemKind::SignedHalf => load,
+                MemKind::Double => false,
+            };
+            plain_offset
+                && kind_fits
                 && rd != 15
-                && !(writeback && rn == rd)
+                && !(writeback && rn == 15)
+                && !(load && writeback && rn == rd)
         }
+        Inst::Block {
+            load,
+            user,
+            rn,
+            regs,
+            ..
+        } => !user && rn != 15 && regs != 0 && (load || regs & 0x8000 == 0),
+        Inst::BranchExchange { rm, .. } => rm != 15,
         Inst::Branch { .. } => true,
         _ => false,
     }
@@ -170,6 +192,10 @@ struct Translator<'a> {
     /// The flags in the `Cpu` are the game's. One of the two always holds.
     stored: bool,
     slow: Vec<Slow>,
+    /// Transfers of several registers that go to the interpreter when their memory is not
+    /// one page translated code can reach: the jumps there, where to come back to, and the
+    /// instruction's number.
+    several_slow: Vec<([Patch; 2], usize, u32)>,
     /// Jumps taken when a helper says to leave with what it returned.
     leaving: Vec<Patch>,
     /// Instructions in the block, and where they were decoded to.
@@ -381,32 +407,37 @@ impl Translator<'_> {
         writeback: bool,
         rn: u8,
         rd: u8,
-        imm: u16,
+        offset: MemOffset,
     ) {
-        self.a.ldr(8, CPU, reg(rn));
+        if rn == 15 {
+            // A literal: the base is this instruction's address plus 8.
+            self.a
+                .mov_imm(8, self.pc.wrapping_add(4 * index).wrapping_add(8) & !3);
+        } else {
+            self.a.ldr(8, CPU, reg(rn));
+        }
         // The base moved by the offset, kept across a call for the write-back.
-        self.a.add_imm(KEPT, 8, u32::from(imm), !up, false);
+        match offset {
+            MemOffset::Imm(imm) => self.a.add_imm(KEPT, 8, u32::from(imm), !up, false),
+            MemOffset::Reg { rm, shift, amount } => {
+                self.operand2(Operand2::RegImm { rm, shift, amount }, false);
+                if up {
+                    self.a.add(KEPT, 8, 10, false);
+                } else {
+                    self.a.sub(KEPT, 8, 10, false);
+                }
+            }
+        }
         self.a.mov(1, if pre { KEPT } else { 8 });
         let width = match kind {
             MemKind::Word => 2,
-            MemKind::Half => 1,
+            MemKind::Half | MemKind::SignedHalf => 1,
             _ => 0,
         };
         if !load {
             self.a.ldr(2, CPU, reg(rd));
         }
-        // The page's entry in the list: the pair at the page number's low bits.
-        self.a.lsr(9, 1, 12);
-        self.a.field(10, 1, 12, PAGES.trailing_zeros());
-        self.a.add_x_shifted(10, CTX, 10, 4);
-        if !load {
-            const { assert!(PAGES * 16 == 4096) };
-            self.a.add_x_page(10, 10);
-        }
-        self.a.load_pair_at(11, 12, 10, PAGES_OFFSET);
-        self.a.eor_x(11, 11, 9);
-        let other_page = self.a.cbnz_x(11);
-        self.a.field(13, 1, 0, 12);
+        let other_page = self.find_page(!load);
         // Past the page's end if the last byte's offset reaches 4096.
         let straddles = (width > 0).then(|| {
             self.a.add_imm(14, 13, (1 << width) - 1, false, false);
@@ -424,11 +455,119 @@ impl Translator<'_> {
             flags_in_host: !self.stored,
         });
         if load {
+            match kind {
+                MemKind::SignedByte => self.a.sign_extend(0, 0, 8),
+                MemKind::SignedHalf => self.a.sign_extend(0, 0, 16),
+                _ => {}
+            }
             self.a.str(0, CPU, reg(rd));
         }
         if writeback {
             self.a.str(KEPT, CPU, reg(rn));
         }
+    }
+
+    /// Looks the page of the address in w1 up in the list for reading or for writing,
+    /// leaving its host address in x12 and the address's offset in the page in w13. The
+    /// jump is taken if the page is not there.
+    fn find_page(&mut self, write: bool) -> Patch {
+        self.a.lsr(9, 1, 12);
+        self.a.field(10, 1, 12, PAGES.trailing_zeros());
+        self.a.add_x_shifted(10, CTX, 10, 4);
+        if write {
+            const { assert!(PAGES * 16 == 4096) };
+            self.a.add_x_page(10, 10);
+        }
+        self.a.load_pair_at(11, 12, 10, PAGES_OFFSET);
+        self.a.eor_x(11, 11, 9);
+        let absent = self.a.cbnz_x(11);
+        self.a.field(13, 1, 0, 12);
+        absent
+    }
+
+    /// Goes to the address in w9 as `BX` does (bit 0 chooses Thumb), which ends the block
+    /// at instruction `index`. The flags are in the `Cpu`.
+    fn exchange(&mut self, index: u32) {
+        self.a.bit(10, 9, 0);
+        self.a.strb(10, CPU, THUMB);
+        self.a.lsr(11, 9, 1);
+        self.a.lsl(11, 11, 1);
+        let thumb = self.a.cbnz(10);
+        self.a.lsr(11, 9, 2);
+        self.a.lsl(11, 11, 2);
+        self.a.land(thumb);
+        self.a.str(11, CPU, reg(15));
+        self.leave(index + 1, DONE);
+    }
+
+    /// `LDM`/`STM`: when all the words are in one page that translated code can reach, they
+    /// are moved here; otherwise the interpreter runs the instruction.
+    #[allow(clippy::too_many_arguments)]
+    fn several(
+        &mut self,
+        index: u32,
+        load: bool,
+        pre: bool,
+        up: bool,
+        writeback: bool,
+        rn: u8,
+        regs: u16,
+    ) {
+        self.clobber();
+        let bytes = regs.count_ones() * 4;
+        self.a.ldr(8, CPU, reg(rn));
+        // The lowest address, as the interpreter works it out.
+        let (below, by) = match (up, pre) {
+            (true, false) => (false, 0),
+            (true, true) => (false, 4),
+            (false, false) => (true, bytes - 4),
+            (false, true) => (true, bytes),
+        };
+        self.a.add_imm(1, 8, by, below, false);
+        let absent = self.find_page(!load);
+        self.a.add_imm(14, 13, bytes - 1, false, false);
+        let straddles = self.a.tbnz_bit12(14);
+        self.a.add_x_shifted(12, 12, 13, 0);
+        // Registers go lowest first to ascending addresses. Nothing can fail from here on,
+        // so loads can go straight to their registers.
+        let mut at = 0;
+        for r in 0..16u8 {
+            if regs & (1 << r) == 0 {
+                continue;
+            }
+            if load {
+                self.a.ldr(9, 12, at);
+                if r != 15 {
+                    self.a.str(9, CPU, reg(r));
+                }
+            } else {
+                self.a.ldr(9, CPU, reg(r));
+                self.a.str(9, 12, at);
+            }
+            at += 4;
+        }
+        if writeback && !(load && regs & (1 << rn) != 0) {
+            self.a.add_imm(8, 8, bytes, !up, false);
+            self.a.str(8, CPU, reg(rn));
+        }
+        if load && regs & 0x8000 != 0 {
+            // The PC came last and is still in w9.
+            self.exchange(index);
+        }
+        self.several_slow
+            .push(([absent, straddles], self.a.here(), index));
+    }
+
+    /// Has the interpreter run instruction `index`. The jump is taken if that ends the block.
+    fn interpret(&mut self, index: u32) -> Patch {
+        self.a.mov_x(0, CPU);
+        self.a.mov_x(1, CTX);
+        let d = std::ptr::from_ref(&self.insts[index as usize]);
+        self.a.mov_imm_x(2, d as u64);
+        self.a.mov_imm(3, self.pc.wrapping_add(4 * index));
+        self.a.mov_imm(4, index);
+        self.call(helper::INTERPRET);
+        self.a.cbnz(0)
     }
 
     fn branch(&mut self, index: u32, cond: Condition, link: bool, offset: i32) {
@@ -454,14 +593,7 @@ impl Translator<'_> {
         if !native(&d.inst) {
             // The interpreter looks at the condition itself.
             self.clobber();
-            self.a.mov_x(0, CPU);
-            self.a.mov_x(1, CTX);
-            let d = std::ptr::from_ref(&self.insts[index as usize]);
-            self.a.mov_imm_x(2, d as u64);
-            self.a.mov_imm(3, self.pc.wrapping_add(4 * index));
-            self.a.mov_imm(4, index);
-            self.call(helper::INTERPRET);
-            let from = self.a.cbnz(0);
+            let from = self.interpret(index);
             self.leaving.push(from);
             return;
         }
@@ -489,9 +621,28 @@ impl Translator<'_> {
                 writeback,
                 rn,
                 rd,
-                offset: MemOffset::Imm(imm),
+                offset,
                 ..
-            } => self.transfer(index, load, kind, pre, up, writeback, rn, rd, imm),
+            } => self.transfer(index, load, kind, pre, up, writeback, rn, rd, offset),
+            Inst::Block {
+                load,
+                pre,
+                up,
+                writeback,
+                rn,
+                regs,
+                ..
+            } => self.several(index, load, pre, up, writeback, rn, regs),
+            Inst::BranchExchange { link, rm } => {
+                self.flush();
+                self.a.ldr(9, CPU, reg(rm));
+                if link {
+                    self.a
+                        .mov_imm(10, self.pc.wrapping_add(4 * index).wrapping_add(4));
+                    self.a.str(10, CPU, reg(14));
+                }
+                self.exchange(index);
+            }
             _ => unreachable!("not an instruction the translator emits"),
         }
         if let Some(skip) = skip {
@@ -508,25 +659,6 @@ impl Translator<'_> {
             // and this point is only reached if it is the next one; say so all the same.
             self.leave_to(self.pc.wrapping_add(4 * count));
         }
-        if !self.leaving.is_empty() {
-            for from in std::mem::take(&mut self.leaving) {
-                self.a.land(from);
-            }
-            // The helper said how many instructions ran and why to stop: give back the rest
-            // of the block's and leave with the reason.
-            self.a.mov_imm(9, self.len);
-            self.a.sub_shifted(9, 9, 0, Sh::Lsr, 8);
-            self.a.add(LEFT_IN_SLICE, LEFT_IN_SLICE, 9, false);
-            let words = self.exit as i64 - (self.base + self.a.here()) as i64;
-            self.a.b(words);
-        }
-        // Not enough of the slice left on the way in: undo and leave.
-        self.a.land(short);
-        self.a
-            .add_imm(LEFT_IN_SLICE, LEFT_IN_SLICE, self.len, false, false);
-        self.a.mov_imm(0, SHORT);
-        let words = self.exit as i64 - (self.base + self.a.here()) as i64;
-        self.a.b(words);
         for slow in std::mem::take(&mut self.slow) {
             for from in slow.from.into_iter().flatten() {
                 self.a.land(from);
@@ -568,6 +700,34 @@ impl Translator<'_> {
             self.set_pc(self.pc.wrapping_add(4 * slow.index));
             self.leave(slow.index, FAILED);
         }
+        for (from, back, index) in std::mem::take(&mut self.several_slow) {
+            for from in from {
+                self.a.land(from);
+            }
+            let ends = self.interpret(index);
+            self.leaving.push(ends);
+            let back = back as i64 - self.a.here() as i64;
+            self.a.b(back);
+        }
+        if !self.leaving.is_empty() {
+            for from in std::mem::take(&mut self.leaving) {
+                self.a.land(from);
+            }
+            // The helper said how many instructions ran and why to stop: give back the rest
+            // of the block's and leave with the reason.
+            self.a.mov_imm(9, self.len);
+            self.a.sub_shifted(9, 9, 0, Sh::Lsr, 8);
+            self.a.add(LEFT_IN_SLICE, LEFT_IN_SLICE, 9, false);
+            let words = self.exit as i64 - (self.base + self.a.here()) as i64;
+            self.a.b(words);
+        }
+        // Not enough of the slice left on the way in: undo and leave.
+        self.a.land(short);
+        self.a
+            .add_imm(LEFT_IN_SLICE, LEFT_IN_SLICE, self.len, false, false);
+        self.a.mov_imm(0, SHORT);
+        let words = self.exit as i64 - (self.base + self.a.here()) as i64;
+        self.a.b(words);
         Translation {
             code: self.a.code,
             links: self.links,
@@ -603,6 +763,7 @@ pub fn translate(
         host_valid: false,
         stored: true,
         slow: Vec::new(),
+        several_slow: Vec::new(),
         leaving: Vec::new(),
         len: insts.len() as u32,
         insts,

@@ -102,7 +102,72 @@ impl Rng {
                     | (ahead.wrapping_sub(1) & 0xFF_FFFF)
             }
             // Multiply: left to the interpreter from inside the block.
-            18 => cond | (self.low() << 16) | (self.low() << 8) | 0x90 | self.low(),
+            18 => match self.below(8) {
+                0 | 1 => cond | (self.low() << 16) | (self.low() << 8) | 0x90 | self.low(),
+                // Loads and stores at a register offset from the data pointer.
+                2 | 3 => {
+                    let (load, byte, up) = (self.below(2), self.below(2), self.below(2));
+                    let shift = (self.below(3) << 7) | (self.below(4) << 5);
+                    cond | (0b011 << 25)
+                        | (1 << 24)
+                        | (up << 23)
+                        | (byte << 22)
+                        | (load << 20)
+                        | (10 << 16)
+                        | (self.low() << 12)
+                        | shift
+                        | self.low()
+                }
+                // Signed byte and halfword loads.
+                4 => {
+                    let (up, half, offset) = (self.below(2), self.below(2), self.below(0x100));
+                    cond | (1 << 24)
+                        | (up << 23)
+                        | (1 << 22)
+                        | (1 << 20)
+                        | (10 << 16)
+                        | (self.low() << 12)
+                        | ((offset >> 4) << 8)
+                        | 0xD0
+                        | (half << 5)
+                        | (offset & 0xF)
+                }
+                // A literal load.
+                5 => {
+                    cond | (0b0101 << 24)
+                        | (self.below(2) << 23)
+                        | (1 << 20)
+                        | (15 << 16)
+                        | (self.low() << 12)
+                        | (self.below(64) * 4)
+                }
+                // Several registers to or from the stack or the data pointer, in every
+                // addressing mode; now and then the PC is among those loaded.
+                6 => {
+                    let (load, modes) = (self.below(2), self.below(8));
+                    let base = if self.below(2) == 0 { 13 } else { 10 };
+                    let mut regs = self.next() & 0x3FF;
+                    if load == 1 && self.below(6) == 0 {
+                        regs |= 0x8000;
+                    }
+                    if self.below(8) == 0 {
+                        regs |= 1 << base;
+                    }
+                    cond | (0b100 << 25)
+                        | ((modes >> 1) << 23)
+                        | ((modes & 1) << 21)
+                        | (load << 20)
+                        | (base << 16)
+                        | regs.max(1)
+                }
+                // Branch to what a register holds, sometimes with link: usually nowhere
+                // good, after a branch with link back to the instruction after it.
+                _ => {
+                    cond | 0x012F_FF10
+                        | (self.below(2) << 5)
+                        | [14, 14, self.low()][self.below(3) as usize]
+                }
+            },
             // Data processing with a register shifted by a register: the interpreter's too.
             _ => {
                 let (op, s) = (self.below(16), self.below(2));
