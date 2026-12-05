@@ -60,6 +60,8 @@ trait Fp:
     fn lt(self, o: Self) -> bool;
     fn eq_(self, o: Self) -> bool;
     fn is_negative(self) -> bool;
+    /// Zero or a normal number: not a NaN, an infinity or a denormal.
+    fn is_plain(self) -> bool;
 }
 
 macro_rules! impl_fp {
@@ -100,6 +102,10 @@ macro_rules! impl_fp {
             }
             fn is_negative(self) -> bool {
                 self.is_sign_negative()
+            }
+            #[inline(always)]
+            fn is_plain(self) -> bool {
+                self.is_normal() || self == 0.0
             }
         }
     };
@@ -158,7 +164,28 @@ impl Cpu {
         Some(pick.quiet())
     }
 
+    /// One arithmetic operation with the VFP's handling of NaNs, denormals and exceptions.
+    #[inline]
     fn vfp_arith<T: Fp>(&mut self, op: Arith, a: T, b: T) -> T {
+        // Operands and a result that are all zero or normal numbers touch none of the special
+        // cases below: nothing to flush, no NaN, no invalid operation, no division by zero
+        // (that gives an infinity). The host's own operation is then the whole answer.
+        if a.is_plain() && b.is_plain() {
+            let r = match op {
+                Arith::Add => a + b,
+                Arith::Sub => a - b,
+                Arith::Mul => a * b,
+                Arith::Div => a / b,
+            };
+            if r.is_plain() {
+                return r;
+            }
+        }
+        self.vfp_arith_checked(op, a, b)
+    }
+
+    #[inline(never)]
+    fn vfp_arith_checked<T: Fp>(&mut self, op: Arith, a: T, b: T) -> T {
         let (a, b) = (self.vfp_flush(a), self.vfp_flush(b));
         if let Some(n) = self.vfp_nan(&[a, b]) {
             return n;
@@ -277,6 +304,60 @@ impl Cpu {
         Ok(())
     }
 
+    /// Whether a VFP data-processing instruction can run: the VFP is enabled and FPSCR asks
+    /// for nothing that is not implemented. What [`Cpu::exec_vfp`] checks, as one test.
+    #[inline(always)]
+    pub(crate) fn vfp_runs(&self) -> bool {
+        self.vfp.fpexc & FPEXC_EN != 0 && self.vfp.fpscr & ((3 << 22) | (7 << 16) | 0x1F00) == 0
+    }
+
+    /// Whether the VFP is enabled.
+    #[inline(always)]
+    pub(crate) fn vfp_enabled(&self) -> bool {
+        self.vfp.fpexc & FPEXC_EN != 0
+    }
+
+    /// `VLDR`/`VSTR`, with the VFP known to be enabled.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn vfp_mem<M: Memory + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        load: bool,
+        double: bool,
+        up: bool,
+        rn: u8,
+        d: u8,
+        offset: u8,
+    ) -> Result<()> {
+        let base = if rn == 15 {
+            self.regs[15].wrapping_add(8) & !3
+        } else {
+            self.regs[usize::from(rn)]
+        };
+        let off = u32::from(offset) * 4;
+        let addr = if up {
+            base.wrapping_add(off)
+        } else {
+            base.wrapping_sub(off)
+        };
+        if double {
+            if load {
+                let (lo, hi) = (mem.read_u32(addr)?, mem.read_u32(addr.wrapping_add(4))?);
+                self.vfp.s[usize::from(d) * 2] = lo;
+                self.vfp.s[usize::from(d) * 2 + 1] = hi;
+            } else {
+                mem.write_u32(addr, self.vfp.s[usize::from(d) * 2])?;
+                mem.write_u32(addr.wrapping_add(4), self.vfp.s[usize::from(d) * 2 + 1])?;
+            }
+        } else if load {
+            self.vfp.s[usize::from(d)] = mem.read_u32(addr)?;
+        } else {
+            mem.write_u32(addr, self.vfp.s[usize::from(d)])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn exec_vfp<M: Memory + ?Sized>(&mut self, mem: &mut M, inst: Inst) -> Result<()> {
         let pc = self.regs[15];
         self.vfp_ready(pc)?;
@@ -302,34 +383,7 @@ impl Cpu {
                 rn,
                 d,
                 offset,
-            } => {
-                let base = if rn == 15 {
-                    self.regs[15].wrapping_add(8) & !3
-                } else {
-                    self.regs[usize::from(rn)]
-                };
-                let off = u32::from(offset) * 4;
-                let addr = if up {
-                    base.wrapping_add(off)
-                } else {
-                    base.wrapping_sub(off)
-                };
-                if double {
-                    if load {
-                        let (lo, hi) = (mem.read_u32(addr)?, mem.read_u32(addr.wrapping_add(4))?);
-                        self.vfp.s[usize::from(d) * 2] = lo;
-                        self.vfp.s[usize::from(d) * 2 + 1] = hi;
-                    } else {
-                        mem.write_u32(addr, self.vfp.s[usize::from(d) * 2])?;
-                        mem.write_u32(addr.wrapping_add(4), self.vfp.s[usize::from(d) * 2 + 1])?;
-                    }
-                } else if load {
-                    self.vfp.s[usize::from(d)] = mem.read_u32(addr)?;
-                } else {
-                    mem.write_u32(addr, self.vfp.s[usize::from(d)])?;
-                }
-                Ok(())
-            }
+            } => self.vfp_mem(mem, load, double, up, rn, d, offset),
             Inst::VfpBlock {
                 load,
                 pre,
@@ -357,13 +411,14 @@ impl Cpu {
                 // with the low word first.
                 let first = usize::from(d) * if self.block_is_double(&inst) { 2 } else { 1 };
                 if load {
-                    let mut vals = Vec::with_capacity(usize::from(words));
-                    for i in 0..u32::from(words) {
-                        vals.push(mem.read_u32(start.wrapping_add(i * 4))?);
+                    // Read everything first so a faulting access changes no register. The
+                    // decoder only lets through lists that fit the register file.
+                    let words = usize::from(words);
+                    let mut vals = [0u32; 32];
+                    for (i, v) in vals[..words].iter_mut().enumerate() {
+                        *v = mem.read_u32(start.wrapping_add(i as u32 * 4))?;
                     }
-                    for (i, v) in vals.into_iter().enumerate() {
-                        self.vfp.s[first + i] = v;
-                    }
+                    self.vfp.s[first..first + words].copy_from_slice(&vals[..words]);
                 } else {
                     for i in 0..usize::from(words) {
                         mem.write_u32(start.wrapping_add(i as u32 * 4), self.vfp.s[first + i])?;
@@ -444,7 +499,7 @@ impl Cpu {
         matches!(inst, Inst::VfpBlock { double: true, .. })
     }
 
-    fn vfp_op_f32(&mut self, op: VfpOp, d: u8, n: u8, m: u8) -> Result<()> {
+    pub(crate) fn vfp_op_f32(&mut self, op: VfpOp, d: u8, n: u8, m: u8) -> Result<()> {
         let (vn, vm) = (self.s_f32(n), self.s_f32(m));
         let vd = self.s_f32(d);
         let neg = |x: f32| f32::from_bits(x.to_bits() ^ 0x8000_0000);
@@ -523,7 +578,7 @@ impl Cpu {
         Ok(())
     }
 
-    fn vfp_op_f64(&mut self, op: VfpOp, d: u8, n: u8, m: u8) -> Result<()> {
+    pub(crate) fn vfp_op_f64(&mut self, op: VfpOp, d: u8, n: u8, m: u8) -> Result<()> {
         let (vn, vm) = (self.d_f64(n), self.d_f64(m));
         let vd = self.d_f64(d);
         let neg = |x: f64| f64::from_bits(x.to_bits() ^ 0x8000_0000_0000_0000);
@@ -614,3 +669,80 @@ kitsune_memory::impl_state!(Vfp {
     fpexc,
     fpsid
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shortcut for plain numbers must give what the full route gives, bit for bit, and
+    /// leave FPSCR as it would: every pair of values that sit on an edge, in every mode that
+    /// changes arithmetic.
+    #[test]
+    fn the_shortcut_for_plain_numbers_matches_the_full_route() {
+        let edges32: Vec<f32> = [
+            0x0000_0000u32,
+            0x8000_0000,
+            0x0000_0001,
+            0x007F_FFFF,
+            0x0080_0000,
+            0x8080_0000,
+            0x0080_0001,
+            0x3F80_0000,
+            0xBF80_0000,
+            0x3F00_0000,
+            0x4049_0FDB,
+            0x7F7F_FFFF,
+            0xFF7F_FFFF,
+            0x7F80_0000,
+            0xFF80_0000,
+            0x7FC0_0000,
+            0x7F80_0001,
+            0x0100_0000,
+            0x3380_0000,
+            0x1E3C_E508,
+        ]
+        .into_iter()
+        .map(f32::from_bits)
+        .collect();
+        let edges64: Vec<f64> = edges32
+            .iter()
+            .map(|&x| f64::from(x))
+            .chain(
+                [
+                    0x0000_0000_0000_0001u64,
+                    0x0010_0000_0000_0000,
+                    0x7FEF_FFFF_FFFF_FFFF,
+                    0x7FF0_0000_0000_0001,
+                    0x0020_0000_0000_0000,
+                ]
+                .into_iter()
+                .map(f64::from_bits),
+            )
+            .collect();
+        let ops = [Arith::Add, Arith::Sub, Arith::Mul, Arith::Div];
+        for fpscr in [0, FPSCR_FZ, FPSCR_DN, FPSCR_FZ | FPSCR_DN] {
+            for op in ops {
+                for &a in &edges32 {
+                    for &b in &edges32 {
+                        let (mut fast, mut full) = (Cpu::default(), Cpu::default());
+                        fast.vfp.fpscr = fpscr;
+                        full.vfp.fpscr = fpscr;
+                        let (x, y) = (fast.vfp_arith(op, a, b), full.vfp_arith_checked(op, a, b));
+                        assert_eq!(x.to_bits(), y.to_bits(), "{a:e} {b:e} fpscr {fpscr:#x}");
+                        assert_eq!(fast.vfp.fpscr, full.vfp.fpscr, "{a:e} {b:e}");
+                    }
+                }
+                for &a in &edges64 {
+                    for &b in &edges64 {
+                        let (mut fast, mut full) = (Cpu::default(), Cpu::default());
+                        fast.vfp.fpscr = fpscr;
+                        full.vfp.fpscr = fpscr;
+                        let (x, y) = (fast.vfp_arith(op, a, b), full.vfp_arith_checked(op, a, b));
+                        assert_eq!(x.to_bits(), y.to_bits(), "{a:e} {b:e} fpscr {fpscr:#x}");
+                        assert_eq!(fast.vfp.fpscr, full.vfp.fpscr, "{a:e} {b:e}");
+                    }
+                }
+            }
+        }
+    }
+}

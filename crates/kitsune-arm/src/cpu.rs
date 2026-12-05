@@ -81,9 +81,9 @@ fn add_with_carry(a: u32, b: u32, carry_in: bool) -> (u32, bool, bool) {
 pub struct DecodeCache {
     arm: Vec<Option<(u32, Decoded)>>,
     thumb: Vec<Option<(u64, (Decoded, u8))>>,
-    /// Instructions by address (tag: address | Thumb bit), valid while the memory's code epoch is
-    /// `epoch`; saves fetching and hashing the instruction word.
-    by_pc: Vec<Option<(u32, Decoded, u8)>>,
+    /// Instructions by address, each valid while the memory's code epoch is the one it was
+    /// stored under; saves fetching and hashing the instruction word.
+    by_pc: Vec<Option<Slot>>,
     epoch: u64,
     /// When set, the number of times each address was executed (a debugging aid).
     pub coverage: Option<std::collections::HashMap<u32, u64>>,
@@ -110,7 +110,39 @@ pub struct TraceHit {
 }
 
 const DECODE_CACHE: usize = 1 << 14;
-const PC_CACHE: usize = 1 << 15;
+/// Entries of the by-address cache. ARM instructions are indexed by word, so two of them share
+/// an entry only when they are a megabyte apart; a game's code is several megabytes of which a
+/// few hundred kilobytes run in any one scene.
+const PC_CACHE: usize = 1 << 18;
+
+/// One instruction of the by-address cache.
+#[derive(Clone, Copy)]
+struct Slot {
+    /// Address of the instruction, with bit 0 set in Thumb state.
+    tag: u32,
+    /// The code epoch it was stored under (its low 31 bits) above one bit that is set when the
+    /// instruction is four bytes long.
+    stamp: u32,
+    decoded: Decoded,
+}
+
+/// Where the instruction at `pc` lives in the by-address cache. Thumb instructions take the
+/// upper half first, away from where ARM code of the same region lands.
+#[inline(always)]
+fn pc_slot(pc: u32, thumb: bool) -> usize {
+    let index = if thumb {
+        (pc >> 1) ^ (PC_CACHE as u32 >> 1)
+    } else {
+        pc >> 2
+    };
+    (index as usize) & (PC_CACHE - 1)
+}
+
+/// The stamp of an instruction `size` bytes long stored under `epoch`.
+#[inline(always)]
+fn stamp(epoch: u64, size: u8) -> u32 {
+    ((epoch as u32) << 1) | u32::from(size == 4)
+}
 
 impl Default for DecodeCache {
     fn default() -> Self {
@@ -213,6 +245,7 @@ impl Cpu {
         self.z = value == 0;
     }
 
+    #[inline]
     fn shift_imm(&self, kind: Shift, v: u32, amount: u32) -> (u32, bool) {
         match kind {
             Shift::Lsl if amount == 0 => (v, self.c),
@@ -315,21 +348,7 @@ impl Cpu {
             cache.trace_pcs.is_empty() && cache.coverage.is_none() && !mem.wants_cpu_state();
         while plain && done < limit {
             let pc = self.regs[15];
-            let hit = match cache.by_pc[((pc >> 1) as usize) & (PC_CACHE - 1)] {
-                Some((tag, d, size))
-                    if tag == (pc | u32::from(self.thumb))
-                        && mem.code_epoch() == Some(cache.epoch) =>
-                {
-                    // In ARM state the next address does not have to wait for the cache entry.
-                    if self.thumb {
-                        self.execute(mem, pc, d, size)
-                    } else {
-                        self.execute(mem, pc, d, 4)
-                    }
-                }
-                _ => self.step_with(mem, cache),
-            };
-            match hit {
+            match self.step_cached(mem, cache, pc) {
                 Ok(StepEvent::Executed) => done += 1,
                 Ok(StepEvent::Svc(n)) => return (done + 1, Ok(Some(n))),
                 Err(e) => return (done, Err(e)),
@@ -355,8 +374,15 @@ impl Cpu {
         target: u32,
     ) -> (u64, Result<Option<u32>>) {
         let mut done = 0;
+        let plain =
+            cache.trace_pcs.is_empty() && cache.coverage.is_none() && !mem.wants_cpu_state();
         while done < limit {
-            match self.step_with(mem, cache) {
+            let step = if plain {
+                self.step_cached(mem, cache, self.regs[15])
+            } else {
+                self.step_with(mem, cache)
+            };
+            match step {
                 Ok(StepEvent::Executed) => done += 1,
                 Ok(StepEvent::Svc(n)) => return (done + 1, Ok(Some(n))),
                 Err(e) => return (done, Err(e)),
@@ -366,6 +392,33 @@ impl Cpu {
             }
         }
         (done, Ok(None))
+    }
+
+    /// Executes the instruction at `pc`, the current one, straight from the by-address cache
+    /// when it is there and the code has not changed since; through [`Cpu::step_with`]
+    /// otherwise. Only for when no debugging aid is active.
+    #[inline(always)]
+    fn step_cached<M: Memory + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        cache: &mut DecodeCache,
+        pc: u32,
+    ) -> Result<StepEvent> {
+        match (cache.by_pc[pc_slot(pc, self.thumb)], mem.code_epoch()) {
+            (Some(slot), Some(epoch))
+                if slot.tag == (pc | u32::from(self.thumb))
+                    && slot.stamp >> 1 == (epoch as u32) << 1 >> 1
+                    && epoch == cache.epoch =>
+            {
+                // In ARM state the next address does not have to wait for the cache entry.
+                if self.thumb {
+                    self.execute(mem, pc, slot.decoded, 2 + 2 * (slot.stamp & 1) as u8)
+                } else {
+                    self.execute(mem, pc, slot.decoded, 4)
+                }
+            }
+            _ => self.step_with(mem, cache),
+        }
     }
 
     /// Like [`Cpu::step`], decoding through `cache`.
@@ -394,15 +447,20 @@ impl Cpu {
         }
         let epoch = mem.code_epoch();
         let tag = pc | u32::from(self.thumb);
-        let pc_slot = ((pc >> 1) as usize) & (PC_CACHE - 1);
+        let pc_slot = pc_slot(pc, self.thumb);
         if let Some(e) = epoch {
             if cache.epoch != e {
-                cache.by_pc.fill(None);
+                // Entries of older epochs are told apart by their stamps; those only hold the
+                // epoch's low bits, so the table is emptied when the higher ones change.
+                if (cache.epoch ^ e) >> 31 != 0 {
+                    cache.by_pc.fill(None);
+                }
                 cache.epoch = e;
-            } else if let Some((t, d, sz)) = cache.by_pc[pc_slot]
-                && t == tag
+            } else if let Some(slot) = cache.by_pc[pc_slot]
+                && slot.tag == tag
+                && slot.stamp >> 1 == (e as u32) << 1 >> 1
             {
-                return self.execute(mem, pc, d, sz);
+                return self.execute(mem, pc, slot.decoded, 2 + 2 * (slot.stamp & 1) as u8);
             }
         }
         let (decoded, size) = if self.thumb {
@@ -438,8 +496,12 @@ impl Cpu {
                 }
             }
         };
-        if epoch.is_some() {
-            cache.by_pc[pc_slot] = Some((tag, decoded, size));
+        if let Some(e) = epoch {
+            cache.by_pc[pc_slot] = Some(Slot {
+                tag,
+                stamp: stamp(e, size),
+                decoded,
+            });
         }
         self.execute(mem, pc, decoded, size)
     }
@@ -454,7 +516,8 @@ impl Cpu {
         size: u8,
     ) -> Result<StepEvent> {
         let size = u32::from(size);
-        if !self.passes(decoded.cond) {
+        // Most instructions are unconditional; those skip packing the flags.
+        if decoded.cond != Condition::Al && !self.passes(decoded.cond) {
             self.regs[15] = pc.wrapping_add(size);
             return Ok(StepEvent::Executed);
         }
@@ -591,8 +654,13 @@ impl Cpu {
                 rn,
                 rd,
                 offset: MemOffset::Imm(imm),
-            } if kind == MemKind::Word && rn != 15 && rd != 15 && !(writeback && rn == rd) => {
-                // Word access at a constant offset from a register: the bulk of all transfers.
+            } if matches!(kind, MemKind::Word | MemKind::Byte | MemKind::Half)
+                && rn != 15
+                && rd != 15
+                && !(writeback && rn == rd) =>
+            {
+                // Unsigned access at a constant offset from a register: the bulk of all
+                // transfers.
                 let base = self.regs[usize::from(rn)];
                 let moved = if up {
                     base.wrapping_add(u32::from(imm))
@@ -601,9 +669,18 @@ impl Cpu {
                 };
                 let addr = if pre { moved } else { base };
                 if load {
-                    self.regs[usize::from(rd)] = mem.read_u32(addr)?;
+                    self.regs[usize::from(rd)] = match kind {
+                        MemKind::Word => mem.read_u32(addr)?,
+                        MemKind::Byte => u32::from(mem.read_u8(addr)?),
+                        _ => u32::from(mem.read_u16(addr)?),
+                    };
                 } else {
-                    mem.write_u32(addr, self.regs[usize::from(rd)])?;
+                    let value = self.regs[usize::from(rd)];
+                    match kind {
+                        MemKind::Word => mem.write_u32(addr, value)?,
+                        MemKind::Byte => mem.write_u8(addr, value as u8)?,
+                        _ => mem.write_u16(addr, value as u16)?,
+                    }
                 }
                 if writeback {
                     self.regs[usize::from(rn)] = moved;
@@ -666,6 +743,30 @@ impl Cpu {
                 next_pc = target & if self.thumb { !1 } else { !3 };
             }
             Inst::Swi { imm } => event = StepEvent::Svc(imm),
+            // Floating point is a large share of what a game runs: single-precision arithmetic
+            // and loads and stores skip the general route when nothing stands in their way.
+            Inst::Vfp {
+                op,
+                double: false,
+                d,
+                n,
+                m,
+            } if self.vfp_runs() => self.vfp_op_f32(op, d, n, m)?,
+            Inst::Vfp {
+                op,
+                double: true,
+                d,
+                n,
+                m,
+            } if self.vfp_runs() => self.vfp_op_f64(op, d, n, m)?,
+            Inst::VfpMem {
+                load,
+                double,
+                up,
+                rn,
+                d,
+                offset,
+            } if self.vfp_enabled() => self.vfp_mem(mem, load, double, up, rn, d, offset)?,
             other => self.exec_extra(mem, other)?,
         }
         self.regs[15] = next_pc;

@@ -20,6 +20,41 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (Thor: intérprete ARM, coma flotante y caché por dirección)
+
+Mediciones locales en la AYN Thor, siempre la misma secuencia (ranura con ~14 s de exterior y
+luego combate, avance rápido pidiendo 2x, velocidad del registro `KITSUNE_SPEED_LOG`). Dos
+pasadas de la versión anterior dieron las mismas cifras con ±1 %.
+
+- **Qué se midió antes de tocar nada.** El juego ejecuta unas 370 000-415 000 instrucciones
+  por fotograma en estas escenas (cuenta de `--cover`), y el hilo de emulación gastaba en el
+  intérprete ~63 % de sus instrucciones del procesador: unas 130 por cada instrucción del
+  juego (contadores de `simpleperf stat`/`record -e instructions`). No son fallos de caché
+  (el intérprete solo tiene el 6 % de los del hilo): es longitud de camino. Por clases, el
+  24 % de lo que ejecuta el juego es coma flotante (VFP), que iba entera por la ruta general.
+- **Qué cambió.**
+  - La caché de instrucciones por dirección indexaba las instrucciones ARM de dos en dos
+    entradas, así que solo usaba la mitad de sus 32 768: con ~40 000 direcciones distintas por
+    escena, el 8,5 % de las instrucciones caía en la ruta lenta. Ahora son 262 144 entradas
+    indexadas por palabra, y cada una guarda la época del código con que se llenó en vez de
+    vaciarse la tabla entera cuando el código cambia.
+  - Aritmética VFP: si los operandos y el resultado son cero o números normales, la
+    operación del procesador anfitrión es ya el resultado exacto (no hay NaN, denormales,
+    operación inválida ni división por cero posibles) y se saltan las comprobaciones. Una
+    prueba nueva compara ese atajo con la ruta completa, bit a bit y con FPSCR, en todos los
+    pares de valores límite y modos.
+  - `VLDR`/`VSTR` y la aritmética VFP se ejecutan desde el bucle principal; `VPOP`/`VLDM` ya
+    no reservan memoria; las cargas y escrituras de byte y media palabra con desplazamiento
+    constante siguen el mismo camino corto que las de palabra; la búsqueda de repeticiones
+    usa también la caché por dirección.
+- **Comprobado.** Mac a 2x: combate, exterior y las 12 escenas de siempre, mismo hash de
+  estado e imágenes idénticas. 271 pruebas (dos nuevas).
+- **Thor, avance rápido 2x** (techo real), antes → después: exterior 1,55-1,57 → 1,72-1,80;
+  combate 1,30-1,37 → 1,47-1,55. En modo normal sigue a 1,00.
+- **Lo que queda.** El intérprete sigue siendo la mitad del hilo; bajar de verdad su coste
+  por instrucción pide otra forma de ejecutar (bloques ya decodificados o compilación,
+  ADR-005), no más atajos.
+
 ## Actualización 2026-12-05 (Thor: los búferes recién borrados se borran en la tarjeta)
 
 - **Qué se vio.** Tras cada relleno del juego (borra color y profundidad cada fotograma), al

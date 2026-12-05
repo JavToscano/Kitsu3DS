@@ -721,3 +721,48 @@ fn run_until_pc_stops_when_the_next_instruction_is_the_target() {
     assert_eq!((done, outcome.unwrap()), (2, None));
     assert_eq!(cpu.regs[15], 0x408);
 }
+
+/// The by-address cache must not outlive the code it was filled from, nor mix up two
+/// addresses that land on the same entry.
+#[test]
+fn the_by_address_cache_follows_code_that_changes() {
+    use kitsune_memory::{AddressSpace, Perm};
+    let rwx = Perm::RW | Perm::X;
+    let mut mem = AddressSpace::new();
+    // MOV r0, #1; SVC 0
+    let first = [0xE3A0_0001u32, 0xEF00_0000];
+    let bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    mem.map_bytes(0x0010_0000, 0x1000, &bytes(&first), rwx)
+        .unwrap();
+    // The same entry of the cache, a megabyte further: MOV r0, #7; SVC 0
+    mem.map_bytes(
+        0x0020_0000,
+        0x1000,
+        &bytes(&[0xE3A0_0007, 0xEF00_0000]),
+        rwx,
+    )
+    .unwrap();
+    let mut cache = crate::DecodeCache::default();
+    let mut run_at = |mem: &mut AddressSpace, pc: u32| {
+        let mut cpu = Cpu::new(pc);
+        let (done, outcome) = cpu.run_steps(mem, &mut cache, 10);
+        assert_eq!((done, outcome.unwrap()), (2, Some(0)));
+        cpu.regs[0]
+    };
+    assert_eq!(run_at(&mut mem, 0x0010_0000), 1);
+    assert_eq!(run_at(&mut mem, 0x0010_0000), 1, "from the cache");
+    assert_eq!(
+        run_at(&mut mem, 0x0020_0000),
+        7,
+        "same entry, other address"
+    );
+    assert_eq!(run_at(&mut mem, 0x0010_0000), 1);
+    // The guest rewrites its own instruction: MOV r0, #2
+    mem.write_u32(0x0010_0000, 0xE3A0_0002).unwrap();
+    assert_eq!(
+        run_at(&mut mem, 0x0010_0000),
+        2,
+        "the old instruction is gone"
+    );
+    assert_eq!(run_at(&mut mem, 0x0020_0000), 7);
+}
