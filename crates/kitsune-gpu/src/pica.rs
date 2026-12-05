@@ -139,6 +139,47 @@ struct Stripe {
     depth_dirty: bool,
 }
 
+/// Where the thread that runs command lists spends its time, in nanoseconds per stage.
+static PROFILE: [std::sync::atomic::AtomicU64; PROFILE_STAGES.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PROFILE_STAGES.len()];
+const PROFILE_STAGES: [&str; 9] = [
+    "lists",
+    "textures",
+    "targets",
+    "vertex inputs",
+    "vertex shader",
+    "assembly",
+    "setup",
+    "finish",
+    "write-back",
+];
+
+/// Runs `f`, adding the time it takes to stage `stage` of the profile.
+fn timed<T>(stage: usize, f: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let out = f();
+    PROFILE[stage].fetch_add(
+        start.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    out
+}
+
+/// Milliseconds spent so far in each stage of command list processing (stages nest: "lists"
+/// contains the others, "write-back" contains "finish").
+pub fn profile() -> Vec<(&'static str, f64)> {
+    PROFILE_STAGES
+        .iter()
+        .zip(&PROFILE)
+        .map(|(name, ns)| {
+            (
+                *name,
+                ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+            )
+        })
+        .collect()
+}
+
 type Job = (DrawState, Vec<Prepared>);
 /// Draws handed over together.
 type Batch = Arc<Vec<Arc<Job>>>;
@@ -276,9 +317,10 @@ fn worker_main(shared: &PoolShared) {
 /// in submission order, so the picture does not depend on how the work was shared out.
 struct RenderPool {
     shared: Arc<PoolShared>,
-    /// Draws not yet handed to the workers (small draws are sent in groups).
-    pending: Vec<Arc<Job>>,
-    pending_area: u64,
+    geometry: std::sync::mpsc::Sender<GeometryMsg>,
+    /// Triangles set up and bounding-box pixels reported by the geometry thread and not yet
+    /// collected with [`RenderPool::take_counts`].
+    counts: (u64, u64),
     width: usize,
     height: usize,
 }
@@ -307,49 +349,69 @@ impl RenderPool {
             let shared = shared.clone();
             std::thread::spawn(move || worker_main(&shared));
         }
+        let (geometry, jobs) = std::sync::mpsc::channel();
+        {
+            let shared = shared.clone();
+            std::thread::spawn(move || geometry_main(&jobs, &shared));
+        }
         Self {
             shared,
-            pending: Vec::new(),
-            pending_area: 0,
+            geometry,
+            counts: (0, 0),
             width: 0,
             height: 0,
         }
     }
 
-    /// Hands the pending draws to the workers.
-    fn submit(&mut self) {
-        if self.pending.is_empty() {
-            return;
-        }
-        let batch = Arc::new(std::mem::take(&mut self.pending));
-        self.pending_area = 0;
-        let mut state = self.shared.lock();
-        state.trim();
-        state.batches.push_back(batch);
-        drop(state);
-        self.shared.work.notify_all();
+    /// Queues a draw for the geometry thread.
+    fn draw(&mut self, job: Box<GeometryJob>) {
+        let _ = self.geometry.send(GeometryMsg::Draw(job));
     }
 
-    fn draw(&mut self, job: Job) {
-        self.pending_area += job.1.iter().map(Prepared::pixels).sum::<u64>();
-        self.pending.push(Arc::new(job));
-        if self.pending_area >= 20_000 || self.pending.len() >= 128 {
-            self.submit();
-        }
+    /// Queues a draw whose triangles are already set up.
+    fn ready(&mut self, state: DrawState, prepared: Vec<Prepared>) {
+        let _ = self
+            .geometry
+            .send(GeometryMsg::Ready(Box::new((state, prepared))));
     }
 
-    /// Hands over the pending draws and waits until every stripe has received everything,
-    /// rasterising on this thread too instead of just waiting.
+    /// The triangles set up and bounding-box pixels counted since the last call.
+    fn take_counts(&mut self) -> (u64, u64) {
+        std::mem::take(&mut self.counts)
+    }
+
+    /// Waits until every draw issued so far has reached every stripe, rasterising on this thread
+    /// too instead of just waiting.
     fn finish(&mut self) -> std::sync::MutexGuard<'_, PoolState> {
-        self.submit();
+        let (reply, synced) = std::sync::mpsc::channel();
+        // Until the geometry thread answers, more batches may still arrive.
+        let mut geometry_busy = self.geometry.send(GeometryMsg::Sync(reply)).is_ok();
         let mut state = self.shared.lock();
         loop {
+            if geometry_busy {
+                match synced.try_recv() {
+                    Ok((triangles, tested)) => {
+                        self.counts.0 += triangles;
+                        self.counts.1 += tested;
+                        geometry_busy = false;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => geometry_busy = false,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
             if let Some((i, mut stripe, work)) = state.take() {
                 let width = state.width;
                 drop(state);
                 render_stripe(width, &mut stripe, &work);
                 state = self.shared.lock();
                 state.give(i, stripe, work.len());
+            } else if geometry_busy {
+                state = self
+                    .shared
+                    .returned
+                    .wait_timeout(state, std::time::Duration::from_micros(50))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
             } else if state.idle() {
                 state.trim();
                 return state;
@@ -451,15 +513,6 @@ impl RenderPool {
 /// The input registers of one vertex, and the output registers its shader run leaves.
 type VertexRegs = [[f32; 4]; 16];
 
-/// One slice of a draw's vertices for a vertex worker: the program, the inputs, and where the
-/// outputs go (tagged with the slice's position).
-type VertexJob = (
-    Arc<Shader>,
-    usize,
-    Vec<VertexRegs>,
-    std::sync::mpsc::Sender<(usize, Vec<VertexRegs>)>,
-);
-
 /// Runs the vertex shader over `inputs`, one fresh register set per vertex.
 fn shade_vertices(shader: &Shader, inputs: &[VertexRegs]) -> Vec<VertexRegs> {
     inputs
@@ -473,71 +526,52 @@ fn shade_vertices(shader: &Shader, inputs: &[VertexRegs]) -> Vec<VertexRegs> {
         .collect()
 }
 
-/// Helper threads that share the vertex shader work of large draws with the calling thread.
-/// Vertices are independent of each other, so the result does not depend on how they are split.
-struct VertexPool {
-    workers: Vec<std::sync::mpsc::Sender<VertexJob>>,
+/// One attribute read from a vertex buffer: where it is inside a vertex, how it is stored and
+/// which shader input register receives it.
+struct BufferAttribute {
+    buffer: usize,
+    offset: usize,
+    ty: u32,
+    count: usize,
+    register: usize,
 }
 
-/// Draws with fewer vertices than this are shaded on the calling thread: handing them out costs
-/// more than it saves.
-const PARALLEL_VERTICES: usize = 192;
+/// The vertex buffers of one draw, read once, with the layout of the attributes in them.
+struct VertexFetcher {
+    /// Fixed attributes: (input register, value).
+    fixed: Vec<(usize, [f32; 4])>,
+    attributes: Vec<BufferAttribute>,
+    /// Per attribute buffer: its bytes from vertex `first` on, and its stride.
+    buffers: Vec<(Vec<u8>, usize)>,
+    first: usize,
+}
 
-impl VertexPool {
-    fn spawn() -> Self {
-        let n = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .saturating_sub(1)
-            .min(3);
-        let workers = (0..n)
-            .map(|_| {
-                let (tx, rx) = std::sync::mpsc::channel::<VertexJob>();
-                std::thread::spawn(move || {
-                    while let Ok((shader, part, inputs, reply)) = rx.recv() {
-                        let _ = reply.send((part, shade_vertices(&shader, &inputs)));
-                    }
-                });
-                tx
-            })
-            .collect();
-        Self { workers }
-    }
-
-    /// The shader's output registers for every vertex of `inputs`, in the same order.
-    fn run(&self, shader: &Shader, inputs: Vec<VertexRegs>) -> Vec<VertexRegs> {
-        if inputs.len() < PARALLEL_VERTICES || self.workers.is_empty() {
-            return shade_vertices(shader, &inputs);
+impl VertexFetcher {
+    /// The shader input registers for vertex `index`.
+    fn inputs(&self, index: usize) -> VertexRegs {
+        let mut regs = [[0.0f32; 4]; 16];
+        for &(register, value) in &self.fixed {
+            regs[register] = value;
         }
-        let parts = self.workers.len() + 1;
-        let per = inputs.len().div_ceil(parts);
-        let shared = Arc::new(shader.clone());
-        let (reply, results) = std::sync::mpsc::channel();
-        let mut chunks = inputs.chunks(per);
-        let own = chunks.next().unwrap_or(&[]);
-        let mut sent = 0;
-        for (i, (chunk, worker)) in chunks.zip(&self.workers).enumerate() {
-            if worker
-                .send((shared.clone(), i + 1, chunk.to_vec(), reply.clone()))
-                .is_ok()
-            {
-                sent += 1;
+        for a in &self.attributes {
+            let (data, stride) = &self.buffers[a.buffer];
+            let size = [1usize, 1, 2, 4][a.ty as usize];
+            let at = (index - self.first) * stride + a.offset;
+            let mut value = [0.0, 0.0, 0.0, 1.0];
+            if let Some(raw) = data.get(at..at + size * a.count) {
+                for (c, v) in value.iter_mut().enumerate().take(a.count) {
+                    let r = &raw[c * size..(c + 1) * size];
+                    *v = match a.ty {
+                        0 => f32::from(r[0] as i8),
+                        1 => f32::from(r[0]),
+                        2 => f32::from(i16::from_le_bytes([r[0], r[1]])),
+                        _ => f32::from_bits(u32::from_le_bytes([r[0], r[1], r[2], r[3]])),
+                    };
+                }
             }
+            regs[a.register] = value;
         }
-        drop(reply);
-        let mut done: Vec<Option<Vec<VertexRegs>>> = vec![None; parts];
-        done[0] = Some(shade_vertices(shader, own));
-        for (part, out) in results.iter().take(sent) {
-            done[part] = Some(out);
-        }
-        // A slice whose worker is gone is shaded here, so the output is always complete.
-        let mut all = Vec::with_capacity(inputs.len());
-        for (part, chunk) in inputs.chunks(per).enumerate() {
-            match done.get_mut(part).and_then(Option::take) {
-                Some(out) => all.extend(out),
-                None => all.extend(shade_vertices(shader, chunk)),
-            }
-        }
-        all
+        regs
     }
 }
 
@@ -673,8 +707,12 @@ pub struct Pica {
     /// Monotonic counter for `RenderedColor::order`.
     frame_order: u64,
     textures: HashMap<(u32, usize, usize, u32), Arc<Texture>>,
+    /// Counts the moments texture memory may have changed: the start of each command list (the
+    /// CPU ran in between) and each write of the render targets back to memory.
+    texture_epoch: u64,
+    /// The epoch at which each decoded texture was last compared with its source bytes.
+    texture_checked: HashMap<(u32, usize, usize, u32), u64>,
     worker: RenderPool,
-    vertex_pool: VertexPool,
     /// What has been done so far.
     pub stats: Stats,
     /// Log lines about skipped or unusual work (bounded).
@@ -731,8 +769,9 @@ impl Pica {
             frame_colors: Vec::new(),
             frame_order: 0,
             textures: HashMap::new(),
+            texture_epoch: 0,
+            texture_checked: HashMap::new(),
             worker: RenderPool::spawn(),
-            vertex_pool: VertexPool::spawn(),
             stats: Stats::default(),
             notes: Vec::new(),
             trace: false,
@@ -788,6 +827,7 @@ impl Pica {
     /// Runs the command list of `size` bytes at guest virtual address `addr`.
     pub fn run_list(&mut self, mem: &mut AddressSpace, addr: u32, size: u32) -> Result<()> {
         self.stats.lists += 1;
+        self.texture_epoch += 1;
         let d0 = self.stats.draws;
         if let Some(v) = std::env::var_os("KITSUNE_LIST_DUMP").and_then(|v| {
             v.into_string()
@@ -820,7 +860,7 @@ impl Pica {
         let mut next = Some((addr, size));
         let mut hops = 0;
         while let Some((addr, size)) = next.take() {
-            self.run_buffer(mem, addr, size)?;
+            timed(0, || self.run_buffer(mem, addr, size))?;
             next = self.pending_jump.take();
             hops += 1;
             if hops > MAX_JUMPS {
@@ -898,10 +938,15 @@ impl Pica {
         if self.target.is_none() && self.depth.is_none() {
             return Ok(());
         }
-        let Some(b) = self.worker.fetch() else {
+        self.texture_epoch += 1;
+        let flush_start = std::time::Instant::now();
+        let Some(b) = timed(7, || self.worker.fetch()) else {
             return Ok(());
         };
         self.stats.fragments += b.fragments;
+        let (triangles, tested) = self.worker.take_counts();
+        self.stats.triangles += triangles;
+        self.stats.tested += tested;
         let target = self.target.clone().filter(|_| b.color_dirty);
         if let Some(t) = target.as_ref()
             && let Some(base) = phys_to_virt(t.addr)
@@ -959,6 +1004,10 @@ impl Pica {
             }
             mem.kernel_write(base, &out)?;
         }
+        PROFILE[8].fetch_add(
+            flush_start.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Ok(())
     }
 
@@ -1022,6 +1071,7 @@ impl Pica {
         self.target = None;
         self.depth = None;
         self.textures.clear();
+        self.texture_checked.clear();
         self.pending_jump = None;
         self.regs = r.get()?;
         self.vs = r.get()?;
@@ -1286,7 +1336,14 @@ impl Pica {
         if hit {
             let _ = self.sync(mem);
         }
+        // Nothing has written memory since this texture was last compared: it is still current.
+        if self.texture_checked.get(&key) == Some(&self.texture_epoch)
+            && let Some(t) = self.textures.get(&key)
+        {
+            return Some((t.clone(), sampler));
+        }
         let data = mem.read_bytes(base, format.byte_size(width, height)).ok()?;
+        self.texture_checked.insert(key, self.texture_epoch);
         // The memory may have changed since the texture was last decoded: reuse the decoded copy
         // only if its source bytes are identical.
         if let Some(t) = self.textures.get(&key)
@@ -1302,13 +1359,13 @@ impl Pica {
     fn draw(&mut self, mem: &mut AddressSpace, indexed: bool) -> Result<()> {
         self.stats.draws += 1;
         // Textures first: reading one may have to write the render targets back (and drop them).
-        let units = self.texture_units(mem);
-        if !self.load_target(mem) {
+        let units = timed(1, || self.texture_units(mem));
+        if !timed(2, || self.load_target(mem)) {
             self.stats.skipped += 1;
             self.note("draw skipped: unusable colour buffer".to_string());
             return Ok(());
         }
-        self.load_depth(mem);
+        timed(2, || self.load_depth(mem));
         if let Some(addr) = self.target.as_ref().map(|t| t.addr)
             && self.debug_break == Some(DebugBreak::Draw(addr))
         {
@@ -1352,48 +1409,34 @@ impl Pica {
             (first..first + count).collect()
         };
         // Vertex shader per unique vertex.
-        let mut slots: HashMap<usize, usize> = HashMap::new();
         let mut inputs = Vec::new();
-        let order: Vec<usize> = indices
-            .iter()
-            .map(|&ix| {
-                *slots.entry(ix).or_insert_with(|| {
-                    inputs.push(self.vertex_inputs(mem, ix));
-                    inputs.len() - 1
+        let order: Vec<usize> = timed(3, || {
+            let (first, last) = indices
+                .iter()
+                .fold((usize::MAX, 0), |(lo, hi), &ix| (lo.min(ix), hi.max(ix)));
+            let fetcher = (first <= last)
+                .then(|| self.vertex_fetcher(mem, first, last))
+                .flatten();
+            // Where each vertex index already shaded sits in `inputs` (indices are 16-bit at
+            // most, or a consecutive run).
+            let mut slots = vec![usize::MAX; if first <= last { last - first + 1 } else { 0 }];
+            indices
+                .iter()
+                .map(|&ix| {
+                    let slot = &mut slots[ix - first];
+                    if *slot == usize::MAX {
+                        inputs.push(match &fetcher {
+                            Some(f) => f.inputs(ix),
+                            None => self.vertex_inputs(mem, ix),
+                        });
+                        *slot = inputs.len() - 1;
+                    }
+                    *slot
                 })
-            })
-            .collect();
-        let shaded = self.vertex_pool.run(&self.vs.shader, inputs);
-        let raws: Vec<[[f32; 4]; 16]> = order.iter().map(|&slot| shaded[slot]).collect();
+                .collect()
+        });
         let mode = (self.regs[0x25E] >> 8) & 3;
         let geometry = self.regs[0x229] & 3 == 2;
-        let mut tris: Vec<[Vertex; 3]> = Vec::new();
-        if geometry {
-            tris = self.run_geometry(&raws);
-        } else {
-            let verts: Vec<Vertex> = raws.iter().map(|r| self.decode_outputs(r)).collect();
-            match mode {
-                1 => {
-                    for i in 2..verts.len() {
-                        tris.push(if i % 2 == 0 {
-                            [verts[i - 2], verts[i - 1], verts[i]]
-                        } else {
-                            [verts[i - 1], verts[i - 2], verts[i]]
-                        });
-                    }
-                }
-                2 => {
-                    for i in 2..verts.len() {
-                        tris.push([verts[0], verts[i - 1], verts[i]]);
-                    }
-                }
-                _ => {
-                    for c in verts.as_chunks::<3>().0 {
-                        tris.push([c[0], c[1], c[2]]);
-                    }
-                }
-            }
-        }
         if self.trace {
             let r = &self.regs;
             let cached_target = self.target.as_ref().map_or(0, |t| t.addr);
@@ -1444,68 +1487,84 @@ impl Pica {
                 .entry((key & 0xFFFF_FFFF) as u32 ^ 0x5000_0000)
                 .or_default() += 1;
         }
-        let before = self.stats.triangles;
         let (tw, th) = self.target.as_ref().map_or((0, 0), |t| (t.width, t.height));
-        let state = self.draw_state(units, tw, th);
-        if self.trace {
-            let active = state.program.len();
-            self.note(format!("  {active} active combiner stages"));
-            if let Some(t) = tris.first() {
-                self.note(format!(
-                    "  v0 color {:?} uv {:?} v2 color {:?}",
-                    &t[0].attr[..4],
-                    &t[0].attr[4..6],
-                    &t[2].attr[..4]
-                ));
-            }
-            let r = &self.regs;
-            let tev: Vec<String> = [0xC0usize, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8]
-                .iter()
-                .map(|&b| {
-                    format!(
-                        "[{:#x} {:#x} {:#x} {:#x} {:#x}]",
-                        r[b],
-                        r[b + 1],
-                        r[b + 2],
-                        r[b + 3],
-                        r[b + 4]
-                    )
-                })
-                .collect();
+        let mut output_map = [0u32; 7];
+        output_map.copy_from_slice(&self.regs[0x50..0x57]);
+        let mut job = GeometryJob {
+            shader: Arc::new(self.vs.shader.clone()),
+            inputs,
+            order,
+            mode,
+            output_map,
+            geometry: geometry.then(|| GeometryStage {
+                shader: Arc::new(self.gs.shader.clone()),
+                n_attr: ((self.regs[0x289] & 0xF) + 1) as usize,
+                vs_outputs: ((self.regs[0x24A] & 0xF) + 1) as usize,
+                perm: u64::from(self.regs[0x28B]) | (u64::from(self.regs[0x28C]) << 32),
+            }),
+            state: self.draw_state(units, tw, th),
+        };
+        if !self.trace {
+            // The geometry thread shades, assembles and sets up the triangles while this one
+            // carries on with the command list.
+            self.worker.draw(Box::new(job));
+            return Ok(());
+        }
+        // Tracing describes the triangles, so it works them out here.
+        let tris = job.triangles();
+        let active = job.state.program.len();
+        self.note(format!("  {active} active combiner stages"));
+        if let Some(t) = tris.first() {
             self.note(format!(
-                "  tev {} upd {:#x} buf {:#x} alphatest {:#x} lighting {:#x}",
-                tev.join(" "),
-                r[0xE0],
-                r[0xFD],
-                r[0x104],
-                r[0x8F]
+                "  v0 color {:?} uv {:?} v2 color {:?}",
+                &t[0].attr[..4],
+                &t[0].attr[4..6],
+                &t[2].attr[..4]
             ));
         }
-        let mut prepared = Vec::with_capacity(tris.len());
+        let r = &self.regs;
+        let tev: Vec<String> = [0xC0usize, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8]
+            .iter()
+            .map(|&b| {
+                format!(
+                    "[{:#x} {:#x} {:#x} {:#x} {:#x}]",
+                    r[b],
+                    r[b + 1],
+                    r[b + 2],
+                    r[b + 3],
+                    r[b + 4]
+                )
+            })
+            .collect();
+        self.note(format!(
+            "  tev {} upd {:#x} buf {:#x} alphatest {:#x} lighting {:#x}",
+            tev.join(" "),
+            r[0xE0],
+            r[0xFD],
+            r[0x104],
+            r[0x8F]
+        ));
+        let (prepared, n, tested) = setup_triangles(&job.state, &tris);
+        self.stats.triangles += n;
+        self.stats.tested += tested;
+        self.worker.ready(job.state, prepared);
+        let mut lo = [f32::MAX; 2];
+        let mut hi = [f32::MIN; 2];
         for t in &tris {
-            self.setup_triangle(&state, t, &mut prepared);
-        }
-        self.worker.draw((state, prepared));
-        if self.trace {
-            let n = self.stats.triangles - before;
-            let mut lo = [f32::MAX; 2];
-            let mut hi = [f32::MIN; 2];
-            for t in &tris {
-                for v in t {
-                    if v.pos[3] > 0.0 {
-                        for k in 0..2 {
-                            let p = v.pos[k] / v.pos[3];
-                            lo[k] = lo[k].min(p);
-                            hi[k] = hi[k].max(p);
-                        }
+            for v in t {
+                if v.pos[3] > 0.0 {
+                    for k in 0..2 {
+                        let p = v.pos[k] / v.pos[3];
+                        lo[k] = lo[k].min(p);
+                        hi[k] = hi[k].max(p);
                     }
                 }
             }
-            self.note(format!(
-                "  -> {} tris raster, ndc x {:.2}..{:.2} y {:.2}..{:.2}",
-                n, lo[0], hi[0], lo[1], hi[1]
-            ));
         }
+        self.note(format!(
+            "  -> {} tris raster, ndc x {:.2}..{:.2} y {:.2}..{:.2}",
+            n, lo[0], hi[0], lo[1], hi[1]
+        ));
         Ok(())
     }
 
@@ -1522,6 +1581,74 @@ impl Pica {
 
     /// Fetches the attributes of vertex `index` from the attribute buffers, runs the vertex
     /// shader, and maps its outputs through the output map.
+    /// Reads the attribute buffers for vertices `first..=last` in one go. `None` when some of that
+    /// memory cannot be read (or the range is implausibly large); the caller then reads vertex by
+    /// vertex, which tolerates unreadable attributes one at a time.
+    fn vertex_fetcher(
+        &self,
+        mem: &AddressSpace,
+        first: usize,
+        last: usize,
+    ) -> Option<VertexFetcher> {
+        let base = (self.regs[0x200] & 0x0FFF_FFFF) << 3;
+        let formats = u64::from(self.regs[0x201]) | (u64::from(self.regs[0x202]) << 32);
+        let fixed_mask = (self.regs[0x202] >> 16) & 0xFFF;
+        let perm = u64::from(self.regs[0x2BB]) | (u64::from(self.regs[0x2BC]) << 32);
+        let register = |id: usize| ((perm >> (4 * id)) & 0xF) as usize;
+        let fixed = (0..12usize)
+            .filter(|a| fixed_mask & (1 << a) != 0)
+            .map(|a| (register(a), self.fixed[a]))
+            .collect();
+        let mut attributes = Vec::new();
+        let mut buffers = Vec::new();
+        for b in 0..12usize {
+            let off = self.regs[0x203 + 3 * b];
+            let c1 = self.regs[0x204 + 3 * b];
+            let c2 = self.regs[0x205 + 3 * b];
+            let n = (c2 >> 28) as usize;
+            let stride = ((c2 >> 16) & 0xFF) as usize;
+            if n == 0 {
+                continue;
+            }
+            let comps = u64::from(c1) | (u64::from(c2 & 0xFFFF) << 32);
+            let (mut at, mut used) = (0usize, 0usize);
+            for k in 0..n {
+                let id = ((comps >> (4 * k)) & 0xF) as usize;
+                if id >= 12 {
+                    at += 4 * (id - 11);
+                    continue;
+                }
+                let f = (formats >> (4 * id)) & 0xF;
+                let (ty, count) = ((f & 3) as u32, (f >> 2 & 3) as usize + 1);
+                let size = [1usize, 1, 2, 4][ty as usize];
+                if fixed_mask & (1 << id) == 0 {
+                    attributes.push(BufferAttribute {
+                        buffer: buffers.len(),
+                        offset: at,
+                        ty,
+                        count,
+                        register: register(id),
+                    });
+                    used = used.max(at + size * count);
+                }
+                at += size * count;
+            }
+            let len = (last - first) * stride + used;
+            if len > 16 << 20 {
+                return None;
+            }
+            let start = base.wrapping_add(off).wrapping_add((first * stride) as u32);
+            let data = mem.read_bytes(phys_to_virt(start)?, len).ok()?;
+            buffers.push((data, stride));
+        }
+        Some(VertexFetcher {
+            fixed,
+            attributes,
+            buffers,
+            first,
+        })
+    }
+
     fn vertex_inputs(&self, mem: &AddressSpace, index: usize) -> [[f32; 4]; 16] {
         let base = (self.regs[0x200] & 0x0FFF_FFFF) << 3;
         let fmt_low = u64::from(self.regs[0x201]);
@@ -1579,64 +1706,6 @@ impl Pica {
             }
         }
         regs.input
-    }
-
-    /// Maps shader output registers through the output map (which semantic each output register
-    /// component carries) into a vertex.
-    fn decode_outputs(&self, out: &[[f32; 4]; 16]) -> Vertex {
-        let mut v = Vertex::default();
-        v.attr[0..4].copy_from_slice(&[1.0; 4]);
-        for o in 0..7usize {
-            let word = self.regs[0x50 + o];
-            for c in 0..4 {
-                let sem = (word >> (8 * c)) & 0x1F;
-                let val = out[o][c];
-                match sem {
-                    0..=3 => v.pos[sem as usize] = val,
-                    8..=11 => v.attr[(sem - 8) as usize] = val,
-                    0xC => v.attr[4] = val,
-                    0xD => v.attr[5] = val,
-                    0x10 => v.attr[6] = val,
-                    0xE => v.attr[7] = val,
-                    0xF => v.attr[8] = val,
-                    0x16 => v.attr[9] = val,
-                    0x17 => v.attr[10] = val,
-                    _ => {}
-                }
-            }
-        }
-        v
-    }
-
-    /// Runs the geometry shader over groups of vertex shader outputs, returning the triangles it
-    /// emits. Each invocation takes as many consecutive vertices as the input buffer config
-    /// implies (attributes in the input buffer divided by vertex shader outputs per vertex).
-    fn run_geometry(&self, raw: &[[[f32; 4]; 16]]) -> Vec<[Vertex; 3]> {
-        let n_attr = ((self.regs[0x289] & 0xF) + 1) as usize;
-        let vs_outputs = ((self.regs[0x24A] & 0xF) + 1) as usize;
-        let per_call = (n_attr / vs_outputs.max(1)).max(1);
-        let perm = u64::from(self.regs[0x28B]) | (u64::from(self.regs[0x28C]) << 32);
-        let mut tris = Vec::new();
-        for group in raw.chunks(per_call) {
-            if group.len() < per_call {
-                break;
-            }
-            let mut regs = Registers::default();
-            for k in 0..n_attr {
-                let (vtx, out) = (k / vs_outputs, k % vs_outputs);
-                let dst = ((perm >> (4 * k)) & 0xF) as usize;
-                regs.input[dst] = group[vtx][out];
-            }
-            self.gs.shader.run(&mut regs);
-            for t in &regs.emitted {
-                tris.push([
-                    self.decode_outputs(&t[0]),
-                    self.decode_outputs(&t[1]),
-                    self.decode_outputs(&t[2]),
-                ]);
-            }
-        }
-        tris
     }
 
     fn draw_state(
@@ -1760,34 +1829,306 @@ impl Pica {
             fog_offset: (r[0xE3] as u16 as i16) as f32 / 2048.0,
         }
     }
+}
 
-    /// Clips a triangle and turns each resulting triangle into screen-space setup data.
-    fn setup_triangle(&mut self, st: &DrawState, tri: &[Vertex; 3], out: &mut Vec<Prepared>) {
+/// Maps shader output registers through the output map (which semantic each output register
+/// component carries) into a vertex.
+fn decode_outputs(map: &[u32; 7], out: &VertexRegs) -> Vertex {
+    let mut v = Vertex::default();
+    v.attr[0..4].copy_from_slice(&[1.0; 4]);
+    for (o, word) in map.iter().enumerate() {
+        for c in 0..4 {
+            let sem = (word >> (8 * c)) & 0x1F;
+            let val = out[o][c];
+            match sem {
+                0..=3 => v.pos[sem as usize] = val,
+                8..=11 => v.attr[(sem - 8) as usize] = val,
+                0xC => v.attr[4] = val,
+                0xD => v.attr[5] = val,
+                0x10 => v.attr[6] = val,
+                0xE => v.attr[7] = val,
+                0xF => v.attr[8] = val,
+                0x16 => v.attr[9] = val,
+                0x17 => v.attr[10] = val,
+                _ => {}
+            }
+        }
+    }
+    v
+}
+
+/// The geometry shader stage of a draw: its program and how vertex shader outputs feed it.
+struct GeometryStage {
+    shader: Arc<Shader>,
+    /// Attributes one invocation reads.
+    n_attr: usize,
+    /// Output registers each vertex shader run contributes.
+    vs_outputs: usize,
+    /// Which input register each attribute goes to (4 bits each).
+    perm: u64,
+}
+
+impl GeometryStage {
+    /// Runs the geometry shader over groups of vertex shader outputs, returning the triangles it
+    /// emits. Each invocation takes as many consecutive vertices as the input buffer config
+    /// implies (attributes in the input buffer divided by vertex shader outputs per vertex).
+    fn run(&self, raw: &[VertexRegs], map: &[u32; 7]) -> Vec<[Vertex; 3]> {
+        let per_call = (self.n_attr / self.vs_outputs.max(1)).max(1);
+        let mut tris = Vec::new();
+        for group in raw.chunks(per_call) {
+            if group.len() < per_call {
+                break;
+            }
+            let mut regs = Registers::default();
+            for k in 0..self.n_attr {
+                let (vtx, out) = (k / self.vs_outputs, k % self.vs_outputs);
+                let dst = ((self.perm >> (4 * k)) & 0xF) as usize;
+                regs.input[dst] = group[vtx][out];
+            }
+            self.shader.run(&mut regs);
+            for t in &regs.emitted {
+                tris.push([
+                    decode_outputs(map, &t[0]),
+                    decode_outputs(map, &t[1]),
+                    decode_outputs(map, &t[2]),
+                ]);
+            }
+        }
+        tris
+    }
+}
+
+/// Everything needed to turn one draw call into triangles for the rasteriser, captured when the
+/// command list issued it so that the work can happen on another thread.
+struct GeometryJob {
+    shader: Arc<Shader>,
+    /// Shader input registers of each distinct vertex.
+    inputs: Vec<VertexRegs>,
+    /// For each vertex of the draw, in order, its position in `inputs`.
+    order: Vec<usize>,
+    /// Primitive mode: 0 triangles, 1 strip, 2 fan.
+    mode: u32,
+    /// GPUREG_SH_OUTMAP_O0..O6.
+    output_map: [u32; 7],
+    geometry: Option<GeometryStage>,
+    state: DrawState,
+}
+
+impl GeometryJob {
+    /// Shades the vertices and assembles the draw's triangles.
+    fn triangles(&mut self) -> Vec<[Vertex; 3]> {
+        let inputs = std::mem::take(&mut self.inputs);
+        let shaded = timed(4, || shade_vertices(&self.shader, &inputs));
+        timed(5, || {
+            if let Some(stage) = &self.geometry {
+                let raws: Vec<VertexRegs> = self.order.iter().map(|&slot| shaded[slot]).collect();
+                return stage.run(&raws, &self.output_map);
+            }
+            let unique: Vec<Vertex> = shaded
+                .iter()
+                .map(|r| decode_outputs(&self.output_map, r))
+                .collect();
+            let vertex = |i: usize| unique[self.order[i]];
+            let n = self.order.len();
+            let mut tris = Vec::with_capacity(n);
+            match self.mode {
+                1 => {
+                    for i in 2..n {
+                        tris.push(if i % 2 == 0 {
+                            [vertex(i - 2), vertex(i - 1), vertex(i)]
+                        } else {
+                            [vertex(i - 1), vertex(i - 2), vertex(i)]
+                        });
+                    }
+                }
+                2 => {
+                    for i in 2..n {
+                        tris.push([vertex(0), vertex(i - 1), vertex(i)]);
+                    }
+                }
+                _ => {
+                    for i in (2..n).step_by(3) {
+                        tris.push([vertex(i - 2), vertex(i - 1), vertex(i)]);
+                    }
+                }
+            }
+            tris
+        })
+    }
+}
+
+/// Clips the triangles and turns what is left into screen-space setup data. Also returns how many
+/// triangles reached the rasteriser's setup and the pixels in their bounding boxes.
+fn setup_triangles(st: &DrawState, tris: &[[Vertex; 3]]) -> (Vec<Prepared>, u64, u64) {
+    let mut out = Vec::with_capacity(tris.len());
+    let (mut triangles, mut tested) = (0u64, 0u64);
+    let mut push = |tri: &[Vertex; 3]| {
+        triangles += 1;
+        if let Some(p) = prepare(st, tri) {
+            tested += p.pixels();
+            out.push(p);
+        }
+    };
+    for tri in tris {
         // Clip against the near (z <= 0) and far (z >= -w) planes in homogeneous space. Most
         // triangles are entirely between them and need no clipping.
         if tri
             .iter()
             .all(|v| v.pos[2] <= 0.0 && v.pos[2] + v.pos[3] >= 0.0)
         {
-            self.stats.triangles += 1;
-            if let Some(p) = prepare(st, tri) {
-                self.stats.tested += p.pixels();
-                out.push(p);
-            }
-            return;
+            push(tri);
+            continue;
         }
         let mut poly: Vec<Vertex> = tri.to_vec();
         for plane in 0..2 {
             poly = clip(&poly, plane);
             if poly.len() < 3 {
-                return;
+                break;
             }
         }
+        if poly.len() < 3 {
+            continue;
+        }
         for i in 1..poly.len() - 1 {
-            self.stats.triangles += 1;
-            if let Some(p) = prepare(st, &[poly[0], poly[i], poly[i + 1]]) {
-                self.stats.tested += p.pixels();
-                out.push(p);
+            push(&[poly[0], poly[i], poly[i + 1]]);
+        }
+    }
+    drop(push);
+    (out, triangles, tested)
+}
+
+/// What the thread running command lists sends to the geometry thread.
+enum GeometryMsg {
+    /// A draw to shade, assemble, set up and queue for the rasteriser.
+    Draw(Box<GeometryJob>),
+    /// A draw whose triangles are already set up.
+    Ready(Box<Job>),
+    /// Hand everything queued so far to the rasteriser, then report the triangles set up and
+    /// the pixels in their bounding boxes since the last report.
+    Sync(std::sync::mpsc::Sender<(u64, u64)>),
+}
+
+/// A draw's triangles ready for the rasteriser, with the triangles set up and the pixels in their
+/// bounding boxes.
+type SetUp = (Job, u64, u64);
+/// A draw for a geometry worker, and where its result goes.
+type GeometryTask = (Box<GeometryJob>, std::sync::mpsc::Sender<SetUp>);
+
+/// A draw on its way to the rasteriser.
+enum InFlight {
+    Done(Box<Job>),
+    /// Being worked out by a geometry worker.
+    Working(std::sync::mpsc::Receiver<SetUp>),
+}
+
+/// Shades, assembles and sets up whole draws, several at a time.
+fn geometry_worker(tasks: &Mutex<std::sync::mpsc::Receiver<GeometryTask>>) {
+    loop {
+        let task = match tasks.lock() {
+            Ok(rx) => rx.recv(),
+            Err(_) => return,
+        };
+        let Ok((mut job, reply)) = task else {
+            return;
+        };
+        let tris = job.triangles();
+        let (prepared, triangles, tested) = timed(6, || setup_triangles(&job.state, &tris));
+        let _ = reply.send(((job.state, prepared), triangles, tested));
+    }
+}
+
+/// Takes draws in the order they were issued, has the geometry workers turn them into triangles
+/// and feeds the rasteriser in that same order, so the thread running the command list does not
+/// wait for vertex shading.
+fn geometry_main(jobs: &std::sync::mpsc::Receiver<GeometryMsg>, shared: &PoolShared) {
+    let n = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .saturating_sub(1)
+        .clamp(1, 6);
+    let (tasks, queue) = std::sync::mpsc::channel::<GeometryTask>();
+    let queue = Arc::new(Mutex::new(queue));
+    for _ in 0..n {
+        let queue = queue.clone();
+        std::thread::spawn(move || geometry_worker(&queue));
+    }
+    // Draws issued and not yet handed over, oldest first.
+    let mut in_flight: VecDeque<InFlight> = VecDeque::new();
+    // Draws not yet handed to the rasteriser (small draws go in groups) and their area.
+    let mut pending: Vec<Arc<Job>> = Vec::new();
+    let mut pending_area = 0u64;
+    let mut counts = (0u64, 0u64);
+    let submit = |pending: &mut Vec<Arc<Job>>, area: &mut u64| {
+        *area = 0;
+        if pending.is_empty() {
+            return;
+        }
+        let batch = Arc::new(std::mem::take(pending));
+        let mut state = shared.lock();
+        state.trim();
+        state.batches.push_back(batch);
+        drop(state);
+        shared.work.notify_all();
+    };
+    loop {
+        // Hand over the draws at the head of the line that are ready; with `wait`, all of them.
+        let mut advance = |in_flight: &mut VecDeque<InFlight>, wait: bool| {
+            while let Some(front) = in_flight.pop_front() {
+                let job = match front {
+                    InFlight::Done(job) => *job,
+                    InFlight::Working(result) => {
+                        let got = if wait {
+                            result.recv().ok()
+                        } else {
+                            match result.try_recv() {
+                                Ok(got) => Some(got),
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                    in_flight.push_front(InFlight::Working(result));
+                                    return;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+                            }
+                        };
+                        // A draw whose worker died is dropped.
+                        let Some((job, triangles, tested)) = got else {
+                            continue;
+                        };
+                        counts.0 += triangles;
+                        counts.1 += tested;
+                        job
+                    }
+                };
+                pending_area += job.1.iter().map(Prepared::pixels).sum::<u64>();
+                pending.push(Arc::new(job));
+                if pending_area >= 20_000 || pending.len() >= 128 {
+                    submit(&mut pending, &mut pending_area);
+                }
+            }
+        };
+        advance(&mut in_flight, false);
+        let msg = if in_flight.is_empty() {
+            match jobs.recv() {
+                Ok(msg) => msg,
+                Err(_) => return,
+            }
+        } else {
+            match jobs.recv_timeout(std::time::Duration::from_micros(50)) {
+                Ok(msg) => msg,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        };
+        match msg {
+            GeometryMsg::Draw(job) => {
+                let (reply, result) = std::sync::mpsc::channel();
+                if tasks.send((job, reply)).is_ok() {
+                    in_flight.push_back(InFlight::Working(result));
+                }
+            }
+            GeometryMsg::Ready(job) => in_flight.push_back(InFlight::Done(job)),
+            GeometryMsg::Sync(reply) => {
+                advance(&mut in_flight, true);
+                submit(&mut pending, &mut pending_area);
+                let _ = reply.send(std::mem::take(&mut counts));
             }
         }
     }
@@ -2253,7 +2594,8 @@ fn blend(st: &DrawState, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
     let func = st.blend_func;
     let bc = st.blend_color;
     let factor = |f: u32, rgb: bool| -> [f32; 3] {
-        let a = |v: f32| [v; 3];
+        // Spelled out: `[v; 3]` compiles to a call to the platform's pattern fill, per fragment.
+        let a = |v: f32| [v, v, v];
         match f {
             0 => a(0.0),
             1 => a(1.0),
@@ -2617,23 +2959,6 @@ mod bench {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sharing_out_the_vertices_does_not_change_the_result() {
-        let shader = Shader::default();
-        let inputs: Vec<VertexRegs> = (0..1000)
-            .map(|i| {
-                let mut regs = [[0.0f32; 4]; 16];
-                regs[0] = [i as f32, 1.0, -2.0, 0.5];
-                regs[1] = [0.25, i as f32 * 0.5, 3.0, 1.0];
-                regs
-            })
-            .collect();
-        let alone = shade_vertices(&shader, &inputs);
-        let shared = VertexPool::spawn().run(&shader, inputs);
-        assert_eq!(shared.len(), 1000);
-        assert!(alone == shared);
-    }
 
     #[test]
     fn linear_fog_factor_is_clamped_and_respects_z_flip() {

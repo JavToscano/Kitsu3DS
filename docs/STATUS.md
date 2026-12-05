@@ -19,6 +19,38 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (velocidad, segunda tanda)
+
+Medido con un perfil por etapas del hilo que procesa las listas (`kitsune_gpu::pica::profile()`,
+que `boot --screens` imprime como `gpu ms: ...`). Cambios:
+
+- **Etapa de geometría fuera del hilo principal.** `draw` solo lee los atributos de vértice y
+  captura el estado; un hilo coordinador reparte cada dibujo entero (shader de vértices,
+  ensamblado, recorte y preparación) entre hasta seis hilos y entrega los resultados al
+  rasterizado en el orden en que se emitieron (`GeometryJob`, `geometry_main`). Con
+  `KITSUNE_GPU_TRACE` la geometría se calcula en el hilo principal, porque la traza la describe.
+- **Atributos de vértice leídos de una vez.** Antes cada componente de cada vértice era una
+  lectura con reserva de memoria; ahora cada búfer se lee una vez por dibujo (`VertexFetcher`)
+  y los vértices repetidos se localizan con una tabla en vez de un `HashMap`.
+- **Texturas sin releer.** Una textura ya comparada con sus bytes no se vuelve a leer mientras
+  nada haya escrito en memoria (cuenta de épocas: inicio de lista y cada volcado de los búferes).
+- **Mezcla de colores:** `[v; 3]` compilaba a una llamada a `memset_pattern16` por fragmento.
+
+`boot`, ms por fotograma (mínimo de 3 medidas de 300 fotogramas, sin contar la carga; 16,7 ms es
+tiempo real):
+
+| Escena | Tanda anterior | Ahora |
+|---|---|---|
+| Pantalla de título | 23,6 | 17,9 |
+| Villa Raíz | 18,1 | 13,9 |
+| Camión | 10,5 | 9,8 |
+
+`play` va al 89-92 % en el título y al 100 % en Villa Raíz y en el camión. Las capturas y el WAV
+de cinco escenas (y la salida del camión) son idénticos byte a byte a los del commit anterior.
+Lo que queda en el título es rasterizado puro: unos 30 ms de CPU por fotograma repartidos entre
+los hilos (14-33 ns por fragmento según `bench_fragments`); bajarlo más pide reescribir el
+bucle de fragmentos (aritmética entera o por lotes), no reorganizar hilos.
+
 ## Actualización 2026-12-04 (camión bloqueado otra vez y música desordenada)
 
 Dos fallos del mezclador nuevo, ambos en cómo se encadenan los búferes de una fuente:

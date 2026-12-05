@@ -453,6 +453,11 @@ fn main() {
     {
         println!("screens captured {} time(s)", sink.captures);
         println!("gpu: {:?}", sink.gpu);
+        let stages: Vec<String> = kitsune_gpu::pica::profile()
+            .iter()
+            .map(|(name, ms)| format!("{name} {ms:.0}"))
+            .collect();
+        println!("gpu ms: {}", stages.join(", "));
         for n in sink.gpu_notes.iter() {
             println!("  gpu note: {n}");
         }
