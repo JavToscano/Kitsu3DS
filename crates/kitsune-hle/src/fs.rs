@@ -732,6 +732,9 @@ impl Fs {
             cmd::SET_THIS_SAVE_DATA_SECURE_VALUE if n.len() == 3 => {
                 self.secure
                     .insert(n[0], u64::from(n[1]) | (u64::from(n[2]) << 32));
+                // The title sets the value after committing the save it belongs to: a file
+                // holding the new save with the old value reads as a rolled-back save.
+                self.persist();
                 result(ResultCode::SUCCESS)
             }
             cmd::GET_THIS_SAVE_DATA_SECURE_VALUE if n.len() == 1 => {
@@ -742,6 +745,7 @@ impl Fs {
             {
                 self.secure
                     .insert(n[2], u64::from(n[3]) | (u64::from(n[4]) << 32));
+                self.persist();
                 result(ResultCode::SUCCESS)
             }
             cmd::GET_SAVE_DATA_SECURE_VALUE | cmd::GET_SAVE_DATA_SECURE_VALUE_OLD

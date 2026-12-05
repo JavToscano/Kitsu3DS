@@ -41,6 +41,15 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
   entrada; se toma lineal sobre 0..1. En las escenas probadas la tabla vale 1 (sin niebla), así
   que **no se ha visto actuar**.
 
+- **Corrección posterior (el juego decía «restaurando datos de guardado» y se cerraba).** El juego
+  fija su «secure value» después de confirmar el guardado, y ese cambio no se escribía en el
+  archivo: al arrancar, el valor viejo no cuadraba con la partida, el juego lo corregía y pedía
+  reiniciarse (`APT` `0x0031` PrepareToStartApplication, **no implementado**, de ahí el cierre).
+  Ahora fijar el valor también reescribe el archivo. Un archivo guardado con la versión anterior
+  se arregla solo en el primer arranque (que todavía se cierra una vez); el segundo continúa la
+  partida. Verificado con una copia del archivo del usuario. El reinicio de la aplicación sigue
+  sin implementar.
+
 Verificado en `boot` (no en hardware): guardar en la Ruta 101 con `--save-file`, arrancar en frío
 con ese archivo y pulsar A en el título continúa la partida en la Ruta 101. Escenas revisadas a
 ojo con stencil: Ruta 101, combate, Ascuas, elección de inicial, casa, camión, Ruta 102 de noche.
