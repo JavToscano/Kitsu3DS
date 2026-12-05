@@ -27,8 +27,13 @@ Two workspace rules get in the way of a hardware renderer:
   plain data describing one draw (triangles in target coordinates, a GLSL fragment program
   generated from the combiner stages, lighting, fog and alpha test, and the per-fragment tests
   in the console's encodings). The GLSL text is generated in `kitsune-gpu`, safely.
-- Guest memory stays the source of truth. After a batch of draws the surfaces are read back at
-  the console's resolution and written to memory, as the software path does. A surface larger
+- Guest memory stays the source of truth for everything that goes through the GPU's commands.
+  What was drawn stays on the card until something needs it in memory (a display transfer, a
+  texture copy or DMA, a fill of part of the surface, a texture that overlaps it without being
+  exactly it, a buffer of another shape at the same place, saving a state); then the surface is
+  read back at the console's resolution and written to memory. A fill of the whole surface
+  drops it unread. Code that read a render target with the CPU, around the GPU's commands,
+  would see what memory held before the draws. A surface larger
   than the console's keeps being used while a hash shows that memory still holds what was read
   back from it; a display transfer from such a surface takes its full-size image to the screen;
   a texture that is exactly such a surface is sampled from it directly.
@@ -86,9 +91,8 @@ Two workspace rules get in the way of a hardware renderer:
 ## Consequences
 - One crate needs review for memory safety; its surface is small (context creation, uploads
   and read-backs with length-checked slices).
-- Each flush reads surfaces back from the graphics card. On the development Mac this costs
-  less than the software rasteriser did; on a mobile GPU it may not, and presenting from memory
-  images will have to become presenting straight from the surface.
+- Each display transfer still reads its source surface back from the graphics card (two a
+  frame in the test game), which waits for the GPU.
 - On OpenGL ES every fragment writes its depth, so the card cannot reject hidden fragments
   before shading them. Whether that matters on a mobile GPU is not measured.
 - Results differ from the software rasteriser at triangle edges (rasterisation rules) and in
@@ -111,3 +115,6 @@ Two workspace rules get in the way of a hardware renderer:
 - Screens shown straight from the card on the Thor: same sequence 32/26/31 % before, 46/34/41 %
   after (one run each, see `docs/STATUS.md`); on the Mac three scenes at 2x are byte-identical
   to the read-back path.
+- Read-backs only when memory is needed: on the Mac 14 scenes at 2x give the same machine
+  state hash and images as reading back at every flush; on the Thor the same sequence went
+  from 54/53/51 % to 81/83/78 % and 80/86/79 % (see `docs/STATUS.md`).

@@ -12,7 +12,9 @@
 //! ones written at the last read-back (compared by hash), the next draws go on in the large
 //! surface, and a display transfer from it takes the large image to the screen.
 
-use super::{DrawState, GeometryJob, NATTR, Pica, SUBPIXEL, Vertex, clip};
+use super::{
+    DepthTarget, DrawState, GeometryJob, NATTR, Pica, SUBPIXEL, Target, Vertex, clip, phys_to_virt,
+};
 use crate::lighting::Luts;
 use crate::screen::{Image, SCREEN_HEIGHT};
 use crate::texture::{Sampler, Texture};
@@ -425,6 +427,9 @@ pub(super) struct Tracking {
     pub(super) depth_dirty: bool,
     /// Whether the backend has a depth surface bound.
     pub(super) depth_bound: bool,
+    /// Surfaces drawn to whose contents memory has not received yet.
+    pub(super) late_color: HashMap<u32, Target>,
+    pub(super) late_depth: HashMap<u32, DepthTarget>,
     programs: HashMap<String, Arc<Program>>,
     screens: HashMap<u32, ScaledScreen>,
     workers: Option<Workers>,
@@ -439,6 +444,8 @@ impl Tracking {
         self.depth.clear();
         self.screens.clear();
         self.pending.clear();
+        self.late_color.clear();
+        self.late_depth.clear();
         self.color_dirty = false;
         self.depth_dirty = false;
         self.depth_bound = false;
@@ -459,9 +466,15 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
     h ^ (h >> 31)
 }
 
+/// Whether two ranges of memory (address and length) share a byte.
+fn overlap(a: (u32, usize), b: (u32, usize)) -> bool {
+    let end = |(start, len): (u32, usize)| u64::from(start) + len as u64;
+    u64::from(a.0) < end(b) && u64::from(b.0) < end(a)
+}
+
 /// The physical address of a virtual one inside VRAM or the linear heap (the inverse of
 /// [`super::phys_to_virt`]).
-fn virt_to_phys(virt: u32) -> Option<u32> {
+pub(super) fn virt_to_phys(virt: u32) -> Option<u32> {
     match virt {
         0x1F00_0000..=0x1F5F_FFFF => Some(virt - 0x1F00_0000 + 0x1800_0000),
         0x1400_0000..=0x1BFF_FFFF => Some(virt - 0x1400_0000 + 0x2000_0000),
@@ -552,6 +565,157 @@ impl Pica {
         self.hw
             .depth
             .insert(addr, (width, height, bpp, hash_bytes(bytes)));
+    }
+
+    /// Leaves what the draws changed on the backend's surfaces and notes that memory is behind.
+    /// Memory keeps what it held when the surface was bound, so the surface still counts as in
+    /// step with it.
+    pub(super) fn hw_defer(&mut self) {
+        if std::mem::take(&mut self.hw.color_dirty)
+            && let Some(t) = self.target.clone()
+        {
+            self.note_rendered_color(&t, 0, None);
+            self.hw.late_color.insert(t.addr, t);
+        }
+        if std::mem::take(&mut self.hw.depth_dirty)
+            && let Some(d) = self.depth.clone()
+        {
+            self.hw.late_depth.insert(d.addr, d);
+        }
+    }
+
+    /// Whether memory is behind a surface that overlaps the `len` bytes at physical address
+    /// `addr`, other than the colour surface `color` or the depth surface `depth` themselves.
+    pub(super) fn hw_late_elsewhere(
+        &self,
+        addr: u32,
+        len: usize,
+        color: Option<&Target>,
+        depth: Option<&DepthTarget>,
+    ) -> bool {
+        let over = |a: u32, l: usize| overlap((addr, len), (a, l));
+        self.hw
+            .late_color
+            .values()
+            .any(|t| over(t.addr, t.len()) && color != Some(t))
+            || self
+                .hw
+                .late_depth
+                .values()
+                .any(|d| over(d.addr, d.len()) && depth != Some(d))
+    }
+
+    /// Reads the surfaces memory is behind (those overlapping `range`, a physical address and
+    /// a length, or all of them) and writes them to memory. The caller has flushed, and must
+    /// treat the colour and depth buffers as no longer loaded: the backend's bindings change.
+    pub(super) fn hw_settle(
+        &mut self,
+        mem: &mut AddressSpace,
+        range: Option<(u32, usize)>,
+    ) -> kitsune_errors::Result<()> {
+        let hit = |a: u32, l: usize| range.is_none_or(|r| overlap(r, (a, l)));
+        let colors: Vec<Target> = self
+            .hw
+            .late_color
+            .values()
+            .filter(|t| hit(t.addr, t.len()))
+            .cloned()
+            .collect();
+        let depths: Vec<DepthTarget> = self
+            .hw
+            .late_depth
+            .values()
+            .filter(|d| hit(d.addr, d.len()))
+            .cloned()
+            .collect();
+        if colors.is_empty() && depths.is_empty() {
+            return Ok(());
+        }
+        self.hw_drain(true);
+        self.texture_epoch += 1;
+        self.target = None;
+        self.depth = None;
+        for t in colors {
+            self.hw.late_color.remove(&t.addr);
+            let Some(backend) = self.backend.as_mut() else {
+                continue;
+            };
+            backend.bind_color(t.addr, t.width, t.height, None);
+            let pixels = super::timed(7, || backend.read_color());
+            if pixels.len() != t.width * t.height {
+                continue;
+            }
+            let out = super::tile_color(&t, &pixels);
+            if let Some(base) = phys_to_virt(t.addr) {
+                mem.kernel_write(base, &out)?;
+                self.hw_wrote_color(t.addr, t.width, t.height, &out);
+            }
+        }
+        for d in depths {
+            self.hw.late_depth.remove(&d.addr);
+            let Some(backend) = self.backend.as_mut() else {
+                continue;
+            };
+            backend.bind_depth(Some((d.addr, d.width, d.height)), None);
+            self.hw.depth_bound = true;
+            let values = super::timed(7, || backend.read_depth());
+            if values.len() != d.width * d.height {
+                continue;
+            }
+            let out = super::tile_depth(&d, &values);
+            if let Some(base) = phys_to_virt(d.addr) {
+                mem.kernel_write(base, &out)?;
+                self.hw_wrote_depth(d.addr, d.width, d.height, &out);
+            }
+        }
+        Ok(())
+    }
+
+    /// Before memory fills of the virtual ranges `fills` (start and end): a surface memory is
+    /// behind that a fill covers whole is forgotten (the next bind takes it from memory); one
+    /// a fill covers in part is written to memory first.
+    pub(super) fn hw_settle_fills(
+        &mut self,
+        mem: &mut AddressSpace,
+        fills: &[(u32, u32)],
+    ) -> kitsune_errors::Result<()> {
+        let fills: Vec<(u32, usize)> = fills
+            .iter()
+            .filter(|&&(start, end)| end > start)
+            .filter_map(|&(start, end)| Some((virt_to_phys(start)?, (end - start) as usize)))
+            .collect();
+        let covered = |a: u32, l: usize| {
+            fills
+                .iter()
+                .any(|&(s, n)| s <= a && u64::from(a) + l as u64 <= u64::from(s) + n as u64)
+        };
+        let whole_color: Vec<u32> = self
+            .hw
+            .late_color
+            .values()
+            .filter(|t| covered(t.addr, t.len()))
+            .map(|t| t.addr)
+            .collect();
+        for addr in whole_color {
+            self.hw.late_color.remove(&addr);
+            // Memory may get the very bytes it already holds; the surface is stale all the same.
+            self.hw.color.remove(&addr);
+        }
+        let whole_depth: Vec<u32> = self
+            .hw
+            .late_depth
+            .values()
+            .filter(|d| covered(d.addr, d.len()))
+            .map(|d| d.addr)
+            .collect();
+        for addr in whole_depth {
+            self.hw.late_depth.remove(&addr);
+            self.hw.depth.remove(&addr);
+        }
+        for range in fills {
+            self.hw_settle(mem, Some(range))?;
+        }
+        Ok(())
     }
 
     /// Where the backend should take the texels of `texture` (decoded from the memory at
@@ -1453,6 +1617,7 @@ mod tests {
                 .push(format!("draw {}", draw.vertices.len() / VERTEX_FLOATS));
         }
         fn read_color(&mut self) -> Vec<[u8; 4]> {
+            self.log.lock().unwrap().push("read color".to_string());
             vec![self.pixel; 64]
         }
         fn read_depth(&mut self) -> Vec<u32> {
@@ -1491,7 +1656,7 @@ mod tests {
         let (mut pica, mut mem, log) = recorded();
         let take = || std::mem::take(&mut *log.lock().unwrap());
         // First use: the surface is filled from memory.
-        assert!(pica.load_target(&mem));
+        assert!(pica.load_target(&mut mem));
         assert_eq!(take(), ["color 0x18000000 8x8 Some([0, 0, 0, 0])"]);
         // Draws changed it: it is read back and memory gets the pixels (stored A, B, G, R).
         pica.hw.color_dirty = true;
@@ -1501,14 +1666,61 @@ mod tests {
             [40, 30, 20, 10],
             "written back"
         );
+        assert_eq!(take(), ["color 0x18000000 8x8 None", "read color"]);
         // Memory still holds what was read back: the surface is bound as it is.
-        assert!(pica.load_target(&mem));
+        assert!(pica.load_target(&mut mem));
         assert_eq!(take(), ["color 0x18000000 8x8 None"]);
         pica.sync(&mut mem).unwrap();
         // Something else wrote the buffer (a fill, the game itself): upload again.
         mem.kernel_write(0x1F00_0000, &[0xFF; 4]).unwrap();
-        assert!(pica.load_target(&mem));
+        assert!(pica.load_target(&mut mem));
         assert_eq!(take(), ["color 0x18000000 8x8 Some([255, 255, 255, 255])"]);
+    }
+
+    #[test]
+    fn a_surface_is_read_back_only_when_memory_is_needed() {
+        let (mut pica, mut mem, log) = recorded();
+        let take = || std::mem::take(&mut *log.lock().unwrap());
+        assert!(pica.load_target(&mut mem));
+        take();
+        // The buffer registers change and come back: nothing is read, the surface is reused.
+        pica.hw.color_dirty = true;
+        pica.flush(&mut mem).unwrap();
+        pica.target = None;
+        assert_eq!(mem.read_bytes(0x1F00_0000, 4).unwrap(), [0; 4]);
+        assert!(pica.load_target(&mut mem));
+        assert_eq!(take(), ["color 0x18000000 8x8 None"]);
+        // A fill of part of it needs the rest in memory first.
+        pica.hw.color_dirty = true;
+        pica.sync_fills(&mut mem, &[(0x1F00_0000, 0x1F00_0010)])
+            .unwrap();
+        assert_eq!(take(), ["color 0x18000000 8x8 None", "read color"]);
+        assert_eq!(mem.read_bytes(0x1F00_0000, 4).unwrap(), [40, 30, 20, 10]);
+        // A fill of all of it does not, and the surface is then taken from memory, even when
+        // the fill leaves the bytes memory already had.
+        assert!(pica.load_target(&mut mem));
+        pica.hw.color_dirty = true;
+        take();
+        pica.sync_fills(&mut mem, &[(0x1F00_0000, 0x1F00_0100)])
+            .unwrap();
+        assert_eq!(take(), [""; 0]);
+        assert!(pica.load_target(&mut mem));
+        assert_eq!(take(), ["color 0x18000000 8x8 Some([10, 20, 30, 40])"]);
+        // A buffer of another shape in the same place needs memory to hold the first one.
+        pica.hw.color_dirty = true;
+        pica.flush(&mut mem).unwrap();
+        pica.target = None;
+        mem.kernel_write(0x1F00_0000, &[0; 4]).unwrap();
+        pica.regs[0x117] = 2 << 16;
+        assert!(pica.load_target(&mut mem));
+        assert_eq!(
+            take(),
+            [
+                "color 0x18000000 8x8 None",
+                "read color",
+                "color 0x18000000 8x8 Some([25, 197, 165, 0])"
+            ]
+        );
     }
 
     #[test]
@@ -1516,7 +1728,7 @@ mod tests {
         let (mut pica, mut mem, _log) = recorded();
         // An 8x8 "screen" is not one of the console's, so shrink the check to the bookkeeping:
         // the image is kept for the destination while the framebuffer holds what was written.
-        assert!(pica.load_target(&mem));
+        assert!(pica.load_target(&mut mem));
         pica.hw.color_dirty = true;
         pica.sync(&mut mem).unwrap();
         let transfer = DisplayTransfer {

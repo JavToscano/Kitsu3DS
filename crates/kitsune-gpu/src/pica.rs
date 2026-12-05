@@ -76,7 +76,7 @@ struct Vertex {
 const NATTR: usize = 18;
 
 /// Where the colour buffer lives; its pixels are held by the render thread.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Target {
     addr: u32,
     width: usize,
@@ -107,13 +107,36 @@ pub struct RenderedColor {
 
 /// Where the depth buffer lives; its values are held by the render thread, one word per pixel:
 /// 24 bits of depth and, above them, the stencil byte (zero in formats without stencil).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct DepthTarget {
     addr: u32,
     bits: u32,
     stencil: bool,
     width: usize,
     height: usize,
+}
+
+impl Target {
+    /// Bytes the buffer takes in memory.
+    fn len(&self) -> usize {
+        self.width * self.height * self.format.bytes()
+    }
+}
+
+impl DepthTarget {
+    /// Bytes one value takes in memory.
+    fn bytes(&self) -> usize {
+        match (self.bits, self.stencil) {
+            (16, _) => 2,
+            (_, false) => 3,
+            _ => 4,
+        }
+    }
+
+    /// Bytes the buffer takes in memory.
+    fn len(&self) -> usize {
+        self.width * self.height * self.bytes()
+    }
 }
 
 /// The render buffers, owned by the render thread while draws are in flight.
@@ -956,6 +979,33 @@ impl Pica {
     /// other than a command list reads or writes the buffers (fills, transfers, DMA).
     pub fn sync(&mut self, mem: &mut AddressSpace) -> Result<()> {
         self.flush(mem)?;
+        self.hw_settle(mem, None)?;
+        self.target = None;
+        self.depth = None;
+        Ok(())
+    }
+
+    /// The same when only the virtual ranges `ranges` (start and length) are about to be read
+    /// or written: render targets elsewhere need not reach memory yet.
+    pub fn sync_ranges(&mut self, mem: &mut AddressSpace, ranges: &[(u32, usize)]) -> Result<()> {
+        self.flush(mem)?;
+        for &(start, len) in ranges {
+            match hw::virt_to_phys(start) {
+                Some(phys) => self.hw_settle(mem, Some((phys, len)))?,
+                // Not where render targets live, as far as is known: take no chances.
+                None => self.hw_settle(mem, None)?,
+            }
+        }
+        self.target = None;
+        self.depth = None;
+        Ok(())
+    }
+
+    /// The same before memory fills of the virtual ranges `fills` (start and end): a surface
+    /// a fill covers whole is not written back, since nothing of it is left.
+    pub fn sync_fills(&mut self, mem: &mut AddressSpace, fills: &[(u32, u32)]) -> Result<()> {
+        self.flush(mem)?;
+        self.hw_settle_fills(mem, fills)?;
         self.target = None;
         self.depth = None;
         Ok(())
@@ -971,27 +1021,16 @@ impl Pica {
         if self.backend.is_some() {
             timed(7, || self.hw_drain(true));
         }
-        let b = if let Some(backend) = self.backend.as_mut() {
-            // Only what the draws changed is read back from the backend's surfaces.
-            let (color_dirty, depth_dirty) = (
-                self.hw.color_dirty && self.target.is_some(),
-                self.hw.depth_dirty && self.depth.is_some(),
+        if self.backend.is_some() {
+            // The surfaces stay on the graphics card; memory gets them when something needs it.
+            self.hw_defer();
+            PROFILE[8].fetch_add(
+                flush_start.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
             );
-            self.hw.color_dirty = false;
-            self.hw.depth_dirty = false;
-            timed(7, || Buffers {
-                pixels: if color_dirty {
-                    backend.read_color()
-                } else {
-                    Vec::new()
-                },
-                depth: depth_dirty.then(|| backend.read_depth()),
-                color_dirty,
-                depth_dirty,
-                fragments: 0,
-                color_rows: None,
-            })
-        } else {
+            return Ok(());
+        }
+        let b = {
             let Some(b) = timed(7, || self.worker.fetch()) else {
                 return Ok(());
             };
@@ -1010,27 +1049,7 @@ impl Pica {
             {
                 eprintln!("forest write flush {base:#010x} {}x{}", t.width, t.height);
             }
-            let bpp = t.format.bytes();
-            let mut out = vec![0u8; t.width * t.height * bpp];
-            let tiles_per_row = t.width / 8;
-            for ty in 0..t.height / 8 {
-                for tx in 0..tiles_per_row {
-                    let base_off = (ty * tiles_per_row + tx) * 64 * bpp;
-                    let tile = &mut out[base_off..base_off + 64 * bpp];
-                    let corner = ty * 8 * t.width + tx * 8;
-                    if t.format == PixelFormat::Rgba8 {
-                        for (d, &(mx, my)) in tile.as_chunks_mut::<4>().0.iter_mut().zip(&MORTON_XY)
-                        {
-                            let px = b.pixels[corner + my * t.width + mx];
-                            *d = [px[3], px[2], px[1], px[0]];
-                        }
-                    } else {
-                        for (d, &(mx, my)) in tile.chunks_exact_mut(bpp).zip(&MORTON_XY) {
-                            t.format.write(b.pixels[corner + my * t.width + mx], d);
-                        }
-                    }
-                }
-            }
+            let out = tile_color(t, &b.pixels);
             if let Some(spec) = crate::debug_env!("KITSUNE_DUMP_TARGET")
                 && let Some((phys, path)) = spec.split_once(':')
                 && u32::from_str_radix(phys.trim_start_matches("0x"), 16).ok() == Some(t.addr)
@@ -1038,43 +1057,13 @@ impl Pica {
                 let _ = std::fs::write(path, &out);
             }
             mem.kernel_write(base, &out)?;
-            if self.backend.is_some() {
-                self.hw_wrote_color(t.addr, t.width, t.height, &out);
-            }
             self.note_rendered_color(t, b.fragments, b.color_rows);
         }
         if let (Some(d), Some(depth)) = (self.depth.as_ref(), b.depth.as_ref())
             && b.depth_dirty
             && let Some(base) = phys_to_virt(d.addr)
         {
-            let bytes = match (d.bits, d.stencil) {
-                (16, _) => 2,
-                (_, false) => 3,
-                _ => 4,
-            };
-            let mut out = vec![0u8; d.width * d.height * bytes];
-            let tiles_per_row = d.width / 8;
-            for (t, tile) in out
-                .chunks_exact_mut(64 * bytes)
-                .take(tiles_per_row * (d.height / 8))
-                .enumerate()
-            {
-                let corner = (t / tiles_per_row) * 8 * d.width + (t % tiles_per_row) * 8;
-                for (o, &(mx, my)) in tile.chunks_exact_mut(bytes).zip(&MORTON_XY) {
-                    let i = corner + my * d.width + mx;
-                    let z = depth[i];
-                    match bytes {
-                        2 => o.copy_from_slice(&((z >> 8) as u16).to_le_bytes()),
-                        3 => o.copy_from_slice(&z.to_le_bytes()[..3]),
-                        _ => o.copy_from_slice(&z.to_le_bytes()),
-                    }
-                }
-            }
-            mem.kernel_write(base, &out)?;
-            if self.backend.is_some() {
-                let (addr, width, height) = (d.addr, d.width, d.height);
-                self.hw_wrote_depth(addr, width, height, &out);
-            }
+            mem.kernel_write(base, &tile_depth(d, depth))?;
         }
         PROFILE[8].fetch_add(
             flush_start.elapsed().as_nanos() as u64,
@@ -1324,7 +1313,7 @@ impl Pica {
         Ok(())
     }
 
-    fn load_target(&mut self, mem: &AddressSpace) -> bool {
+    fn load_target(&mut self, mem: &mut AddressSpace) -> bool {
         if self.target.is_some() {
             return true;
         }
@@ -1360,6 +1349,19 @@ impl Pica {
             return false;
         }
         let bpp = fmt.bytes();
+        let target = Target {
+            addr,
+            width,
+            height,
+            format: fmt,
+        };
+        // Memory must hold whatever else was drawn where this buffer is.
+        if self.hw_late_elsewhere(addr, target.len(), Some(&target), None)
+            && (self.flush(mem).is_err()
+                || self.hw_settle(mem, Some((addr, target.len()))).is_err())
+        {
+            return false;
+        }
         let Ok(raw) = mem.read_bytes(base, width * height * bpp) else {
             return false;
         };
@@ -1390,16 +1392,11 @@ impl Pica {
         } else {
             self.worker.install_color(width, height, decode());
         }
-        self.target = Some(Target {
-            addr,
-            width,
-            height,
-            format: fmt,
-        });
+        self.target = Some(target);
         true
     }
 
-    fn load_depth(&mut self, mem: &AddressSpace) {
+    fn load_depth(&mut self, mem: &mut AddressSpace) {
         if self.depth.is_some() {
             return;
         }
@@ -1414,6 +1411,22 @@ impl Pica {
         let Some(base) = phys_to_virt(addr) else {
             return;
         };
+        let target = DepthTarget {
+            addr,
+            bits,
+            stencil,
+            width,
+            height,
+        };
+        if self.hw_late_elsewhere(addr, target.len(), None, Some(&target)) {
+            // Writing those back unbinds the colour buffer too.
+            if self.flush(mem).is_err()
+                || self.hw_settle(mem, Some((addr, target.len()))).is_err()
+                || !self.load_target(mem)
+            {
+                return;
+            }
+        }
         let Ok(raw) = mem.read_bytes(base, width * height * bytes) else {
             return;
         };
@@ -1443,13 +1456,7 @@ impl Pica {
         } else {
             self.worker.install_depth(decode());
         }
-        self.depth = Some(DepthTarget {
-            addr,
-            bits,
-            stencil,
-            width,
-            height,
-        });
+        self.depth = Some(target);
     }
 
     fn texture(&mut self, mem: &mut AddressSpace, unit: usize) -> Option<(Arc<Texture>, Sampler)> {
@@ -1501,7 +1508,26 @@ impl Pica {
                 )
             });
         if hit {
-            let _ = self.sync(mem);
+            let _ = self.flush(mem);
+            self.target = None;
+            self.depth = None;
+        }
+        // A surface memory is behind can stay so when the backend will sample the surface
+        // itself (see `texture_source`): the whole of it as RGBA8, and not the colour buffer
+        // this draw goes to.
+        let whole = format == TextureFormat::Rgba8;
+        let color = self.hw.late_color.get(&phys).filter(|t| {
+            whole
+                && (t.width, t.height, t.format.bytes()) == (width, height, 4)
+                && t.addr != self.regs[0x11D] << 3
+        });
+        let depth = self
+            .hw
+            .late_depth
+            .get(&phys)
+            .filter(|d| whole && (d.width, d.height, d.bytes()) == (width, height, 4));
+        if self.hw_late_elsewhere(phys, len as usize, color, depth) {
+            let _ = self.hw_settle(mem, Some((phys, len as usize)));
         }
         // Nothing has written memory since this texture was last compared: it is still current.
         if self.texture_checked.get(&key) == Some(&self.texture_epoch)
@@ -3706,4 +3732,53 @@ mod tests {
         assert_eq!(parse_pica_break("nonsense"), None);
         assert_eq!(parse_pica_break("reg:zz"), None);
     }
+}
+
+/// The bytes of the colour target `t` in memory (8x8 tiles in Morton order) for `pixels`, its
+/// rows from the first.
+fn tile_color(t: &Target, pixels: &[[u8; 4]]) -> Vec<u8> {
+    let bpp = t.format.bytes();
+    let mut out = vec![0u8; t.width * t.height * bpp];
+    let tiles_per_row = t.width / 8;
+    for ty in 0..t.height / 8 {
+        for tx in 0..tiles_per_row {
+            let base_off = (ty * tiles_per_row + tx) * 64 * bpp;
+            let tile = &mut out[base_off..base_off + 64 * bpp];
+            let corner = ty * 8 * t.width + tx * 8;
+            if t.format == PixelFormat::Rgba8 {
+                for (d, &(mx, my)) in tile.as_chunks_mut::<4>().0.iter_mut().zip(&MORTON_XY) {
+                    let px = pixels[corner + my * t.width + mx];
+                    *d = [px[3], px[2], px[1], px[0]];
+                }
+            } else {
+                for (d, &(mx, my)) in tile.chunks_exact_mut(bpp).zip(&MORTON_XY) {
+                    t.format.write(pixels[corner + my * t.width + mx], d);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The same for the depth target `d` and its values.
+fn tile_depth(d: &DepthTarget, depth: &[u32]) -> Vec<u8> {
+    let bytes = d.bytes();
+    let mut out = vec![0u8; d.width * d.height * bytes];
+    let tiles_per_row = d.width / 8;
+    for (t, tile) in out
+        .chunks_exact_mut(64 * bytes)
+        .take(tiles_per_row * (d.height / 8))
+        .enumerate()
+    {
+        let corner = (t / tiles_per_row) * 8 * d.width + (t % tiles_per_row) * 8;
+        for (o, &(mx, my)) in tile.chunks_exact_mut(bytes).zip(&MORTON_XY) {
+            let z = depth[corner + my * d.width + mx];
+            match bytes {
+                2 => o.copy_from_slice(&((z >> 8) as u16).to_le_bytes()),
+                3 => o.copy_from_slice(&z.to_le_bytes()[..3]),
+                _ => o.copy_from_slice(&z.to_le_bytes()),
+            }
+        }
+    }
+    out
 }

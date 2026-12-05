@@ -20,6 +20,48 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (Thor: las superficies se leen a memoria solo cuando hace falta)
+
+Cuarta sesión en la AYN Thor. Mediciones locales, dos pasadas.
+
+- **Qué se vio.** En combate el juego cambia los registros del búfer de color varias veces
+  por fotograma y vuelve al mismo búfer. Cada cambio leía la superficie de la tarjeta gráfica
+  y la escribía en memoria: ~6 lecturas de color y 1 de profundidad por fotograma, cada una
+  esperando a la GPU. La mayoría no las usaba nadie: la superficie se volvía a enlazar tal
+  cual, o un relleno la borraba entera justo después.
+- **Qué cambió.** Con OpenGL, lo dibujado se queda en la tarjeta y se apunta que la memoria
+  va por detrás. Se lee y se escribe en memoria cuando algo la necesita: una transferencia a
+  pantalla, una copia de textura o DMA, un relleno que cubre solo parte, una textura que
+  solapa la superficie sin ser exactamente ella, un búfer de otra forma en el mismo sitio, o
+  guardar un estado. Un relleno que cubre la superficie entera la descarta sin leerla. Una
+  textura que es exactamente la superficie se muestrea de la tarjeta (ya era así) y tampoco
+  la lee. El rasterizador por software no cambia.
+  Una transferencia a pantalla solo pide en memoria lo que lee y lo que escribe, no las demás
+  superficies.
+- **Lecturas por fotograma en el combate** (contadas en el Mac): de ~6 de color y 1 de
+  profundidad a 2 de color, las de las dos transferencias a pantalla. La de profundidad era
+  la más cara: con OpenGL ES son nueve pasadas de dibujo por lectura (ADR-014).
+- **Comprobado.** En el Mac, a 2x: 600 fotogramas desde combate y mundo y 400 desde otros 12
+  estados (título, vídeo, pueblo, menús, bolsa...): mismo hash del estado de la máquina y
+  mismas imágenes que antes del cambio. 266 pruebas (una nueva para el aplazamiento).
+- **Velocidad en la Thor** (mismo protocolo: ranura cargada, lectura a los 5, 10 y 22 s):
+
+  | Versión | 5 s | 10 s | 22 s |
+  |---|---|---|---|
+  | Sesión anterior | 54 % | 53 % | 51 % |
+  | Sin leer en los cambios de búfer (aún leía la profundidad), 2 pasadas | 65 / 65 % | 64 / 69 % | 64 / 63 % |
+  | Ahora, pasada 1 | 81 % | 83 % | 78 % |
+  | Ahora, pasada 2 | 80 % | 86 % | 79 % |
+
+  Las dos pantallas se ven bien en el combate. **Sigue sin ir a velocidad completa.**
+- **Límite conocido.** Si el código del juego leyera con la CPU un búfer de dibujo sin pasar
+  por una orden GX, vería el contenido anterior. Antes de este cambio ya pasaba entre el fin
+  de una lista y la siguiente orden GX; ahora la ventana es mayor. No se ha visto en este
+  juego.
+- **Lo que queda:** las dos lecturas por fotograma de las transferencias (evitarlas pide
+  dejar también el framebuffer de la consola por detrás), el intérprete de ARM y la
+  preparación de dibujos en el hilo principal. No se ha vuelto a perfilar tras este cambio.
+
 ## Actualización 2026-12-05 (Thor: reparto del sombreado de vértices)
 
 Tercera sesión en la AYN Thor. Mediciones locales, una pasada por versión.

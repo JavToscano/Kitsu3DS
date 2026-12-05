@@ -271,9 +271,19 @@ impl Gsp {
 
     /// Executes the memory-side effects of a GX command, logging (not failing on) errors.
     fn execute(&mut self, ctx: &mut ServiceContext<'_>, w: &[u32; 8]) {
-        if matches!(w[0] as u8, 0 | 2 | 3 | 4)
-            && let Err(e) = self.pica.sync(ctx.mem)
-        {
+        let synced = match w[0] as u8 {
+            0 | 4 => self.pica.sync(ctx.mem),
+            // A display transfer reads its input and writes its output, at most four bytes
+            // a pixel.
+            3 => {
+                let bytes = |dim: u32| (dim & 0xFFFF) as usize * (dim >> 16) as usize * 4;
+                self.pica
+                    .sync_ranges(ctx.mem, &[(w[1], bytes(w[3])), (w[2], bytes(w[4]))])
+            }
+            2 => self.pica.sync_fills(ctx.mem, &[(w[1], w[3]), (w[4], w[6])]),
+            _ => Ok(()),
+        };
+        if let Err(e) = synced {
             ctx.log(Self::NAME, format!("render target write-back failed: {e}"));
         }
         if kitsune_gpu::debug_env!("KITSUNE_GX_TRACE").is_some() {
