@@ -94,8 +94,15 @@ impl ErrorKind {
 }
 
 /// An error with a kind, a human-readable message and optional context.
+///
+/// The contents live behind one pointer: a `Result` carrying this error then costs a word, which
+/// matters on paths that return one millions of times a second and almost never fail (every
+/// guest memory access, every interpreted instruction).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KitsuneError {
+pub struct KitsuneError(Box<Details>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Details {
     kind: ErrorKind,
     message: String,
     context: Vec<(String, String)>,
@@ -107,45 +114,45 @@ pub type Result<T> = std::result::Result<T, KitsuneError>;
 impl KitsuneError {
     /// Creates an error of `kind` with a human-readable `message`.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self {
+        Self(Box::new(Details {
             kind,
             message: message.into(),
             context: Vec::new(),
-        }
+        }))
     }
 
     /// Attaches a key/value context entry (for example `service = "fs:"`).
     #[must_use]
     pub fn with_context(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.context.push((key.into(), value.into()));
+        self.0.context.push((key.into(), value.into()));
         self
     }
 
     /// The error category.
     pub fn kind(&self) -> ErrorKind {
-        self.kind
+        self.0.kind
     }
 
     /// The stable machine-readable code.
     pub fn code(&self) -> &'static str {
-        self.kind.code()
+        self.0.kind.code()
     }
 
     /// The human-readable message.
     pub fn message(&self) -> &str {
-        &self.message
+        &self.0.message
     }
 
     /// Context entries in insertion order.
     pub fn context(&self) -> &[(String, String)] {
-        &self.context
+        &self.0.context
     }
 }
 
 impl fmt::Display for KitsuneError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[{}] {}", self.code(), self.message)?;
-        for (k, v) in &self.context {
+        write!(f, "[{}] {}", self.code(), self.0.message)?;
+        for (k, v) in &self.0.context {
             write!(f, " ({k}={v})")?;
         }
         Ok(())

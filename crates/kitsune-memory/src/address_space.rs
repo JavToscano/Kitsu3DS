@@ -79,7 +79,15 @@ pub struct AddressSpace {
     current_pc: u32,
     current_lr: u32,
     current_sp: u32,
+    /// While set, every guest write first records the bytes it replaces (address, old value),
+    /// so a caller can tell whether a stretch of execution left memory as it found it.
+    journal: Option<Vec<(u32, u8)>>,
+    /// Whether guest writes have anything to report: a watched address or the journal.
+    observing: bool,
 }
+
+/// Most bytes the write journal holds; past it the journal reports memory as changed.
+const JOURNAL_LIMIT: usize = 1 << 16;
 
 /// A write that touched a watched address (a debugging aid).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +144,8 @@ impl AddressSpace {
             watch_log: Vec::new(),
             code_epoch: 0,
             read_watched: Vec::new(),
+            journal: None,
+            observing: false,
             read_log: std::cell::RefCell::new(Vec::new()),
             current_pc: 0,
             current_lr: 0,
@@ -186,6 +196,50 @@ impl AddressSpace {
     /// [`take_watch_hits`](Self::take_watch_hits)).
     pub fn watch(&mut self, address: u32) {
         self.watched.push(address);
+        self.observing = true;
+    }
+
+    /// Starts (or restarts) the write journal: from now on every guest write records the bytes
+    /// it replaces, until [`end_journal`](Self::end_journal).
+    pub fn begin_journal(&mut self) {
+        let mut journal = self.journal.take().unwrap_or_default();
+        journal.clear();
+        self.journal = Some(journal);
+        self.observing = true;
+    }
+
+    /// Stops the write journal.
+    pub fn end_journal(&mut self) {
+        self.journal = None;
+        self.observing = !self.watched.is_empty();
+    }
+
+    /// Whether every byte written since [`begin_journal`](Self::begin_journal) holds the value it
+    /// had then. `false` when the journal is off or overflowed.
+    pub fn journal_restored(&mut self) -> bool {
+        let Some(mut journal) = self.journal.take() else {
+            return false;
+        };
+        // The first entry of an address is its value when the journal started; the sort is
+        // stable, so that entry stays first among its equals.
+        let mut sorted = journal.clone();
+        sorted.sort_by_key(|&(address, _)| address);
+        let mut restored = journal.len() < JOURNAL_LIMIT;
+        let mut last = None;
+        for &(address, old) in &sorted {
+            if !restored {
+                break;
+            }
+            if last != Some(address) {
+                last = Some(address);
+                restored = self.pages[(address / PAGE_SIZE) as usize]
+                    .as_ref()
+                    .is_some_and(|p| p.data[(address % PAGE_SIZE) as usize] == old);
+            }
+        }
+        journal.truncate(JOURNAL_LIMIT);
+        self.journal = Some(journal);
+        restored
     }
 
     /// Logs every guest read that covers `address` (debugging aid); the hits come out through
@@ -211,7 +265,20 @@ impl AddressSpace {
         hits
     }
 
+    #[cold]
+    #[inline(never)]
     fn note_write(&mut self, address: u32, bytes: &[u8]) {
+        if let Some(mut journal) = self.journal.take() {
+            if journal.len() < JOURNAL_LIMIT {
+                for i in 0..bytes.len() as u32 {
+                    let a = address.wrapping_add(i);
+                    if let Some(p) = &self.pages[(a / PAGE_SIZE) as usize] {
+                        journal.push((a, p.data[(a % PAGE_SIZE) as usize]));
+                    }
+                }
+            }
+            self.journal = Some(journal);
+        }
         let end = address.wrapping_add(bytes.len() as u32);
         for &w in &self.watched {
             if w >= address && w < end {
@@ -483,7 +550,7 @@ impl AddressSpace {
         {
             self.code_epoch += 1;
         }
-        if !self.watched.is_empty() {
+        if self.observing {
             self.note_write(address, &value);
         }
         let off = (address % PAGE_SIZE) as usize;
@@ -510,6 +577,10 @@ impl Memory for AddressSpace {
         Some(self.code_epoch)
     }
     #[inline]
+    fn wants_cpu_state(&self) -> bool {
+        !self.watched.is_empty() || !self.read_watched.is_empty()
+    }
+    #[inline]
     fn note_cpu_state(&mut self, pc: u32, lr: u32, sp: u32) {
         if !self.watched.is_empty() || !self.read_watched.is_empty() {
             self.current_pc = pc;
@@ -525,7 +596,7 @@ impl Memory for AddressSpace {
     fn read_u16(&self, a: u32) -> Result<u16> {
         Ok(u16::from_le_bytes(self.read_n(a, Perm::R, "read")?))
     }
-    #[inline]
+    #[inline(always)]
     fn read_u32(&self, a: u32) -> Result<u32> {
         Ok(u32::from_le_bytes(self.read_n(a, Perm::R, "read")?))
     }
@@ -537,7 +608,7 @@ impl Memory for AddressSpace {
     fn write_u16(&mut self, a: u32, v: u16) -> Result<()> {
         self.write_n(a, v.to_le_bytes())
     }
-    #[inline]
+    #[inline(always)]
     fn write_u32(&mut self, a: u32, v: u32) -> Result<()> {
         self.write_n(a, v.to_le_bytes())
     }
@@ -694,6 +765,33 @@ mod tests {
         assert_eq!(m.query(0x3000), (0x2000, 0x2000, Some(Perm::RW)));
         assert_eq!(m.query(0x1000), (0, 0x2000, None));
         assert_eq!(m.query(0x4000).2, None);
+    }
+
+    #[test]
+    fn the_journal_tells_whether_writes_were_undone() {
+        let mut m = AddressSpace::new();
+        m.map_zeroed(0x1000, 0x2000, Perm::RW).unwrap();
+        m.write_u32(0x1FFE, 0x1122_3344).unwrap();
+        assert!(!m.journal_restored(), "no journal, no claim");
+        m.begin_journal();
+        assert!(m.journal_restored(), "nothing written yet");
+        m.write_u32(0x1FFE, 5).unwrap(); // spans two pages
+        m.write_u8(0x1800, 9).unwrap();
+        assert!(!m.journal_restored());
+        m.write_u8(0x1800, 0).unwrap();
+        assert!(!m.journal_restored(), "the word still differs");
+        m.write_u16(0x1FFE, 0x3344).unwrap();
+        m.write_u16(0x2000, 0x1122).unwrap();
+        assert!(
+            m.journal_restored(),
+            "every byte is back to its first value"
+        );
+        // Restarting forgets earlier writes; ending it stops the bookkeeping.
+        m.write_u8(0x1800, 1).unwrap();
+        m.begin_journal();
+        assert!(m.journal_restored());
+        m.end_journal();
+        assert!(!m.journal_restored());
     }
 
     #[test]

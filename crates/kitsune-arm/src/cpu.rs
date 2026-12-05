@@ -134,6 +134,47 @@ fn thumb_slot(key: u64) -> usize {
     ((key ^ (key >> 13) ^ (key >> 29)) as usize) & (DECODE_CACHE - 1)
 }
 
+/// For each condition (in encoding order), the set of flag combinations `n << 3 | z << 2 | c << 1
+/// | v` that satisfy it, as a bit mask.
+const CONDITION_ROWS: [u16; 15] = {
+    let mut rows = [0u16; 15];
+    let mut flags = 0;
+    while flags < 16 {
+        let (n, z, c, v) = (
+            flags & 8 != 0,
+            flags & 4 != 0,
+            flags & 2 != 0,
+            flags & 1 != 0,
+        );
+        let pass = [
+            z,
+            !z,
+            c,
+            !c,
+            n,
+            !n,
+            v,
+            !v,
+            c && !z,
+            !c || z,
+            n == v,
+            n != v,
+            !z && n == v,
+            z || n != v,
+            true,
+        ];
+        let mut k = 0;
+        while k < 15 {
+            if pass[k] {
+                rows[k] |= 1 << flags;
+            }
+            k += 1;
+        }
+        flags += 1;
+    }
+    rows
+};
+
 thread_local! {
     /// Used by [`Cpu::step`], for callers that do not keep a [`DecodeCache`] of their own.
     static SHARED: std::cell::RefCell<DecodeCache> = std::cell::RefCell::new(DecodeCache::default());
@@ -147,24 +188,14 @@ impl Cpu {
         cpu
     }
 
+    #[inline(always)]
     fn passes(&self, cond: Condition) -> bool {
-        match cond {
-            Condition::Eq => self.z,
-            Condition::Ne => !self.z,
-            Condition::Cs => self.c,
-            Condition::Cc => !self.c,
-            Condition::Mi => self.n,
-            Condition::Pl => !self.n,
-            Condition::Vs => self.v,
-            Condition::Vc => !self.v,
-            Condition::Hi => self.c && !self.z,
-            Condition::Ls => !self.c || self.z,
-            Condition::Ge => self.n == self.v,
-            Condition::Lt => self.n != self.v,
-            Condition::Gt => !self.z && self.n == self.v,
-            Condition::Le => self.z || self.n != self.v,
-            Condition::Al => true,
-        }
+        // One table lookup instead of a branch per condition: bit `nzcv` of the condition's row.
+        let nzcv = (u32::from(self.n) << 3)
+            | (u32::from(self.z) << 2)
+            | (u32::from(self.c) << 1)
+            | u32::from(self.v);
+        (CONDITION_ROWS[cond as usize] >> nzcv) & 1 != 0
     }
 
     /// Reads a register as an instruction operand: r15 reads as the instruction address plus
@@ -277,11 +308,61 @@ impl Cpu {
         limit: u64,
     ) -> (u64, Result<Option<u32>>) {
         let mut done = 0;
+        // With no debugging aid active and a memory that can tell when code changes, most
+        // instructions come straight from the by-address cache: the loop below does only that,
+        // and leaves everything else to `step_with`.
+        let plain =
+            cache.trace_pcs.is_empty() && cache.coverage.is_none() && !mem.wants_cpu_state();
+        while plain && done < limit {
+            let pc = self.regs[15];
+            let hit = match cache.by_pc[((pc >> 1) as usize) & (PC_CACHE - 1)] {
+                Some((tag, d, size))
+                    if tag == (pc | u32::from(self.thumb))
+                        && mem.code_epoch() == Some(cache.epoch) =>
+                {
+                    // In ARM state the next address does not have to wait for the cache entry.
+                    if self.thumb {
+                        self.execute(mem, pc, d, size)
+                    } else {
+                        self.execute(mem, pc, d, 4)
+                    }
+                }
+                _ => self.step_with(mem, cache),
+            };
+            match hit {
+                Ok(StepEvent::Executed) => done += 1,
+                Ok(StepEvent::Svc(n)) => return (done + 1, Ok(Some(n))),
+                Err(e) => return (done, Err(e)),
+            }
+        }
         while done < limit {
             match self.step_with(mem, cache) {
                 Ok(StepEvent::Executed) => done += 1,
                 Ok(StepEvent::Svc(n)) => return (done + 1, Ok(Some(n))),
                 Err(e) => return (done, Err(e)),
+            }
+        }
+        (done, Ok(None))
+    }
+
+    /// Like [`Cpu::run_steps`], also stopping as soon as the next instruction is the one at
+    /// `target` (after at least one instruction). The caller tells the two apart by the PC.
+    pub fn run_until_pc<M: Memory + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        cache: &mut DecodeCache,
+        limit: u64,
+        target: u32,
+    ) -> (u64, Result<Option<u32>>) {
+        let mut done = 0;
+        while done < limit {
+            match self.step_with(mem, cache) {
+                Ok(StepEvent::Executed) => done += 1,
+                Ok(StepEvent::Svc(n)) => return (done + 1, Ok(Some(n))),
+                Err(e) => return (done, Err(e)),
+            }
+            if self.regs[15] == target {
+                break;
             }
         }
         (done, Ok(None))
@@ -388,7 +469,61 @@ impl Cpu {
                 rd,
                 operand2,
             } => {
-                self.exec_dp(&mut next_pc, op, set_flags, rn, rd, operand2)?;
+                // The common shapes (no PC involved, immediate or plainly shifted register) are
+                // done here; the rest takes the general route.
+                let fast = match operand2 {
+                    Operand2::Imm { imm8, rotate } if rd != 15 && rn != 15 => {
+                        let v = u32::from(imm8).rotate_right(u32::from(rotate) * 2);
+                        Some((v, if rotate == 0 { self.c } else { v >> 31 == 1 }))
+                    }
+                    Operand2::RegImm { rm, shift, amount } if rd != 15 && rn != 15 && rm != 15 => {
+                        let v = self.regs[usize::from(rm)];
+                        Some(if amount == 0 && shift == Shift::Lsl {
+                            (v, self.c)
+                        } else {
+                            self.shift_imm(shift, v, u32::from(amount))
+                        })
+                    }
+                    _ => None,
+                };
+                match fast {
+                    Some((b, shifter_carry)) => {
+                        let a = self.regs[usize::from(rn)];
+                        let c = self.c;
+                        let (x, y, carry_in) = match op {
+                            DpOp::Add | DpOp::Cmn => (a, b, false),
+                            DpOp::Adc => (a, b, c),
+                            DpOp::Sub | DpOp::Cmp => (a, !b, true),
+                            DpOp::Sbc => (a, !b, c),
+                            DpOp::Rsb => (b, !a, true),
+                            DpOp::Rsc => (b, !a, c),
+                            _ => (0, 0, false),
+                        };
+                        let (sum, carry, overflow) = add_with_carry(x, y, carry_in);
+                        let (result, arithmetic) = match op {
+                            DpOp::And | DpOp::Tst => (a & b, false),
+                            DpOp::Eor | DpOp::Teq => (a ^ b, false),
+                            DpOp::Orr => (a | b, false),
+                            DpOp::Bic => (a & !b, false),
+                            DpOp::Mov => (b, false),
+                            DpOp::Mvn => (!b, false),
+                            _ => (sum, true),
+                        };
+                        if set_flags {
+                            self.set_nz(result);
+                            if arithmetic {
+                                self.c = carry;
+                                self.v = overflow;
+                            } else {
+                                self.c = shifter_carry;
+                            }
+                        }
+                        if !op.is_test() {
+                            self.regs[usize::from(rd)] = result;
+                        }
+                    }
+                    None => self.exec_dp(&mut next_pc, op, set_flags, rn, rd, operand2)?,
+                }
             }
             Inst::Mul {
                 accumulate,
@@ -445,6 +580,34 @@ impl Cpu {
                     return Err(unsupported("PC used with CLZ", pc));
                 }
                 self.regs[usize::from(rd)] = self.regs[usize::from(rm)].leading_zeros();
+            }
+            Inst::LoadStore {
+                load,
+                kind,
+                pre,
+                up,
+                writeback,
+                unprivileged: _,
+                rn,
+                rd,
+                offset: MemOffset::Imm(imm),
+            } if kind == MemKind::Word && rn != 15 && rd != 15 && !(writeback && rn == rd) => {
+                // Word access at a constant offset from a register: the bulk of all transfers.
+                let base = self.regs[usize::from(rn)];
+                let moved = if up {
+                    base.wrapping_add(u32::from(imm))
+                } else {
+                    base.wrapping_sub(u32::from(imm))
+                };
+                let addr = if pre { moved } else { base };
+                if load {
+                    self.regs[usize::from(rd)] = mem.read_u32(addr)?;
+                } else {
+                    mem.write_u32(addr, self.regs[usize::from(rd)])?;
+                }
+                if writeback {
+                    self.regs[usize::from(rn)] = moved;
+                }
             }
             Inst::LoadStore {
                 load,
@@ -705,14 +868,21 @@ impl Cpu {
             (false, true) => (base.wrapping_sub(n), base.wrapping_sub(n)),
         };
         let mut addr = start;
+        // Registers go lowest first to ascending addresses.
+        let mut left = regs;
         if load {
+            // Read everything first so a faulting access changes no register.
             let mut values = [0u32; 16];
-            for r in (0..16).filter(|r| regs & (1 << r) != 0) {
-                values[r] = mem.read_u32(addr)?;
+            while left != 0 {
+                values[left.trailing_zeros() as usize] = mem.read_u32(addr)?;
                 addr = addr.wrapping_add(4);
+                left &= left - 1;
             }
-            for r in (0..15).filter(|r| regs & (1 << r) != 0) {
+            let mut left = regs & 0x7FFF;
+            while left != 0 {
+                let r = left.trailing_zeros() as usize;
                 self.regs[r] = values[r];
+                left &= left - 1;
             }
             if writeback && regs & (1 << rn) == 0 {
                 self.regs[usize::from(rn)] = new_base;
@@ -721,9 +891,10 @@ impl Cpu {
                 self.branch(next_pc, values[15], true);
             }
         } else {
-            for r in (0..16).filter(|r| regs & (1 << r) != 0) {
-                mem.write_u32(addr, self.regs[r])?;
+            while left != 0 {
+                mem.write_u32(addr, self.regs[left.trailing_zeros() as usize])?;
                 addr = addr.wrapping_add(4);
+                left &= left - 1;
             }
             if writeback {
                 self.regs[usize::from(rn)] = new_base;

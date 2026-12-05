@@ -46,6 +46,11 @@ pub trait Memory {
     /// read/write watch hit can be attributed to it without single-stepping. Implementations that
     /// do not support watching may ignore it.
     fn note_cpu_state(&mut self, _pc: u32, _lr: u32, _sp: u32) {}
+    /// Whether [`note_cpu_state`](Self::note_cpu_state) has any use right now. An interpreter may
+    /// skip the calls while this is false; it must ask again whenever it is re-entered.
+    fn wants_cpu_state(&self) -> bool {
+        false
+    }
     /// Fetches a Thumb instruction halfword. Implementations with permissions require execute access.
     fn fetch_u16(&self, address: u32) -> Result<u16> {
         self.read_u16(address)

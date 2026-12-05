@@ -703,3 +703,21 @@ fn parallel_helper_is_exact_over_all_lane_values() {
         }
     }
 }
+
+#[test]
+fn run_until_pc_stops_when_the_next_instruction_is_the_target() {
+    let mut mem = FlatMemory::new(0x1000);
+    // loop: add r0, r0, #1; add r1, r1, #2; b loop
+    mem.load_words(0x400, &[0xE280_0001, 0xE281_1002, 0xEAFF_FFFC])
+        .unwrap();
+    let mut cpu = Cpu::new(0x400);
+    let mut cache = crate::DecodeCache::default();
+    // Already at the target: it still runs once round the loop before stopping there.
+    let (done, outcome) = cpu.run_until_pc(&mut mem, &mut cache, 100, 0x400);
+    assert_eq!((done, outcome.unwrap()), (3, None));
+    assert_eq!((cpu.regs[15], cpu.regs[0], cpu.regs[1]), (0x400, 1, 2));
+    // The limit wins when the target is further away.
+    let (done, outcome) = cpu.run_until_pc(&mut mem, &mut cache, 2, 0x400);
+    assert_eq!((done, outcome.unwrap()), (2, None));
+    assert_eq!(cpu.regs[15], 0x408);
+}

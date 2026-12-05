@@ -209,6 +209,14 @@ pub struct Kernel {
     pub(crate) stamp: u64,
     pub(crate) tls_slots: u32,
     pub(crate) next_session: u32,
+    /// Skip over stretches in which a thread provably repeats itself (a polling loop that finds
+    /// nothing): virtual time advances as if they had run. On by default; the result is the same
+    /// either way, only the host time differs.
+    pub skip_spins: bool,
+    /// Per thread id, how its recent turns went (see [`sched`]); not part of the saved state.
+    pub(crate) spins: HashMap<u32, sched::Spin>,
+    /// Instructions counted without being executed (diagnostic).
+    pub(crate) skipped: u64,
 }
 
 const MAX_EVENTS: usize = 20_000_000;
@@ -226,6 +234,12 @@ impl Kernel {
             .as_mut()
             .and_then(|c| c.coverage.take())
             .unwrap_or_default()
+    }
+
+    /// Instructions that were counted without being executed because a thread was repeating
+    /// itself (see [`Kernel::skip_spins`]).
+    pub fn skipped(&self) -> u64 {
+        self.skipped
     }
 
     /// Virtual time elapsed, in ticks.
@@ -257,6 +271,9 @@ impl Kernel {
             stamp: 0,
             tls_slots: 0,
             next_session: 0,
+            skip_spins: true,
+            spins: HashMap::new(),
+            skipped: 0,
         }
     }
 

@@ -19,6 +19,49 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (vídeo de apertura a tiempo real: CPU)
+
+El vídeo de apertura va ya al 100 % en `play` (antes al 50 %), medido 17 s desde un snapshot a
+mitad del vídeo. Título, Villa Raíz y la salida del camión siguen al 100 %. Dos cambios:
+
+- **Saltar los bucles que se repiten** (`crates/kitsune-kernel/src/sched.rs`, `run_probing`). El
+  diagnóstico anterior ("el juego decodifica por software y satura la CPU") era incompleto: el
+  vídeo sale a 30 cuadros por segundo de tiempo emulado, pero un hilo del reproductor, de la
+  prioridad más baja, consume todo el tiempo sobrante (el 70 % de las instrucciones) dando vueltas
+  a un bucle de sondeo de unas 650 instrucciones: toma un mutex, mira una cola, lo suelta y
+  repite, sin ninguna llamada al sistema. Cuando un hilo lleva dos turnos enteros sin llamadas al
+  sistema, el planificador sigue su siguiente turno paso a paso con un diario de escrituras; si la
+  CPU vuelve exactamente al estado de partida (todos los registros, banderas, VFP y monitor
+  exclusivo) y cada byte escrito ha recuperado su valor, las mismas instrucciones se repetirían
+  hasta que cambie algo de fuera, y dentro de un turno nada de fuera cambia. Las repeticiones
+  enteras se cuentan como tiempo virtual sin ejecutarse y el resto del turno se ejecuta normal:
+  el estado final es el mismo byte a byte. Si la sonda falla se reintenta cada vez más tarde
+  (hasta cada 64 turnos). Se desactiva con `Kernel::skip_spins = false` y cuando hay trazas,
+  cobertura o direcciones vigiladas. No sé si en la consola ese hilo gira igual; el salto no
+  depende de ello porque no cambia el resultado.
+- **Intérprete de ARM más rápido** (`crates/kitsune-arm/src/cpu.rs`): bucle directo sobre la
+  caché por dirección cuando no hay ayudas de depuración; condición por tabla en vez de por
+  saltos; caminos cortos para el procesamiento de datos con inmediato o registro desplazado y
+  para cargas y guardados de palabra con desplazamiento constante; LDM/STM recorriendo solo los
+  bits puestos; lecturas y escrituras de 32 bits integradas; `KitsuneError` pasa a ser un puntero
+  (su contenido va en el montón), lo que abarata cada `Result` del camino caliente.
+
+Medido en esta máquina, mil millones de instrucciones desde el snapshot a mitad del vídeo (mínimo
+de tres corridas de `boot`, que incluye GPU y servicios):
+
+| Versión | Tiempo | Instrucciones contadas por segundo |
+| --- | --- | --- |
+| Antes | 7,7 s | 130 M |
+| Solo intérprete | 4,5 s | 223 M |
+| Con el salto de bucles | 1,74 s | 575 M (ejecutadas: menos de la mitad) |
+
+En `play`, solo con el intérprete el vídeo quedaba al 81-83 %; con el salto, al 100 %.
+
+Comprobado: los hashes de estado de cuatro escenas son idénticos a los de antes de tocar nada;
+pruebas nuevas del salto (un bucle que se repite, uno que cuenta y uno que deja la memoria
+distinta, con y sin salto), del diario de escrituras y de `run_until_pc`. No se ha escuchado el
+audio del vídeo.
+
 ## Actualización 2026-12-04 (vídeo de apertura: `y2r:u` y modo inmediato)
 
 Dejando correr la intro sin pulsar nada, el juego reproduce su vídeo de apertura y llega solo a
@@ -41,7 +84,7 @@ la pantalla de título (antes terminaba con `svcBreak` al pedir `y2r:u`). Dos pi
 El juego usa 400x240, YUV 4:2:0, coeficientes ITU-R BT.601 con escalado, salida RGB32 en bloques
 de 8x8 hacia una textura de 512 de ancho.
 
-**Límite conocido: velocidad.** Durante el vídeo `play` va a un 50 % del tiempo real (medido 17 s
+**Límite de velocidad (resuelto, ver la actualización de arriba).** Durante el vídeo `play` va a un 50 % del tiempo real (medido 17 s
 desde un snapshot a mitad del vídeo), y el sonido se ralentiza con él. El perfil muestra que el
 tiempo se va en el intérprete de ARM (el juego decodifica el vídeo por software), no en `y2r:u`
 ni en la GPU: mejorarlo pide un núcleo de CPU más rápido. Fuera del vídeo las escenas medidas

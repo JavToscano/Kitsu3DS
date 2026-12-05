@@ -1002,3 +1002,65 @@ fn a_memory_block_can_be_created_over_the_process_own_memory() {
         assert_eq!(cpu.regs[0], ResultCode::INVALID_ADDRESS.0, "{regs:x?}");
     }
 }
+
+/// Runs `words` for `steps` instructions with and without skipping repetitions; returns both
+/// kernels and memories.
+fn with_and_without_skipping(words: &[u32], steps: u64) -> [(Kernel, AddressSpace); 2] {
+    [true, false].map(|skip| {
+        let (mut k, mut mem) = boot(words);
+        k.skip_spins = skip;
+        k.quantum = 10_000;
+        assert_eq!(k.run(&mut mem, steps).unwrap(), RunOutcome::StepLimit);
+        (k, mem)
+    })
+}
+
+#[test]
+fn a_loop_that_repeats_itself_is_skipped_and_ends_in_the_same_state() {
+    // A polling loop: it bumps a word, puts it back and starts over.
+    let words = [
+        0xE3A0_4602, // mov r4, #0x200000
+        0xE594_1000, // loop: ldr r1, [r4]
+        0xE281_1001, // add r1, r1, #1
+        0xE584_1000, // str r1, [r4]
+        0xE241_1001, // sub r1, r1, #1
+        0xE584_1000, // str r1, [r4]
+        0xEAFF_FFF9, // b loop
+    ];
+    // Not a multiple of the loop length, so the run ends in the middle of an iteration.
+    let [(fast, fast_mem), (slow, slow_mem)] = with_and_without_skipping(&words, 500_003);
+    assert_eq!(slow.skipped(), 0);
+    assert!(fast.skipped() > 400_000, "skipped {}", fast.skipped());
+    assert_eq!(fast.threads[0].cpu, slow.threads[0].cpu);
+    assert_eq!(fast.ticks(), slow.ticks());
+    assert_eq!(
+        fast_mem.read_bytes(DATA, 0x1000).unwrap(),
+        slow_mem.read_bytes(DATA, 0x1000).unwrap()
+    );
+    // The loop was caught mid-iteration: the word is either bumped or back, and both runs agree.
+    let word = fast_mem.read_u32(DATA).unwrap();
+    assert!(word <= 1);
+    assert_eq!(word, slow_mem.read_u32(DATA).unwrap());
+    // A write that the loop does not undo must not be skipped over: the count keeps growing.
+    let counting = [
+        0xE285_5001, // loop: add r5, r5, #1
+        0xEAFF_FFFD, // b loop
+    ];
+    let [(fast, _), (slow, _)] = with_and_without_skipping(&counting, 500_003);
+    assert_eq!(fast.skipped(), 0);
+    assert_eq!(reg(&fast, 5), 250_002);
+    assert_eq!(fast.threads[0].cpu, slow.threads[0].cpu);
+    // Nor a loop that leaves memory different each time round.
+    let storing = [
+        0xE3A0_4602, // mov r4, #0x200000
+        0xE594_1000, // loop: ldr r1, [r4]
+        0xE281_1001, // add r1, r1, #1
+        0xE584_1000, // str r1, [r4]
+        0xE3A0_1000, // mov r1, #0
+        0xEAFF_FFFA, // b loop
+    ];
+    let [(fast, fast_mem), (_, slow_mem)] = with_and_without_skipping(&storing, 500_003);
+    assert_eq!(fast.skipped(), 0);
+    assert_eq!(fast_mem.read_u32(DATA).unwrap(), 100_000);
+    assert_eq!(slow_mem.read_u32(DATA).unwrap(), 100_000);
+}

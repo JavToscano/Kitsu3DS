@@ -93,6 +93,88 @@ pub(crate) fn ns_to_ticks(ns: u64) -> u64 {
     u64::try_from(u128::from(ns) * TICKS_PER_SECOND / 1_000_000_000).unwrap_or(u64::MAX)
 }
 
+/// How a thread's recent turns went, to decide when looking for a repeating stretch is worth it.
+#[derive(Debug, Default)]
+pub(crate) struct Spin {
+    /// Turns in a row that used everything they were given without a supervisor call.
+    streak: u32,
+    /// Turns to let pass before the next probe, and the wait after the next failed one.
+    wait: u32,
+    backoff: u32,
+}
+
+impl Spin {
+    /// Whether to probe this turn: only threads that have been running flat out, and less and
+    /// less often while probes keep failing.
+    fn due(&mut self) -> bool {
+        if self.streak < 2 {
+            return false;
+        }
+        if self.wait > 0 {
+            self.wait -= 1;
+            return false;
+        }
+        true
+    }
+
+    fn probed(&mut self, found: bool) {
+        self.backoff = if found {
+            0
+        } else {
+            (self.backoff * 2).clamp(1, 64)
+        };
+        self.wait = self.backoff;
+    }
+
+    fn ran(&mut self, full: bool) {
+        self.streak = if full { self.streak + 1 } else { 0 };
+    }
+}
+
+/// Instructions a probe follows before giving up on finding a repetition.
+const SPIN_PROBE: u64 = 8192;
+
+/// Runs `chunk` instructions like [`Cpu::run_steps`], looking for a repetition first: if the CPU
+/// returns to the exact state it started in, with every byte it wrote back to its old value, the
+/// same instructions would repeat until something outside the thread changes, and nothing
+/// outside changes within a chunk. Whole repetitions are then counted without being executed,
+/// which leaves the CPU and memory exactly as executing them would. Also returns how many
+/// instructions were counted that way, if a repetition was found.
+fn run_probing(
+    cpu: &mut Cpu,
+    mem: &mut AddressSpace,
+    cache: &mut kitsune_arm::DecodeCache,
+    chunk: u64,
+) -> (u64, Result<Option<u32>>, Option<u64>) {
+    use kitsune_memory::Memory;
+    let anchor = cpu.clone();
+    let epoch = mem.code_epoch();
+    mem.begin_journal();
+    let budget = chunk.min(SPIN_PROBE);
+    let mut done = 0;
+    let mut skipped = None;
+    while done < budget {
+        let (n, outcome) = cpu.run_until_pc(mem, cache, budget - done, anchor.regs[15]);
+        done += n;
+        if !matches!(outcome, Ok(None)) {
+            mem.end_journal();
+            return (done, outcome, None);
+        }
+        if *cpu == anchor && mem.code_epoch() == epoch && mem.journal_restored() {
+            let repeats = (chunk - done) / done * done;
+            done += repeats;
+            skipped = Some(repeats);
+            break;
+        }
+    }
+    mem.end_journal();
+    if done < chunk {
+        let (n, outcome) = cpu.run_steps(mem, cache, chunk - done);
+        return (done + n, outcome, skipped);
+    }
+    (done, Ok(None), skipped)
+}
+
 impl Kernel {
     fn allocate_tls(&mut self, mem: &mut AddressSpace) -> Result<u32> {
         let slot = self.tls_slots;
@@ -492,7 +574,22 @@ impl Kernel {
                     Vec::new()
                 };
                 let chunk = quantum.min(max_steps - steps);
-                let (done, outcome) = cpu.run_steps(mem, &mut dcache, chunk);
+                let id = self.threads[t].id;
+                let probe = self.skip_spins
+                    && dcache.trace_pcs.is_empty()
+                    && dcache.coverage.is_none()
+                    && !mem.is_watching()
+                    && self.spins.entry(id).or_default().due();
+                let (done, outcome) = if probe {
+                    let (done, outcome, skipped) = run_probing(&mut cpu, mem, &mut dcache, chunk);
+                    self.spins.entry(id).or_default().probed(skipped.is_some());
+                    self.skipped += skipped.unwrap_or(0);
+                    (done, outcome)
+                } else {
+                    cpu.run_steps(mem, &mut dcache, chunk)
+                };
+                let full = done == chunk && matches!(outcome, Ok(None));
+                self.spins.entry(id).or_default().ran(full);
                 steps += done;
                 self.ticks += done;
                 quantum = quantum.saturating_sub(done);
