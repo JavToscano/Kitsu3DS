@@ -40,7 +40,7 @@ la decisión se toma una vez por lote y los bucles interiores son aritmética fi
   de tamaño fijo.
 
 `bench_fragments`, ns por fragmento (un hilo, máquina con otras cargas): modulación con filtro
-lineal 16-18 -> 12; sin textura 14 -> 11; cuatro etapas con mezcla 32 -> 16.
+lineal 16-18 -> 12-14; sin textura 13-14 -> 10-11; cuatro etapas con mezcla 30-33 -> 16.
 
 `boot`, ms por fotograma (mínimo de 4 medidas alternadas de 240 fotogramas, sin contar la carga;
 16,7 ms es tiempo real):
