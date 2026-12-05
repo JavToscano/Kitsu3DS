@@ -217,7 +217,7 @@ private fun ContinueCard(state: AppState, port: Port) {
 @Composable
 fun PortCard(port: Port, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Card(modifier.pressable(RoundedCornerShape(20.dp), onClick = onClick)) {
-        Cover(port, Modifier.fillMaxWidth().height(128.dp))
+        Cover(port, if (port.hasCover) Modifier.fillMaxWidth().aspectRatio(port.coverAspect) else Modifier.fillMaxWidth().height(128.dp))
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Label(port.title, weight = FontWeight.SemiBold, maxLines = 2)
             PortPill(port)
@@ -386,7 +386,7 @@ fun DetailScreen(state: AppState, port: Port) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                Cover(port, Modifier.size(120.dp), RoundedCornerShape(20.dp), 28.sp)
+                Cover(port, Modifier.width(120.dp).aspectRatio(port.coverAspect), RoundedCornerShape(20.dp), 28.sp)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Label(port.title, size = 20.sp, weight = FontWeight.ExtraBold, maxLines = 3)
                     Label(listOfNotNull(port.publisher, port.region, "2 pantallas").joinToString(" · "), size = 12.sp, color = Ink.Soft)

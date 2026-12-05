@@ -53,6 +53,8 @@ data class Port(
     val hasIcon: Boolean,
     /** The box art was fetched ([coverFile] exists). */
     val hasCover: Boolean,
+    /** Width over height of what the library shows for the game: the box art's, or a square. */
+    val coverAspect: Float,
     val settings: PortSettings,
 ) {
     /** The game's box art, fetched from a public database of covers when the user allows it. */
@@ -151,9 +153,18 @@ class Library(context: Context) {
             romSize = json.optLong("rom_size"),
             hasIcon = json.optBoolean("has_icon"),
             hasCover = File(dir, "cover.jpg").exists(),
+            coverAspect = aspect(File(dir, "cover.jpg")),
             settings = readSettings(dir),
         )
     }.getOrNull()
+
+    /** Width over height of a picture, read from its header; 1 if it is not there. */
+    private fun aspect(picture: File): Float {
+        if (!picture.exists()) return 1f
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(picture.path, bounds)
+        return if (bounds.outWidth > 0 && bounds.outHeight > 0) (bounds.outWidth.toFloat() / bounds.outHeight).coerceIn(0.5f, 2f) else 1f
+    }
 
     private fun readSettings(dir: File): PortSettings = runCatching {
         val json = JSONObject(File(dir, "settings.json").readText())

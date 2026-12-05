@@ -216,12 +216,12 @@ fun UpperScreen(state: AppState) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             if (maxWidth >= maxHeight) {
                 Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-                    Cover(port, Modifier.fillMaxHeight(0.6f).aspectRatio(1f), RoundedCornerShape(20.dp), 40.sp)
+                    Cover(port, Modifier.fillMaxHeight(0.6f).aspectRatio(port.coverAspect), RoundedCornerShape(20.dp), 40.sp)
                     details(Modifier.weight(1f).fillMaxHeight())
                 }
             } else {
                 Column(Modifier.fillMaxSize().systemBarsPadding(), verticalArrangement = Arrangement.spacedBy(24.dp)) {
-                    Cover(port, Modifier.fillMaxWidth(0.6f).aspectRatio(1f), RoundedCornerShape(20.dp), 40.sp)
+                    Cover(port, Modifier.fillMaxWidth(0.6f).aspectRatio(port.coverAspect), RoundedCornerShape(20.dp), 40.sp)
                     details(Modifier.weight(1f).fillMaxWidth())
                 }
             }
@@ -278,7 +278,7 @@ fun LowerScreen(state: AppState, actions: Actions) {
                                 },
                                 selected = chosen,
                             ) {
-                                Cover(port, Modifier.fillMaxWidth().aspectRatio(1f), textSize = 20.sp)
+                                Cover(port, Modifier.fillMaxWidth().aspectRatio(port.coverAspect), textSize = 20.sp)
                                 Label(port.title, Modifier.padding(8.dp), size = 12.sp, weight = FontWeight.SemiBold, maxLines = 1)
                             }
                         }
