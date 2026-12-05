@@ -324,8 +324,11 @@ impl Dsp {
                         } else if voice.looping {
                             voice.restart();
                         } else {
+                            // Nothing left to play: the input reports no current buffer, which
+                            // is how the application learns that a one-shot sound is over.
                             s.playing = false;
                             s.dirty = true;
+                            s.cur_id = 0;
                             voice.stop();
                         }
                     }
@@ -854,6 +857,7 @@ mod tests {
         bed.poll(&mut dsp, 3);
         let st = bed.mem.read_bytes(status, 12).unwrap();
         assert_eq!((st[1], &st[10..12]), (1, &[7, 0][..]), "buffer 7 finished");
+        assert_eq!(&st[8..10], &[0, 0], "and nothing is current any more");
         assert!(!dsp.sources[3].playing);
     }
 

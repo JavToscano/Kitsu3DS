@@ -19,6 +19,29 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (pantalla en blanco al salir del camión)
+
+Síntoma: en una partida nueva desde arranque en frío, al cruzar la puerta del camión la pantalla
+funde a blanco y se queda así; el bucle del juego sigue vivo.
+
+Causa: el guion de la salida reproduce el sonido de la puerta (id `0x1000199`) y espera a que
+termine (`0x44c710` recorre los 11 reproductores de efectos con `0x44e258`). El sonido es un único
+búfer embebido sin bucle de 32874 muestras; al acabarse, el DSP dejaba `current_buffer_id` con el
+id del búfer terminado, y la biblioteca de sonido solo da un sonido de un disparo por terminado
+cuando el búfer actual deja de ser el suyo. El estado antiguo `truck2.state` funcionaba por
+accidente: tenía un búfer viejo en la cola de esa entrada, así que al acabar la puerta el id
+cambiaba.
+
+Arreglo (`dsp.rs`): al agotarse el último búfer de una entrada, además de marcar el cambio y
+`last_buffer_id`, `current_buffer_id` pasa a 0.
+
+Verificado en `boot` (no en hardware): arranque en frío → español → nombre «JAV» por teclado
+táctil → camión → derecha: aparece el exterior y «JAV, ya hemos llegado, cielo.»; igual en el
+camino en inglés. El estado antiguo `truck2.state` sigue saliendo bien, el audio del título es
+idéntico bit a bit al anterior y desde `littleroot.state` la música ahora continúa (antes callaba
+tras 1 s). Pendiente: probar en `play` de forma interactiva y el «pequeño retraso» del sonido que
+se nota en algunas partes.
+
 ## Actualización 2026-12-04 (sonido del título: trémolo en `play` y reloj del DSP)
 
 Queja: el sonido de la pantalla de título falla tras dejar terminar la intro. Lo que se midió:
