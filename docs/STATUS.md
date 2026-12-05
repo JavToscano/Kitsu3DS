@@ -20,6 +20,33 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (Thor: los cambios de búfer ya no esperan a la cola de dibujos)
+
+Mediciones locales en la AYN Thor, dos pasadas más seis lecturas sueltas.
+
+- **Qué se vio** (`simpleperf` con la versión anterior, ~80 %): el hilo de emulación pasaba
+  ~11 % del tiempo dormido y otro ~18 % sombreando vértices él mismo, casi todo dentro de
+  los cambios de búfer de dibujo: cada uno esperaba a que todos los dibujos en cola
+  estuvieran sombreados y entregados a la tarjeta.
+- **Qué cambió.** Enlazar un búfer de color o de profundidad (y quitar el de profundidad) es
+  una orden más en la cola de dibujos y llega a la tarjeta en su turno. El hilo de emulación
+  sigue con el juego mientras los hilos auxiliares sombrean; solo espera a la cola cuando
+  hay que leer una superficie o hacer una transferencia a pantalla.
+- **Comprobado.** En el Mac, a 2x, las mismas 14 escenas: mismo hash del estado de la
+  máquina y mismas imágenes. 266 pruebas.
+- **Velocidad en la Thor**, combate, mismo protocolo (5, 10 y 22 s). La app solo muestra la
+  cifra por debajo del 98 %:
+
+  | Versión | 5 s | 10 s | 22 s |
+  |---|---|---|---|
+  | Antes | 81 / 80 % | 83 / 86 % | 78 / 79 % |
+  | Ahora, pasada 1 | sin cifra (98 % o más) | sin cifra | 96 % |
+  | Ahora, pasada 2 | sin cifra | 94 % | sin cifra |
+
+  Seis lecturas más, cada 3 s, con la cámara del combate moviéndose: 93, 96, 96, 95, 96 y
+  91 %. **Roza la velocidad completa en esta escena, sin llegar siempre.** Otras escenas no
+  se han medido con esta versión. No se ha vuelto a perfilar.
+
 ## Actualización 2026-12-05 (app: sin barras del sistema al jugar)
 
 - Mientras hay un juego en marcha la app oculta la barra de estado y la de navegación en sus

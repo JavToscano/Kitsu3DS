@@ -294,10 +294,25 @@ struct Shaded {
     exact: [bool; 3],
 }
 
-/// A draw whose vertices are being shaded on a worker thread.
-struct Pending {
-    result: mpsc::Receiver<Shaded>,
-    sources: [Source; 3],
+/// What waits its turn to reach the backend, in the order it was issued.
+enum Pending {
+    /// A draw whose vertices are being shaded on a worker thread.
+    Draw {
+        result: mpsc::Receiver<Shaded>,
+        sources: [Source; 3],
+    },
+    /// Draws go to this colour surface from now on, filled with `upload` first if given.
+    Color {
+        addr: u32,
+        width: usize,
+        height: usize,
+        upload: Option<Vec<[u8; 4]>>,
+    },
+    /// The same for the depth surface, or none.
+    Depth {
+        target: Option<(u32, usize, usize)>,
+        upload: Option<Vec<u32>>,
+    },
 }
 
 type Task = Box<dyn FnOnce() + Send>;
@@ -507,18 +522,21 @@ impl Pica {
         raw: &[u8],
         decode: impl FnOnce() -> Vec<[u8; 4]>,
     ) {
-        self.hw_drain(true);
-        let Some(backend) = self.backend.as_mut() else {
+        if self.backend.is_none() {
             return;
-        };
-        let known = (width, height, format.bytes(), hash_bytes(raw));
-        if self.hw.color.get(&addr) == Some(&known) {
-            backend.bind_color(addr, width, height, None);
-        } else {
-            backend.bind_color(addr, width, height, Some(&decode()));
-            self.hw.color.insert(addr, known);
         }
+        let known = (width, height, format.bytes(), hash_bytes(raw));
+        let upload = (self.hw.color.get(&addr) != Some(&known)).then(decode);
+        self.hw.color.insert(addr, known);
+        // After the draws already queued, which go to the surfaces bound before.
+        self.hw.pending.push_back(Pending::Color {
+            addr,
+            width,
+            height,
+            upload,
+        });
         self.hw.color_dirty = false;
+        self.hw_drain(false);
     }
 
     /// The same for the depth and stencil surface.
@@ -530,10 +548,9 @@ impl Pica {
         raw: &[u8],
         decode: impl FnOnce() -> Vec<u32>,
     ) {
-        self.hw_drain(true);
-        let Some(backend) = self.backend.as_mut() else {
+        if self.backend.is_none() {
             return;
-        };
+        }
         self.hw.depth_bound = true;
         let known = (
             width,
@@ -541,12 +558,12 @@ impl Pica {
             raw.len() / (width * height).max(1),
             hash_bytes(raw),
         );
-        if self.hw.depth.get(&addr) == Some(&known) {
-            backend.bind_depth(Some((addr, width, height)), None);
-        } else {
-            backend.bind_depth(Some((addr, width, height)), Some(&decode()));
-            self.hw.depth.insert(addr, known);
-        }
+        let upload = (self.hw.depth.get(&addr) != Some(&known)).then(decode);
+        self.hw.depth.insert(addr, known);
+        self.hw.pending.push_back(Pending::Depth {
+            target: Some((addr, width, height)),
+            upload,
+        });
         self.hw.depth_dirty = false;
     }
 
@@ -750,10 +767,12 @@ impl Pica {
         if !self.hw.depth_bound {
             return;
         }
-        self.hw_drain(true);
         self.hw.depth_bound = false;
-        if let Some(backend) = self.backend.as_mut() {
-            backend.bind_depth(None, None);
+        if self.backend.is_some() {
+            self.hw.pending.push_back(Pending::Depth {
+                target: None,
+                upload: None,
+            });
         }
     }
 
@@ -829,7 +848,7 @@ impl Pica {
             });
         });
         workers.send(false, task);
-        self.hw.pending.push_back(Pending { result, sources });
+        self.hw.pending.push_back(Pending::Draw { result, sources });
         // Hand over what is ready, and do not let the queue grow without bound.
         let wait = self.hw.pending.len() > 512;
         self.hw_drain(wait);
@@ -839,25 +858,45 @@ impl Pica {
     /// otherwise those whose vertices are ready.
     pub(super) fn hw_drain(&mut self, wait: bool) {
         while let Some(front) = self.hw.pending.front() {
-            let shaded = match front.result.try_recv() {
-                Ok(shaded) => Some(shaded),
-                Err(mpsc::TryRecvError::Disconnected) => None,
-                Err(mpsc::TryRecvError::Empty) if !wait => return,
-                Err(mpsc::TryRecvError::Empty) => {
-                    // Not shaded yet. Shade whatever still waits for a thread (this draw or a
-                    // later one) here; only when every task is taken, sleep until this draw's
-                    // worker is done.
-                    if self.hw.workers.as_ref().is_some_and(Workers::help) {
-                        continue;
+            let shaded = match front {
+                Pending::Draw { result, .. } => match result.try_recv() {
+                    Ok(shaded) => Some(shaded),
+                    Err(mpsc::TryRecvError::Disconnected) => None,
+                    Err(mpsc::TryRecvError::Empty) if !wait => return,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        // Not shaded yet. Shade whatever still waits for a thread (this draw
+                        // or a later one) here; only when every task is taken, sleep until
+                        // this draw's worker is done.
+                        if self.hw.workers.as_ref().is_some_and(Workers::help) {
+                            continue;
+                        }
+                        result.recv().ok()
                     }
-                    front.result.recv().ok()
+                },
+                _ => None,
+            };
+            match self.hw.pending.pop_front() {
+                Some(Pending::Draw { sources, .. }) => {
+                    if let Some(shaded) = shaded {
+                        self.hw_submit(&shaded, sources);
+                    }
                 }
-            };
-            let Some(pending) = self.hw.pending.pop_front() else {
-                return;
-            };
-            if let Some(shaded) = shaded {
-                self.hw_submit(&shaded, pending.sources);
+                Some(Pending::Color {
+                    addr,
+                    width,
+                    height,
+                    upload,
+                }) => {
+                    if let Some(backend) = self.backend.as_mut() {
+                        backend.bind_color(addr, width, height, upload.as_deref());
+                    }
+                }
+                Some(Pending::Depth { target, upload }) => {
+                    if let Some(backend) = self.backend.as_mut() {
+                        backend.bind_depth(target, upload.as_deref());
+                    }
+                }
+                None => return,
             }
         }
     }
@@ -958,6 +997,7 @@ impl Pica {
     /// After a display transfer has run in memory: if its source is a backend surface that is in
     /// step with memory, keeps the surface's full-size image for the screen the transfer wrote.
     pub fn transfer_scaled(&mut self, mem: &AddressSpace, t: &DisplayTransfer) {
+        self.hw_drain(true);
         let Some(backend) = self.backend.as_mut() else {
             return;
         };

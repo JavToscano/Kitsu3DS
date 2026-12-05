@@ -118,3 +118,6 @@ Two workspace rules get in the way of a hardware renderer:
 - Read-backs only when memory is needed: on the Mac 14 scenes at 2x give the same machine
   state hash and images as reading back at every flush; on the Thor the same sequence went
   from 54/53/51 % to 81/83/78 % and 80/86/79 % (see `docs/STATUS.md`).
+- Binding a surface queued behind the draws instead of waiting for them: same 14 scenes
+  unchanged on the Mac; on the Thor the battle went from about 80 % to 91-96 %, at times
+  full speed (see `docs/STATUS.md`).

@@ -1019,9 +1019,6 @@ impl Pica {
         self.texture_epoch += 1;
         let flush_start = std::time::Instant::now();
         if self.backend.is_some() {
-            timed(7, || self.hw_drain(true));
-        }
-        if self.backend.is_some() {
             // The surfaces stay on the graphics card; memory gets them when something needs it.
             self.hw_defer();
             PROFILE[8].fetch_add(
