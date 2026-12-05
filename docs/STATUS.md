@@ -19,6 +19,22 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (comparación de imagen con Azahar)
+
+- **Método.** Se cargó la misma partida (el `/main` del archivo de guardado, a partir del byte 51)
+  en Azahar 2127.0.1 (macOS) y en Kitsu3DS, a la misma hora del reloj (noche), y se compararon
+  las capturas de la Ruta 104. Azahar se usa solo como caja negra para comparar imágenes
+  (ADR-013); no se consultó su código.
+- **Resultado.** Geometría, texturas, colores e iluminación nocturna coinciden a simple vista
+  (árboles, pasto, valla, camino, personajes, sombras).
+- **Contornos.** Azahar no dibuja ningún contorno en esta escena, ni en los personajes, ni con
+  Vulkan ni con su renderizador por software; las capturas oficiales del juego (400x240) sí
+  muestran contorno oscuro en los personajes. Por eso Azahar no sirve de referencia para la
+  intensidad de los contornos y no se cambió el pase de stencil. Sigue **sin verificar** contra
+  una consola si los contornos del escenario (árboles, pasto) tienen la intensidad correcta: el
+  pase que oscurece usa dos pasadas asimétricas (vecinos en un eje con toda la intensidad, en el
+  otro limitada por una constante 0x99) y no hay con qué contrastarlo.
+
 ## Actualización 2026-12-05 (partida guardada en disco, stencil, niebla por tabla)
 
 - **Partida guardada en disco.** `Fs::with_save_file` (y `register_all_with_save`) mantiene los
