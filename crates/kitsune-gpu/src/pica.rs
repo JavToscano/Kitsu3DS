@@ -3273,7 +3273,10 @@ fn combine(func: u8, a: &[[f32; 4]], b: &[[f32; 4]], c: &[[f32; 4]], out: &mut [
         }),
         5 => abc.for_each(|(((o, a), b), _)| *o = std::array::from_fn(|i| a[i] - b[i])),
         8 => abc.for_each(|(((o, a), b), c)| *o = std::array::from_fn(|i| a[i] * b[i] + c[i])),
-        9 => abc.for_each(|(((o, a), b), c)| *o = std::array::from_fn(|i| (a[i] + b[i]) * c[i])),
+        // The sum saturates before it is multiplied: (0.8 + 0.8) × 0.5 is 0.5, not 0.8.
+        9 => abc.for_each(|(((o, a), b), c)| {
+            *o = std::array::from_fn(|i| (a[i] + b[i]).min(1.0) * c[i]);
+        }),
         _ => out.copy_from_slice(a),
     }
 }
@@ -3417,6 +3420,17 @@ mod tests {
         assert!((f - (2047.0 / 2048.0 - 0.25)).abs() < 1e-6, "{f}");
         // Depth 1 flipped reads entry 0.
         assert!((fog_table_factor(&lut, 1.0, true) - 2047.0 / 2048.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn add_then_multiply_saturates_the_sum_first() {
+        let (a, b, c) = ([[0.8; 4]], [[0.8; 4]], [[0.5; 4]]);
+        let mut out = [[0.0; 4]];
+        combine(9, &a, &b, &c, &mut out);
+        assert_eq!(out, [[0.5; 4]]);
+        // A sum below one is not affected.
+        combine(9, &[[0.25; 4]], &[[0.25; 4]], &c, &mut out);
+        assert_eq!(out, [[0.25; 4]]);
     }
 
     #[test]

@@ -27,13 +27,15 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
   (ADR-013); no se consultó su código.
 - **Resultado.** Geometría, texturas, colores e iluminación nocturna coinciden a simple vista
   (árboles, pasto, valla, camino, personajes, sombras).
-- **Contornos.** Azahar no dibuja ningún contorno en esta escena, ni en los personajes, ni con
-  Vulkan ni con su renderizador por software; las capturas oficiales del juego (400x240) sí
-  muestran contorno oscuro en los personajes. Por eso Azahar no sirve de referencia para la
-  intensidad de los contornos y no se cambió el pase de stencil. Sigue **sin verificar** contra
-  una consola si los contornos del escenario (árboles, pasto) tienen la intensidad correcta: el
-  pase que oscurece usa dos pasadas asimétricas (vecinos en un eje con toda la intensidad, en el
-  otro limitada por una constante 0x99) y no hay con qué contrastarlo.
+- **Contornos.** Azahar no dibuja ningún contorno en esta escena, ni con Vulkan ni con su
+  renderizador por software, así que no sirve de referencia para ellos. Las capturas oficiales
+  del juego (400x240) muestran contornos suaves: un tono más oscuro del propio color, no negro,
+  y casi nada en el pasto alto.
+- **Corrección.** Kitsu3DS los dibujaba al doble de intensidad (personajes en negro, pasto al
+  41 % de su brillo). La causa era el combinador «sumar y multiplicar» (función 9): la suma debe
+  saturarse en 1 antes de multiplicar, y se multiplicaba sin saturar. Con la corrección el borde
+  del pasto queda al ~71 %, los árboles al ~59 % y los personajes al ~48 %, parecido a las
+  capturas oficiales. **Sin verificar** contra una consola píxel a píxel.
 
 ## Actualización 2026-12-05 (partida guardada en disco, stencil, niebla por tabla)
 
