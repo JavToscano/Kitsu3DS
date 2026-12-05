@@ -1932,6 +1932,7 @@ impl Pica {
             lighting,
             buffer_color: unpack_color(r[0xFD]),
             tex2_uses_tc1: r[0x80] & (1 << 13) != 0,
+            tex0_projected: (r[0x83] >> 28) & 7 == 3,
             uses_tex,
             alpha_test: r[0x104],
             depth_ctl: r[0x107],
@@ -2618,7 +2619,7 @@ fn raster_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>, fb: &
                             clamp01(attr[2]),
                             clamp01(attr[3]),
                         ];
-                        fb.uv[0][j] = [attr[4], attr[5]];
+                        fb.uv[0][j] = unit0_coords(&attr, st.tex0_projected);
                         fb.uv[1][j] = [attr[7], attr[8]];
                         fb.uv[2][j] = if st.tex2_uses_tc1 {
                             [attr[7], attr[8]]
@@ -2750,6 +2751,8 @@ struct DrawState {
     uses_light: bool,
     buffer_color: [f32; 4],
     tex2_uses_tc1: bool,
+    /// Texture unit 0 is a projected texture: its coordinates are divided by their `w`.
+    tex0_projected: bool,
     uses_tex: [bool; 3],
     alpha_test: u32,
     depth_ctl: u32,
@@ -2972,6 +2975,16 @@ fn stencil_op(op: u32, value: u32, reference: u32) -> u32 {
         6 => (value + 1) & 0xFF,
         7 => value.wrapping_sub(1) & 0xFF,
         _ => value,
+    }
+}
+
+/// The coordinates texture unit 0 samples at. A projected texture (type 3 in its parameter
+/// register) divides `u` and `v` by the third coordinate, as a slide projector would.
+fn unit0_coords(attr: &[f32; NATTR], projected: bool) -> [f32; 2] {
+    if projected && attr[6] != 0.0 {
+        [attr[4] / attr[6], attr[5] / attr[6]]
+    } else {
+        [attr[4], attr[5]]
     }
 }
 
@@ -3420,6 +3433,17 @@ mod tests {
         assert!((f - (2047.0 / 2048.0 - 0.25)).abs() < 1e-6, "{f}");
         // Depth 1 flipped reads entry 0.
         assert!((fog_table_factor(&lut, 1.0, true) - 2047.0 / 2048.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_projected_texture_divides_its_coordinates_by_w() {
+        let mut attr = [0.0; NATTR];
+        (attr[4], attr[5], attr[6]) = (120.0, 60.0, 240.0);
+        assert_eq!(unit0_coords(&attr, false), [120.0, 60.0]);
+        assert_eq!(unit0_coords(&attr, true), [0.5, 0.25]);
+        // No third coordinate: left as they are rather than divided by zero.
+        attr[6] = 0.0;
+        assert_eq!(unit0_coords(&attr, true), [120.0, 60.0]);
     }
 
     #[test]

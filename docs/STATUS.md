@@ -37,6 +37,13 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
   del pasto queda al ~71 %, los árboles al ~59 % y los personajes al ~48 %, parecido a las
   capturas oficiales. **Sin verificar** contra una consola píxel a píxel.
 
+- **Textura proyectada.** La unidad de textura 0 admite ahora el tipo 3 (proyección): `u` y `v`
+  se dividen entre la tercera coordenada. Los modelos de los personajes la usan para una textura
+  de 64x64 (probablemente la sombra que les cae encima); en las escenas probadas su peso en el
+  combinador es cero, así que la imagen no cambia. Sin verificar en una escena donde actúe.
+- **Personaje.** Ampliado, el protagonista en la Ruta 104 (gorro, cara, ropa, contorno) se parece
+  a las capturas oficiales del juego; no se encontró otra diferencia. Sin comparar con consola.
+
 ## Actualización 2026-12-05 (partida guardada en disco, stencil, niebla por tabla)
 
 - **Partida guardada en disco.** `Fs::with_save_file` (y `register_all_with_save`) mantiene los
