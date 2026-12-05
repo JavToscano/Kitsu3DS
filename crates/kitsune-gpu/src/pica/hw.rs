@@ -28,6 +28,12 @@ use std::sync::{Arc, Mutex, mpsc};
 /// vector (3).
 pub const VERTEX_FLOATS: usize = 4 + NATTR;
 
+/// The preprocessor symbol a backend defines (after the `#version` line of both shaders) when
+/// its context cannot clamp depth instead of clipping it (OpenGL ES has no `GL_DEPTH_CLAMP`).
+/// The shaders then carry the depth in a varying and write it per fragment, clamped, and the
+/// position's own `z` is zero so nothing is clipped by depth.
+pub const FRAGMENT_DEPTH_DEFINE: &str = "KITSUNE_FRAGMENT_DEPTH";
+
 /// The vertex shader every draw uses, without its `#version` line (the backend adds the one its
 /// context needs). Attribute locations 0..=5 follow the layout of [`VERTEX_FLOATS`].
 pub const VERTEX_SHADER: &str = "\
@@ -42,6 +48,9 @@ out vec3 v_tc0;
 out vec4 v_tc12;
 out vec4 v_quat;
 out vec3 v_view;
+#ifdef KITSUNE_FRAGMENT_DEPTH
+out float v_depth;
+#endif
 void main() {
     v_color = a_color;
     v_tc0 = a_tc0;
@@ -49,6 +58,13 @@ void main() {
     v_quat = a_quat;
     v_view = a_view;
     gl_Position = a_pos;
+#ifdef KITSUNE_FRAGMENT_DEPTH
+    // Depth (0..1) times w: interpolated with perspective and multiplied by the fragment's
+    // 1/w, that is the depth interpolated in a straight line across the screen, which is how
+    // the console (and a depth buffer) interpolates it.
+    v_depth = (a_pos.z + a_pos.w) * 0.5;
+    gl_Position.z = 0.0;
+#endif
 }
 ";
 
@@ -61,7 +77,8 @@ pub struct Program {
     pub id: u64,
     /// The fragment shader. Uniforms: `u[N]` (vec4 values of [`Draw::uniforms`]), `tex0`,
     /// `tex1`, `tex2` (the texture units), `lut` (the lighting tables, when used) and
-    /// `fog_lut[128]` (when used). Output: `frag`.
+    /// `fog_lut[128]` (when used). Output: `frag`. With [`FRAGMENT_DEPTH_DEFINE`] defined it
+    /// also writes the fragment's depth.
     pub fragment: String,
 }
 
@@ -130,6 +147,8 @@ pub struct Draw<'a> {
     /// far planes and culled.
     pub vertices: &'a [f32],
     /// The texture units the program samples, at `t = 1 - v` with the first row at `t = 0`.
+    /// The program itself replaces what lies outside a unit clamped to its border colour, so a
+    /// backend treats [`crate::texture::Wrap::ClampToBorder`] as clamping to the edge.
     pub textures: [Option<(TextureSource<'a>, Sampler)>; 3],
     /// Scissor rectangle in target pixels: x, y (from window row 0), width, height.
     pub scissor: [i32; 4],
@@ -875,12 +894,29 @@ fn fragment_program(st: &DrawState) -> (String, Vec<[f32; 4]>) {
             _ if st.tex2_uses_tc1 => "v_tc12.xy".to_string(),
             _ => "v_tc12.zw".to_string(),
         };
-        if st.uses_tex[unit] && st.units[unit].is_some() {
+        if let Some((_, sampler)) = st.units[unit].as_ref().filter(|_| st.uses_tex[unit]) {
             let _ = writeln!(
                 body,
                 "    vec2 c{unit} = {coords};\n    vec4 s{n} = texture(tex{unit}, vec2(c{unit}.x, 1.0 - c{unit}.y));",
                 n = unit + 1
             );
+            // Outside a unit clamped to its border, the border colour (OpenGL ES has no such
+            // wrap mode, so the program does it everywhere).
+            let outside: Vec<String> = [(sampler.wrap_s, "x"), (sampler.wrap_t, "y")]
+                .iter()
+                .filter(|(wrap, _)| *wrap == crate::texture::Wrap::ClampToBorder)
+                .map(|(_, axis)| format!("c{unit}.{axis} < 0.0 || c{unit}.{axis} > 1.0"))
+                .collect();
+            if !outside.is_empty() {
+                u.push(sampler.border.map(|c| f32::from(c) / 255.0));
+                let _ = writeln!(
+                    body,
+                    "    if ({}) s{} = u[{}];",
+                    outside.join(" || "),
+                    unit + 1,
+                    u.len() - 1
+                );
+            }
         } else {
             let _ = writeln!(body, "    vec4 s{} = vec4(0.0);", unit + 1);
         }
@@ -977,7 +1013,7 @@ fn fragment_program(st: &DrawState) -> (String, Vec<[f32; 4]>) {
         let (color, linear) = (u.len() - 2, u.len() - 1);
         let _ = writeln!(
             body,
-            "    float fd = clamp(gl_FragCoord.z, 0.0, 1.0);{}",
+            "    float fd = frag_depth;{}",
             if st.fog_zflip { " fd = 1.0 - fd;" } else { "" }
         );
         // Linear fog first and the table after it, as the software pipeline applies them.
@@ -1020,7 +1056,12 @@ fn fragment_program(st: &DrawState) -> (String, Vec<[f32; 4]>) {
     }
     source.push_str(
         "in vec4 v_color;\nin vec3 v_tc0;\nin vec4 v_tc12;\nin vec4 v_quat;\nin vec3 v_view;\n\
-         out vec4 frag;\nvoid main() {\n",
+         #ifdef KITSUNE_FRAGMENT_DEPTH\nin float v_depth;\n#endif\n\
+         out vec4 frag;\nvoid main() {\n\
+         #ifdef KITSUNE_FRAGMENT_DEPTH\n    \
+         float frag_depth = clamp(v_depth * gl_FragCoord.w, 0.0, 1.0);\n    \
+         gl_FragDepth = frag_depth;\n\
+         #else\n    float frag_depth = clamp(gl_FragCoord.z, 0.0, 1.0);\n#endif\n",
     );
     source.push_str(&body);
     source.push_str("}\n");
@@ -1174,6 +1215,56 @@ mod tests {
             lit.contains("lut_read") && lit.contains("vec4 s8 = clamp(pri"),
             "{lit}"
         );
+    }
+
+    #[test]
+    fn a_unit_clamped_to_its_border_takes_the_border_colour_in_the_program() {
+        use crate::texture::{TextureFormat, Wrap};
+        let mut pica = Pica::new();
+        // One stage that replaces with texture 0.
+        pica.regs[0xC0] = 3 | (3 << 16);
+        let texture = Arc::new(Texture::new(TextureFormat::Rgba8, 8, 8, vec![0; 8 * 8 * 4]));
+        let unit = |wrap_s, wrap_t| {
+            let sampler = Sampler {
+                wrap_s,
+                wrap_t,
+                linear: false,
+                border: [255, 0, 51, 255],
+            };
+            [Some((texture.clone(), sampler)), None, None]
+        };
+        let edge = pica.draw_state(unit(Wrap::ClampToEdge, Wrap::Repeat), 64, 64);
+        let (plain, uniforms) = fragment_program(&edge);
+        assert!(!plain.contains("c0.x < 0.0"), "{plain}");
+        assert!(!uniforms.contains(&[1.0, 0.0, 0.2, 1.0]));
+        // Only the clamped axis is checked, and the colour is a uniform.
+        let border = pica.draw_state(unit(Wrap::ClampToBorder, Wrap::Repeat), 64, 64);
+        let (one, uniforms) = fragment_program(&border);
+        assert!(
+            one.contains("if (c0.x < 0.0 || c0.x > 1.0) s1 = u["),
+            "{one}"
+        );
+        assert!(uniforms.contains(&[1.0, 0.0, 0.2, 1.0]));
+        let both = pica.draw_state(unit(Wrap::ClampToBorder, Wrap::ClampToBorder), 64, 64);
+        let (both, _) = fragment_program(&both);
+        assert!(
+            both.contains("c0.x > 1.0 || c0.y < 0.0 || c0.y > 1.0"),
+            "{both}"
+        );
+    }
+
+    #[test]
+    fn the_shaders_write_depth_themselves_only_where_the_backend_asks() {
+        let pica = Pica::new();
+        let (program, _) = fragment_program(&pica.draw_state([None, None, None], 64, 64));
+        for source in [VERTEX_SHADER, program.as_str()] {
+            let guarded = source.split("#ifdef KITSUNE_FRAGMENT_DEPTH").count() - 1;
+            assert!(guarded >= 2, "{source}");
+            assert_eq!(source.matches("#endif").count(), guarded, "{source}");
+        }
+        assert!(FRAGMENT_DEPTH_DEFINE == "KITSUNE_FRAGMENT_DEPTH");
+        assert!(program.contains("gl_FragDepth = frag_depth;"), "{program}");
+        assert!(VERTEX_SHADER.contains("gl_Position.z = 0.0;"));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 # ADR-014: OpenGL renderer in its own crate, where `unsafe` is allowed
 
 ## Status
-Proposed (first version working on the development Mac; nothing run on Android or the Thor yet)
+Proposed (working on the development Mac and, as OpenGL ES 3.0, on the Android emulator of the
+same Mac; nothing run on an Android device or the Thor yet)
 
 ## Context
 The software rasteriser in `kitsune-gpu` draws the game correctly but only at the console's
@@ -35,10 +36,29 @@ Two workspace rules get in the way of a hardware renderer:
   WebGL behind one trait, with no dependencies of its own on native targets. Writing the same
   function-pointer table by hand would be several hundred lines of `unsafe` declarations with
   no benefit. The context is ours: on macOS a windowless CGL context through a few hand-written
-  foreign declarations (`kitsune-gl/src/cgl.rs`); `Renderer::new` takes any `glow::Context`, so
-  Android can supply an EGL one.
+  foreign declarations (`kitsune-gl/src/cgl.rs`), on Android a windowless EGL context for
+  OpenGL ES 3.0 the same way (`kitsune-gl/src/egl.rs`); `Renderer::new` takes any
+  `glow::Context`.
 - GLSL is written for the subset shared by OpenGL 4.1 core and OpenGL ES 3.0; the backend
-  prepends the `#version` line.
+  prepends the `#version` line and, on ES, the default precisions.
+- Only calls that both OpenGL 4.1 core and OpenGL ES 3.0 have, with one exception. What ES
+  lacks is replaced for every context, so there is one path to test:
+  - Texture border colours: the generated fragment program replaces what it sampled outside
+    0..1 on an axis clamped to the border with the border colour (a uniform); the sampler
+    clamps to the edge. With linear filtering the border no longer blends into the last texel.
+  - Reading depth and stencil back, and sampling stencil: the graphics card writes them into
+    an RGBA8 texture. One pass samples the depth texture and writes its 24 bits as three
+    bytes; eight passes, one per stencil bit, add that bit's weight where the stencil test
+    finds it set. Which float a sampled depth is depends on how the card stores depth, so at
+    start-up the renderer stores known values and picks the conversion that returns them
+    (plain rounding for 24-bit integer depth; an exact search for cards that keep depth as a
+    32-bit float, as Apple's do).
+  - The exception, depth clamping: desktop contexts enable `GL_DEPTH_CLAMP`. Elsewhere a
+    preprocessor symbol makes the shaders carry depth in a varying, set the position's `z` to
+    zero and write `gl_FragDepth`, clamped. That costs the early depth test, which is why
+    desktop keeps the pipeline's clamp. `KITSUNE_GL_PORTABLE` (or
+    `Renderer::headless_with(scale, true)`) makes a desktop context use the shader path, to
+    test it without a device.
 
 ## Alternatives
 - Renderer inside `kitsune-gpu` behind a feature: would relax `unsafe_code` for the whole GPU
@@ -57,15 +77,18 @@ Two workspace rules get in the way of a hardware renderer:
 - Each flush reads surfaces back from the graphics card. On the development Mac this costs
   less than the software rasteriser did; on a mobile GPU it may not, and presenting from memory
   images will have to become presenting straight from the surface.
-- What OpenGL ES 3.0 lacks and the renderer uses today: `GL_DEPTH_CLAMP`, texture border
-  colours, and `glReadPixels` of depth and stencil. Each needs an ES path before Android.
+- On OpenGL ES every fragment writes its depth, so the card cannot reject hidden fragments
+  before shading them. Whether that matters on a mobile GPU is not measured.
 - Results differ from the software rasteriser at triangle edges (rasterisation rules) and in
   the last bit of depth; the software rasteriser stays the reference.
 
 ## Validation
-- Tests in `kitsune-gl` (macOS): round trips of colour, depth and stencil at scales 1 to 4, a
-  flat draw, depth test, scissor, stencil writes, sampling a colour surface and the depth
-  surface as textures.
-- Image comparison against the software rasteriser on saved game scenes (local, see
-  `docs/STATUS.md`).
-- Android / Thor Max: Pending.
+- Tests in `kitsune-gl`: round trips of colour, depth and stencil at scales 1 to 4, a flat
+  draw, depth test, scissor, depth outside the range, stencil writes, sampling a colour surface
+  and the depth surface as textures. On macOS each runs with both desktop profiles; the same
+  tests, cross-compiled, pass on the Android emulator (OpenGL ES 3.0 through EGL, which that
+  emulator translates to the Mac's own OpenGL).
+- The shaders generated for the game validate as GLSL ES 3.00 with `glslangValidator`.
+- Image comparison against the software rasteriser on saved game scenes, and between the Mac
+  and the Android emulator (local, see `docs/STATUS.md`).
+- Android device / Thor Max (a real mobile GPU and driver): Pending.

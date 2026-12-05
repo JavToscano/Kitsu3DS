@@ -5,18 +5,22 @@
 //! data (see [`kitsune_gpu::pica::hw`]); this crate only talks to OpenGL: surfaces for the render
 //! targets, textures, the fragment programs it is given as GLSL, and the per-fragment tests.
 //!
-//! Written from the OpenGL 4.1 core specification and reference pages. The calls used are also
-//! in OpenGL ES 3.0 except where [`Renderer::headless`] says otherwise.
+//! Written from the OpenGL 4.1 core and OpenGL ES 3.0 specifications and reference pages. Every
+//! call used is in both, except depth clamping, which only [`Profile::Desktop`] uses.
 //!
 //! This is the one crate of the workspace where `unsafe` is allowed
 //! (`docs/adr/ADR-014-opengl-renderer.md`): every OpenGL call is a foreign function.
 
 #[cfg(target_os = "macos")]
 mod cgl;
+#[cfg(target_os = "android")]
+mod egl;
 
 use glow::HasContext;
 use kitsune_gpu::lighting::Luts;
-use kitsune_gpu::pica::hw::{Backend, Draw, TextureSource, VERTEX_FLOATS, VERTEX_SHADER};
+use kitsune_gpu::pica::hw::{
+    Backend, Draw, FRAGMENT_DEPTH_DEFINE, TextureSource, VERTEX_FLOATS, VERTEX_SHADER,
+};
 use kitsune_gpu::texture::{Sampler, Texture, Wrap};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -77,6 +81,105 @@ const BLEND_EQUATION: [u32; 8] = [
     glow::FUNC_ADD,
 ];
 
+/// What kind of context the renderer runs on, which decides the first lines of its shaders and
+/// whether it may clamp depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// OpenGL 4.1 core: depth is clamped by the pipeline (`GL_DEPTH_CLAMP`).
+    Desktop,
+    /// OpenGL 4.1 core restricted to what OpenGL ES 3.0 also has: the shaders write the depth
+    /// of each fragment themselves. For checking the ES paths on a desktop.
+    DesktopPortable,
+    /// OpenGL ES 3.0.
+    Es3,
+}
+
+impl Profile {
+    /// Whether the pipeline clamps depth; otherwise the shaders do.
+    fn depth_clamp(self) -> bool {
+        self == Self::Desktop
+    }
+
+    /// The first lines of every shader: version, the depth define and default precisions.
+    fn header(self) -> String {
+        let (version, precision) = match self {
+            Self::Desktop | Self::DesktopPortable => ("#version 410 core", ""),
+            // Depth values and table indices need all the bits of a 32-bit float.
+            Self::Es3 => (
+                "#version 300 es",
+                "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n",
+            ),
+        };
+        let define = if self.depth_clamp() {
+            String::new()
+        } else {
+            format!("#define {FRAGMENT_DEPTH_DEFINE}\n")
+        };
+        format!("{version}\n{define}{precision}")
+    }
+}
+
+/// Vertex shader of the conversions below: one triangle that covers the whole target.
+const COVER_VERTEX: &str = "\
+void main() {
+    gl_Position = vec4(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID >> 1) * 4 - 1), 0.0, 1.0);
+}
+";
+
+/// Writes the depth of each pixel of a depth texture as colour: zero in red, then the 24 bits
+/// from the most significant byte in green to the least in alpha.
+///
+/// A sampled depth is a float, and which float stands for which of the 2^24 stored values is
+/// the graphics card's business. Rounding `d * (2^24 - 1)` is right where depth is stored as a
+/// 24-bit integer. A card that stores it as a 32-bit float (Apple's) fills it with the integer
+/// times the single-precision reciprocal of `2^24 - 1`, which rounding alone gets wrong by one
+/// for large values; with `reciprocal` set to that constant, the shader looks around the
+/// rounded value for the integer that gives exactly `d` (such a card cannot tell the largest
+/// value from the one below it: both are 1.0, read as the largest). [`Renderer::setup_convert`] finds out
+/// which of the two the context needs.
+const DEPTH_FRAGMENT: &str = "\
+uniform sampler2D depth;
+uniform float reciprocal;
+out vec4 frag;
+void main() {
+    float d = texelFetch(depth, ivec2(gl_FragCoord.xy), 0).r;
+    // Rounded to the nearest integer; adding a half first would itself be rounded above 2^23.
+    float x = clamp(d, 0.0, 1.0) * 16777215.0;
+    uint k = uint(x);
+    if (x - float(k) >= 0.5) k += 1u;
+    if (reciprocal > 0.0 && d < 1.0 && float(k) * reciprocal != d) {
+        for (int i = -2; i <= 2; i++) {
+            uint near = uint(int(k) + i);
+            if (float(near) * reciprocal == d) {
+                k = near;
+                break;
+            }
+        }
+    }
+    frag = vec4(0.0, float(k >> 16), float((k >> 8) & 255u), float(k & 255u)) / 255.0;
+}
+";
+
+/// Writes one bit's worth of red; drawn once per stencil bit where that bit is set.
+const STENCIL_FRAGMENT: &str = "\
+uniform float bit;
+out vec4 frag;
+void main() {
+    frag = vec4(bit, 0.0, 0.0, 0.0);
+}
+";
+
+/// The programs and objects that turn depth and stencil into colour.
+#[derive(Clone, Copy)]
+struct Convert {
+    depth: glow::Program,
+    stencil: glow::Program,
+    /// Framebuffer the conversion draws into.
+    fbo: glow::Framebuffer,
+    /// A vertex array without attributes: the triangle comes from `gl_VertexID`.
+    vertex_array: glow::VertexArray,
+}
+
 /// A surface standing for a render target: one texture, `scale` times the target's size.
 struct Surface {
     width: usize,
@@ -94,6 +197,9 @@ struct Staging {
     color_fbo: glow::Framebuffer,
     depth: glow::Texture,
     depth_fbo: glow::Framebuffer,
+    /// Receives depth and stencil as colour on their way to memory.
+    converted: glow::Texture,
+    converted_fbo: glow::Framebuffer,
 }
 
 /// A linked fragment program and where its uniforms are.
@@ -109,9 +215,13 @@ pub struct Renderer {
     gl: glow::Context,
     /// Makes the context current on the calling thread.
     make_current: Box<dyn Fn() + Send>,
-    /// First line of every shader.
-    header: &'static str,
+    profile: Profile,
+    /// First lines of every shader.
+    header: String,
     scale: usize,
+    convert: Option<Convert>,
+    /// Where to write every shader compiled (`KITSUNE_GL_DUMP_SHADERS`).
+    dump: Option<std::path::PathBuf>,
     vertex_shader: Option<glow::Shader>,
     vertex_array: Option<glow::VertexArray>,
     vertex_buffer: Option<glow::Buffer>,
@@ -129,7 +239,7 @@ pub struct Renderer {
     programs: HashMap<u64, Option<Linked>>,
     /// Uploaded textures by the address of the decoded texture they were made from.
     textures: HashMap<usize, (Weak<Texture>, glow::Texture)>,
-    samplers: HashMap<(u8, u8, bool, [u8; 4]), glow::Sampler>,
+    samplers: HashMap<(u32, u32, bool), glow::Sampler>,
     lighting: Option<(Weak<Luts>, glow::Texture)>,
     draws: u64,
     /// Whether to look for OpenGL errors after each operation and time the operations
@@ -175,11 +285,18 @@ impl Renderer {
     /// Creates a renderer with a context of its own and no window, drawing `scale` surface
     /// pixels per console pixel along each axis.
     ///
-    /// Implemented on macOS (OpenGL 4.1 core through CGL). Elsewhere this returns an error:
-    /// an EGL context for OpenGL ES 3.0 (Android) is pending, and so are the three things the
-    /// renderer takes from desktop OpenGL that ES 3.0 lacks: depth clamping (`GL_DEPTH_CLAMP`),
-    /// border colours for textures, and reading depth and stencil back with `glReadPixels`.
+    /// On macOS the context is OpenGL 4.1 core (through CGL), with [`Profile::Desktop`] unless
+    /// the environment variable `KITSUNE_GL_PORTABLE` is set, which selects
+    /// [`Profile::DesktopPortable`]. On Android it is OpenGL ES 3.0 (through EGL). Elsewhere
+    /// this returns an error.
     pub fn headless(scale: usize) -> Result<Self, String> {
+        Self::headless_with(scale, std::env::var_os("KITSUNE_GL_PORTABLE").is_some())
+    }
+
+    /// Like [`Renderer::headless`], with the choice between the desktop profiles made by the
+    /// caller: `portable` restricts a desktop context to what OpenGL ES 3.0 also has. It makes
+    /// no difference where the context is OpenGL ES already.
+    pub fn headless_with(scale: usize, portable: bool) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         {
             let context = cgl::Context::new()?;
@@ -187,37 +304,58 @@ impl Renderer {
             // SAFETY: the context was made current on this thread just above, and the loader
             // returns addresses of the OpenGL framework's functions (or null).
             let gl = unsafe { glow::Context::from_loader_function_cstr(cgl::Context::function) };
-            let renderer = Self::new(
-                gl,
-                Box::new(move || context.make_current()),
-                "#version 410 core\n",
-                scale,
-            );
+            let profile = if portable {
+                Profile::DesktopPortable
+            } else {
+                Profile::Desktop
+            };
+            let renderer = Self::new(gl, Box::new(move || context.make_current()), profile, scale);
             // Whichever thread draws first takes the context.
             cgl::Context::release();
             Ok(renderer)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "android")]
         {
-            let _ = scale;
-            Err("a headless OpenGL context is only implemented on macOS so far".to_string())
+            let _ = portable;
+            let context = egl::Context::new()?;
+            context.make_current();
+            // SAFETY: the context was made current on this thread just above, and the loader
+            // returns addresses of the OpenGL ES library's functions (or null).
+            let gl = unsafe { glow::Context::from_loader_function_cstr(egl::Context::function) };
+            let renderer = Self::new(
+                gl,
+                Box::new(move || context.make_current()),
+                Profile::Es3,
+                scale,
+            );
+            // Whichever thread draws first takes the context.
+            egl::Context::release();
+            Ok(renderer)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
+        {
+            let _ = (scale, portable);
+            Err("a headless OpenGL context is only implemented on macOS and Android".to_string())
         }
     }
 
     /// Creates a renderer on an existing context. `make_current` must make that context current
     /// on the calling thread and is called before every use; it has to be current already.
-    /// `header` is the `#version` line (and precision statements) for the context's GLSL.
+    /// `profile` says what kind of context it is.
     pub fn new(
         gl: glow::Context,
         make_current: Box<dyn Fn() + Send>,
-        header: &'static str,
+        profile: Profile,
         scale: usize,
     ) -> Self {
         let mut r = Self {
             gl,
             make_current,
-            header,
+            profile,
+            header: profile.header(),
             scale: scale.clamp(1, 8),
+            convert: None,
+            dump: std::env::var_os("KITSUNE_GL_DUMP_SHADERS").map(Into::into),
             vertex_shader: None,
             vertex_array: None,
             vertex_buffer: None,
@@ -273,15 +411,17 @@ impl Renderer {
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             // Depth is clamped, not clipped: the console's near and far planes were already
-            // applied to the triangles.
-            gl.enable(glow::DEPTH_CLAMP);
+            // applied to the triangles. Where the pipeline cannot, the shaders do.
+            if self.profile.depth_clamp() {
+                gl.enable(glow::DEPTH_CLAMP);
+            }
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::DITHER);
             self.draw_fbo = gl.create_framebuffer().ok();
             self.color_fbo = gl.create_framebuffer().ok();
             self.depth_fbo = gl.create_framebuffer().ok();
             gl.bind_framebuffer(glow::FRAMEBUFFER, self.depth_fbo);
-            gl.draw_buffer(glow::NONE);
+            gl.draw_buffers(&[glow::NONE]);
             gl.read_buffer(glow::NONE);
             self.vertex_array = gl.create_vertex_array().ok();
             self.vertex_buffer = gl.create_buffer().ok();
@@ -303,11 +443,187 @@ impl Renderer {
                 );
             }
         }
-        self.vertex_shader = self.compile(glow::VERTEX_SHADER, VERTEX_SHADER);
+        self.vertex_shader = self.compile(glow::VERTEX_SHADER, VERTEX_SHADER, "draw.vert");
+        self.convert = self.setup_convert();
+        if self.convert.is_none() {
+            eprintln!("kitsune-gl: depth and stencil cannot be read back or sampled");
+        } else if !self.calibrate_depth() {
+            eprintln!("kitsune-gl: depth read back may be off by one unit of 2^24");
+        }
+    }
+
+    /// Builds the programs that turn depth and stencil into colour.
+    fn setup_convert(&self) -> Option<Convert> {
+        let cover = self.compile(glow::VERTEX_SHADER, COVER_VERTEX, "cover.vert")?;
+        let depth = self.link_with(cover, DEPTH_FRAGMENT, "depth.frag")?;
+        let stencil = self.link_with(cover, STENCIL_FRAGMENT, "stencil.frag")?;
+        let gl = &self.gl;
+        // SAFETY: the context is current; the program is live and the objects are created here.
+        unsafe {
+            gl.use_program(Some(depth));
+            gl.uniform_1_i32(gl.get_uniform_location(depth, "depth").as_ref(), 0);
+            Some(Convert {
+                depth,
+                stencil,
+                fbo: gl.create_framebuffer().ok()?,
+                vertex_array: gl.create_vertex_array().ok()?,
+            })
+        }
+    }
+
+    /// Finds the way of reading depth (see [`DEPTH_FRAGMENT`]) that gives back what was stored,
+    /// by trying both on a row of known values. Returns whether one of them is exact; if none
+    /// is, plain rounding stays, which is then off by one unit of 2^24 for some values.
+    fn calibrate_depth(&mut self) -> bool {
+        const N: usize = 256;
+        let Some(convert) = self.convert else {
+            return false;
+        };
+        // Spread over the whole range, the largest value included.
+        let values: Vec<u32> = (0..N as u32)
+            .map(|i| (i * 65_793 + i * i * 31) & 0xFF_FFFF)
+            .chain([0xFF_FFFF, 0x80_0001])
+            .collect();
+        let n = values.len();
+        let (Some(source), Some(target)) =
+            (self.new_texture(n, 1, true), self.new_texture(n, 1, false))
+        else {
+            return false;
+        };
+        let bytes: Vec<u8> = values.iter().flat_map(|v| (v << 8).to_ne_bytes()).collect();
+        let mut exact = false;
+        for reciprocal in [0.0, 1.0f32 / 16_777_215.0] {
+            // SAFETY: the context is current; `bytes` holds one 32-bit value per pixel of the
+            // source texture, the program is live, and the framebuffer has the target attached
+            // (by `depth_to_color`) when it is read into a vector of the target's size.
+            let read = unsafe {
+                let gl = &self.gl;
+                gl.bind_texture(glow::TEXTURE_2D, Some(source));
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    n as i32,
+                    1,
+                    glow::DEPTH_STENCIL,
+                    glow::UNSIGNED_INT_24_8,
+                    glow::PixelUnpackData::Slice(Some(&bytes)),
+                );
+                gl.use_program(Some(convert.depth));
+                let location = gl.get_uniform_location(convert.depth, "reciprocal");
+                gl.uniform_1_f32(location.as_ref(), reciprocal);
+                if self.depth_to_color(source, target, n, 1).is_none() {
+                    break;
+                }
+                self.read_staging_color(convert.fbo, n, 1)
+            };
+            if read
+                .into_iter()
+                .map(u32::from_be_bytes)
+                .eq(values.iter().copied())
+            {
+                exact = true;
+                break;
+            }
+        }
+        // SAFETY: the context is current and the two textures were created above for this
+        // check only; the framebuffer's attachment is replaced before its next use.
+        unsafe {
+            self.gl.delete_texture(source);
+            self.gl.delete_texture(target);
+        }
+        exact
+    }
+
+    /// Writes the depth and stencil of `source` (`width` by `height` pixels) into the colour
+    /// texture `target` of the same size: stencil in red, the depth bytes from the most
+    /// significant in green to the least in alpha.
+    ///
+    /// Neither OpenGL 4.1 nor OpenGL ES 3.0 can sample stencil, and ES cannot read depth or
+    /// stencil back with `glReadPixels` either, so the graphics card converts: one pass samples
+    /// the depth, and one pass per stencil bit adds that bit's weight where the stencil test
+    /// finds it set.
+    fn depth_to_color(
+        &self,
+        source: glow::Texture,
+        target: glow::Texture,
+        width: usize,
+        height: usize,
+    ) -> Option<()> {
+        let convert = self.convert?;
+        let gl = &self.gl;
+        // SAFETY: the context is current; the textures are live and of the given size, the
+        // programs and the framebuffer belong to this renderer. The source is not attached
+        // while it is sampled, and not bound to a unit while it is attached. State that draws
+        // do not set themselves (masks, the stencil attachment) is put back.
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(convert.fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(target),
+                0,
+            );
+            gl.viewport(0, 0, width as i32, height as i32);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::STENCIL_TEST);
+            gl.disable(glow::BLEND);
+            gl.depth_mask(false);
+            gl.stencil_mask(0);
+            gl.color_mask(true, true, true, true);
+            gl.bind_vertex_array(Some(convert.vertex_array));
+            gl.use_program(Some(convert.depth));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(source));
+            gl.bind_sampler(0, None);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_STENCIL_ATTACHMENT,
+                glow::TEXTURE_2D,
+                Some(source),
+                0,
+            );
+            gl.use_program(Some(convert.stencil));
+            let bit = gl.get_uniform_location(convert.stencil, "bit");
+            gl.enable(glow::STENCIL_TEST);
+            gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+            gl.enable(glow::BLEND);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.blend_func(glow::ONE, glow::ONE);
+            gl.color_mask(true, false, false, false);
+            for n in 0..8 {
+                gl.stencil_func(glow::EQUAL, 1 << n, 1 << n);
+                gl.uniform_1_f32(bit.as_ref(), f32::from(1u8 << n) / 255.0);
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            }
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_STENCIL_ATTACHMENT,
+                glow::TEXTURE_2D,
+                None,
+                0,
+            );
+            gl.disable(glow::STENCIL_TEST);
+            gl.disable(glow::BLEND);
+            gl.color_mask(true, true, true, true);
+            gl.depth_mask(true);
+            gl.stencil_mask(0xFF);
+        }
+        self.check("depth as colour");
+        Some(())
     }
 
     /// Compiles a shader, reporting a failure on standard error.
-    fn compile(&self, kind: u32, source: &str) -> Option<glow::Shader> {
+    fn compile(&self, kind: u32, source: &str, name: &str) -> Option<glow::Shader> {
+        if let Some(dir) = &self.dump {
+            let _ = std::fs::write(dir.join(name), format!("{}{source}", self.header));
+        }
         let gl = &self.gl;
         // SAFETY: the context is current; the shader object is created here and deleted on
         // failure, so no dangling name escapes.
@@ -327,10 +643,9 @@ impl Renderer {
         }
     }
 
-    /// Compiles and links the fragment program `source`.
-    fn link(&self, source: &str) -> Option<Linked> {
-        let vertex = self.vertex_shader?;
-        let fragment = self.compile(glow::FRAGMENT_SHADER, source)?;
+    /// Compiles the fragment shader `source` and links it with `vertex`.
+    fn link_with(&self, vertex: glow::Shader, source: &str, name: &str) -> Option<glow::Program> {
+        let fragment = self.compile(glow::FRAGMENT_SHADER, source, name)?;
         let gl = &self.gl;
         // SAFETY: the context is current; both shaders are live objects of it, and the program
         // is deleted again if it does not link.
@@ -348,6 +663,16 @@ impl Renderer {
                 gl.delete_program(program);
                 return None;
             }
+            Some(program)
+        }
+    }
+
+    /// Compiles and links the fragment program `source` of a draw.
+    fn link(&self, id: u64, source: &str) -> Option<Linked> {
+        let program = self.link_with(self.vertex_shader?, source, &format!("{id:016x}.frag"))?;
+        let gl = &self.gl;
+        // SAFETY: the context is current and the program was linked just above.
+        unsafe {
             gl.use_program(Some(program));
             for (unit, name) in ["tex0", "tex1", "tex2", "lut"].into_iter().enumerate() {
                 let location = gl.get_uniform_location(program, name);
@@ -402,10 +727,20 @@ impl Renderer {
         if !self.staging.contains_key(&(width, height)) {
             let color = self.new_texture(width, height, false)?;
             let depth = self.new_texture(width, height, true)?;
+            let converted = self.new_texture(width, height, false)?;
             let gl = &self.gl;
             // SAFETY: the context is current; the textures were created just above and each
             // framebuffer gets an attachment of the kind it is used for.
-            let (color_fbo, depth_fbo) = unsafe {
+            let (color_fbo, depth_fbo, converted_fbo) = unsafe {
+                let converted_fbo = gl.create_framebuffer().ok()?;
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(converted_fbo));
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(converted),
+                    0,
+                );
                 let color_fbo = gl.create_framebuffer().ok()?;
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(color_fbo));
                 gl.framebuffer_texture_2d(
@@ -417,7 +752,7 @@ impl Renderer {
                 );
                 let depth_fbo = gl.create_framebuffer().ok()?;
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(depth_fbo));
-                gl.draw_buffer(glow::NONE);
+                gl.draw_buffers(&[glow::NONE]);
                 gl.read_buffer(glow::NONE);
                 gl.framebuffer_texture_2d(
                     glow::FRAMEBUFFER,
@@ -426,7 +761,7 @@ impl Renderer {
                     Some(depth),
                     0,
                 );
-                (color_fbo, depth_fbo)
+                (color_fbo, depth_fbo, converted_fbo)
             };
             self.staging.insert(
                 (width, height),
@@ -435,6 +770,8 @@ impl Renderer {
                     color_fbo,
                     depth,
                     depth_fbo,
+                    converted,
+                    converted_fbo,
                 },
             );
         }
@@ -634,10 +971,9 @@ impl Renderer {
         Some(uploaded)
     }
 
-    /// The depth and stencil surface at `addr` as an RGBA texture of the same (full) size:
-    /// stencil in red, the depth bytes from the most significant in green to the least in
-    /// alpha. Sampling stencil directly needs OpenGL 4.3, so the values are read back and
-    /// uploaded again, once per change of the surface.
+    /// The depth and stencil surface at `addr` as an RGBA texture of the same (full) size
+    /// (see [`Renderer::depth_to_color`] for the layout), converted once per change of the
+    /// surface.
     fn depth_view(&mut self, addr: u32) -> Option<glow::Texture> {
         let s = self.depth.get(&addr)?;
         if let Some((view, version)) = s.view
@@ -652,48 +988,7 @@ impl Renderer {
             Some(view) => view,
             None => self.new_texture(w, h, false)?,
         };
-        let mut bytes = vec![0u8; w * h * 4];
-        let gl = &self.gl;
-        // SAFETY: the context is current; the surface is a live depth texture of w by h pixels,
-        // `bytes` holds one 32-bit value per pixel for the read and the same number of RGBA
-        // pixels for the upload into a texture of that size.
-        unsafe {
-            gl.disable(glow::SCISSOR_TEST);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, self.depth_fbo);
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::DEPTH_STENCIL_ATTACHMENT,
-                glow::TEXTURE_2D,
-                Some(texture),
-                0,
-            );
-            gl.read_pixels(
-                0,
-                0,
-                w as i32,
-                h as i32,
-                glow::DEPTH_STENCIL,
-                glow::UNSIGNED_INT_24_8,
-                glow::PixelPackData::Slice(Some(&mut bytes)),
-            );
-            for px in bytes.as_chunks_mut::<4>().0 {
-                let v = u32::from_ne_bytes(*px);
-                *px = [v as u8, (v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8];
-            }
-            gl.bind_texture(glow::TEXTURE_2D, Some(view));
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                0,
-                0,
-                w as i32,
-                h as i32,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&bytes)),
-            );
-        }
-        self.check("depth view");
+        self.depth_to_color(texture, view, w, h)?;
         self.spend(T_DEPTH_VIEW, start);
         if let Some(s) = self.depth.get_mut(&addr) {
             s.view = Some((view, version));
@@ -704,12 +999,12 @@ impl Renderer {
     /// The sampler object for a texture unit's sampling state.
     fn sampler(&mut self, s: &Sampler) -> Option<glow::Sampler> {
         let wrap = |w: Wrap| match w {
-            Wrap::ClampToEdge => glow::CLAMP_TO_EDGE,
-            Wrap::ClampToBorder => glow::CLAMP_TO_BORDER,
+            // The fragment program replaces what lies outside the border itself.
+            Wrap::ClampToEdge | Wrap::ClampToBorder => glow::CLAMP_TO_EDGE,
             Wrap::Repeat => glow::REPEAT,
             Wrap::MirroredRepeat => glow::MIRRORED_REPEAT,
         };
-        let key = (s.wrap_s as u8, s.wrap_t as u8, s.linear, s.border);
+        let key = (wrap(s.wrap_s), wrap(s.wrap_t), s.linear);
         if let Some(sampler) = self.samplers.get(&key) {
             return Some(*sampler);
         }
@@ -719,19 +1014,13 @@ impl Renderer {
         } else {
             glow::NEAREST
         };
-        // SAFETY: the context is current; the sampler is created here and the border colour
-        // slice has the four components the parameter takes.
+        // SAFETY: the context is current; the sampler is created here.
         let sampler = unsafe {
             let sampler = gl.create_sampler().ok()?;
             gl.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_S, wrap(s.wrap_s) as i32);
             gl.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_T, wrap(s.wrap_t) as i32);
             gl.sampler_parameter_i32(sampler, glow::TEXTURE_MIN_FILTER, filter as i32);
             gl.sampler_parameter_i32(sampler, glow::TEXTURE_MAG_FILTER, filter as i32);
-            gl.sampler_parameter_f32_slice(
-                sampler,
-                glow::TEXTURE_BORDER_COLOR,
-                &s.border.map(|c| f32::from(c) / 255.0),
-            );
             sampler
         };
         self.samplers.insert(key, sampler);
@@ -946,7 +1235,7 @@ impl Renderer {
             self.collect_textures();
         }
         if !self.programs.contains_key(&d.program.id) {
-            let linked = self.link(&d.program.fragment);
+            let linked = self.link(d.program.id, &d.program.fragment);
             self.programs.insert(d.program.id, linked);
         }
         let Some(Some(linked)) = self.programs.get(&d.program.id).cloned() else {
@@ -1071,34 +1360,23 @@ impl Renderer {
         else {
             return Vec::new();
         };
-        let Some(fbo) = self.staging(width, height).map(|s| s.depth_fbo) else {
+        let Some((fbo, small, converted, converted_fbo)) = self
+            .staging(width, height)
+            .map(|s| (s.depth_fbo, s.depth, s.converted, s.converted_fbo))
+        else {
             return vec![0; width * height];
         };
         self.copy((fbo, width, height), texture, true, false);
-        let mut bytes = vec![0u8; width * height * 4];
-        // SAFETY: the context is current; `bytes` holds one 32-bit value per pixel, which is
-        // what the call writes for this format with a pack alignment of 1.
-        unsafe {
-            self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
-            self.gl.read_pixels(
-                0,
-                0,
-                width as i32,
-                height as i32,
-                glow::DEPTH_STENCIL,
-                glow::UNSIGNED_INT_24_8,
-                glow::PixelPackData::Slice(Some(&mut bytes)),
-            );
+        if self
+            .depth_to_color(small, converted, width, height)
+            .is_none()
+        {
+            return vec![0; width * height];
         }
-        self.check("depth read");
-        bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| {
-                let v = u32::from_ne_bytes(*c);
-                v.rotate_right(8)
-            })
+        // The console keeps the stencil in the top byte, above 24 bits of depth.
+        self.read_staging_color(converted_fbo, width, height)
+            .into_iter()
+            .map(u32::from_be_bytes)
             .collect()
     }
 

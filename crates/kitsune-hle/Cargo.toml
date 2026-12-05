@@ -14,9 +14,13 @@ kitsune-kernel = { path = "../kitsune-kernel" }
 kitsune-memory = { path = "../kitsune-memory" }
 
 [dev-dependencies]
-cpal = "0.18.2"
 kitsune-arm = { path = "../kitsune-arm" }
 kitsune-gl = { path = "../kitsune-gl" }
+
+# The window and the sound of the `play` example are for desktops; on Android the examples that
+# need neither (`boot`) still build.
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+cpal = "0.18.2"
 minifb = "0.29.0"
 
 [lints]

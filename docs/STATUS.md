@@ -19,6 +19,44 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (OpenGL ES 3.0 y contexto para Android)
+
+- **Qué cambia.** El renderizador `kitsune-gl` ya no usa nada que OpenGL ES 3.0 no tenga, y
+  trae un contexto sin ventana para Android (EGL, `kitsune-gl/src/egl.rs`) además del de macOS.
+  Las tres cosas que faltaban en ES se resolvieron así (detalle en ADR-014):
+  - *Color de borde de las texturas*: lo pone el propio programa de fragmentos generado (fuera
+    de 0..1 en un eje sujeto al borde, el color de borde), en todos los contextos.
+  - *Leer profundidad y stencil, y muestrear el stencil*: la tarjeta los convierte a una
+    textura de color (una pasada para la profundidad y ocho, una por bit, para el stencil), en
+    todos los contextos. Ya no hay ida y vuelta por la CPU para usar el stencil como textura.
+    Al arrancar, el renderizador guarda valores conocidos y elige la conversión que los
+    devuelve exactos (la GPU de Apple guarda la profundidad como flotante de 32 bits).
+  - *Profundidad sujeta al rango en vez de recortada*: en escritorio sigue `GL_DEPTH_CLAMP`;
+    en ES los shaders escriben la profundidad de cada fragmento. `KITSUNE_GL_PORTABLE=1` hace
+    que el Mac use ese mismo camino, para probarlo sin dispositivo.
+- **Comprobado en el Mac.** Con `KITSUNE_GL_PORTABLE=1` las capturas de 10 escenas guardadas
+  (Ruta 104 de día y de noche, Bosque Petalia, hierba, combate, bolsa y otras) son idénticas
+  píxel a píxel a las del OpenGL de escritorio, y las diferencias de ambos con el rasterizador
+  por software son las mismas de antes (≤ 0,41 % de píxeles con más de 24 niveles de
+  diferencia). 300 fotogramas desde la Ruta 104: 2,57 s a 1× y 2,99 s a 3× en escritorio;
+  2,63 s y 3,00 s con el camino de ES (software: 2,94 s).
+- **Comprobado en el emulador de Android del Mac** (AVD arm64, API 37; su OpenGL ES 3.0 se
+  traduce al OpenGL del propio Mac, así que valida la API y los shaders de ES, no una GPU
+  móvil): las 7 pruebas de `kitsune-gl` compiladas para `aarch64-linux-android` pasan sin
+  errores de OpenGL, y `boot --gl 1` ejecutado dentro del emulador produce en 4 escenas
+  (Ruta 104, Bosque Petalia, combate y otra) capturas idénticas a las del Mac. Los tiempos
+  dentro del emulador no son representativos y no se anotan.
+- **Shaders.** Los 44 shaders generados en 8 escenas del juego validan como GLSL ES 3.00 con
+  `glslangValidator`. Para volcarlos: `KITSUNE_GL_DUMP_SHADERS=<carpeta>`.
+- **Compilar para Android.** `rustup target add aarch64-linux-android` y la variable
+  `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` apuntando al `aarch64-linux-android29-clang` del
+  NDK; `cargo build -p kitsune-hle --example boot --target aarch64-linux-android`. La ventana
+  y el sonido de `play` (minifb, cpal) quedan fuera de Android.
+- **Pendiente.** Un dispositivo Android real y la Thor (GPU y controlador móviles): sin probar.
+  En ES cada fragmento escribe su profundidad, lo que impide a la tarjeta descartar fragmentos
+  ocultos antes de sombrearlos; el coste en una GPU móvil no está medido. Con filtro lineal el
+  color de borde ya no se mezcla con el último texel.
+
 ## Actualización 2026-12-05 (renderizador OpenGL con resolución interna)
 
 - **Qué hay.** Un crate nuevo, `kitsune-gl`, dibuja el 3D con la tarjeta gráfica del equipo en
@@ -71,10 +109,8 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
   rechaza los que no lo hagan. Dependencia nueva: `glow` (enlaces tipados a OpenGL), anotada
   en `THIRD_PARTY_NOTICES.md`. El contexto sin ventana de macOS (CGL) está escrito a mano.
 - **Límites conocidos.**
-  - Solo hay contexto en macOS (OpenGL 4.1). **Pendiente** para Android / Thor: el contexto
-    EGL de OpenGL ES 3.0 y tres cosas que ES 3.0 no tiene y hoy se usan: `GL_DEPTH_CLAMP`,
-    color de borde en texturas y leer profundidad y stencil con `glReadPixels`. El GLSL
-    generado ya se limita a lo común entre OpenGL 4.1 y ES 3.0, pero no se ha compilado en ES.
+  - El contexto de OpenGL ES 3.0 para Android y las sustituciones de lo que ES no tiene se
+    hicieron después (sección "OpenGL ES 3.0 y contexto para Android", más arriba).
   - La imagen sigue llegando a la ventana pasando por memoria principal (se lee de la tarjeta
     en cada fotograma). En el Mac sale barato; en un móvil habrá que presentar directamente
     desde la superficie.
