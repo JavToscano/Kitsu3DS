@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 
 mod cmd {
     pub const SET_LCD_FORCE_BLACK: u16 = 0x000B;
+    pub const SET_AXI_CONFIG_QOS_MODE: u16 = 0x0010;
     pub const TRIGGER_CMD_REQ_QUEUE: u16 = 0x000C;
     pub const FLUSH_DATA_CACHE: u16 = 0x0008;
     pub const INVALIDATE_DATA_CACHE: u16 = 0x0009;
@@ -667,6 +668,10 @@ impl HleService for Gsp {
                     self.process_queue(ctx, client)?;
                 }
                 IpcResponse::result(cmd::TRIGGER_CMD_REQ_QUEUE, ok)
+            }
+            // SetAxiConfigQoSMode(mode): bus priority tuning, which has no meaning here.
+            cmd::SET_AXI_CONFIG_QOS_MODE if request.normal.len() == 1 => {
+                IpcResponse::result(cmd::SET_AXI_CONFIG_QOS_MODE, ok)
             }
             cmd::SET_LCD_FORCE_BLACK if request.normal.len() == 1 => {
                 self.lcd_force_black = Some(request.normal[0]);

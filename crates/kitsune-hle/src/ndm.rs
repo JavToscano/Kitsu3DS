@@ -12,6 +12,8 @@ use kitsune_errors::Result;
 use kitsune_kernel::{HleService, IpcRequest, IpcResponse, ResultCode, ServiceContext};
 
 mod cmd {
+    pub const ENTER_EXCLUSIVE_STATE: u16 = 0x0001;
+    pub const LEAVE_EXCLUSIVE_STATE: u16 = 0x0002;
     pub const SUSPEND_DAEMONS: u16 = 0x0006;
     pub const OVERRIDE_DAEMONS: u16 = 0x0014;
 }
@@ -48,6 +50,24 @@ impl HleService for Ndm {
         ctx: &mut ServiceContext<'_>,
     ) -> Result<IpcResponse> {
         Ok(match request.command_id {
+            // EnterExclusiveState(state) + process-id descriptor (3dbrew "NDM Services"): the
+            // caller claims the network for itself (state 2 is local communication). With no
+            // daemons to stop there is nothing to do; the state is logged, not kept.
+            cmd::ENTER_EXCLUSIVE_STATE
+                if request.normal.len() == 1 && request.translate.len() == 2 =>
+            {
+                ctx.log(
+                    Self::NAME,
+                    format!("EnterExclusiveState {}", request.normal[0]),
+                );
+                IpcResponse::result(cmd::ENTER_EXCLUSIVE_STATE, ResultCode::SUCCESS)
+            }
+            // LeaveExclusiveState() + process-id descriptor.
+            cmd::LEAVE_EXCLUSIVE_STATE
+                if request.normal.is_empty() && request.translate.len() == 2 =>
+            {
+                IpcResponse::result(cmd::LEAVE_EXCLUSIVE_STATE, ResultCode::SUCCESS)
+            }
             cmd::SUSPEND_DAEMONS if request.normal.len() == 1 => {
                 self.suspend_mask = Some(request.normal[0]);
                 IpcResponse::result(cmd::SUSPEND_DAEMONS, ResultCode::SUCCESS)
@@ -80,6 +100,19 @@ mod tests {
         );
         assert_eq!((ndm.override_mask, ndm.suspend_mask), (Some(1), Some(1)));
         assert!(bed.events.is_empty());
+    }
+
+    #[test]
+    fn the_exclusive_network_state_can_be_entered_and_left() {
+        let (mut ndm, mut bed) = (Ndm::new(), TestBed::new());
+        assert_eq!(
+            bed.call_words(&mut ndm, &[0x0001_0042, 2, 0x20, 0]).words(),
+            &[0x0001_0040, 0]
+        );
+        assert_eq!(
+            bed.call_words(&mut ndm, &[0x0002_0002, 0x20, 0]).words(),
+            &[0x0002_0040, 0]
+        );
     }
 
     #[test]

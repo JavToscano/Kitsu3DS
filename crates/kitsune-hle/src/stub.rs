@@ -27,8 +27,15 @@ impl HleService for Stub {
     fn dispatch(
         &mut self,
         request: &IpcRequest,
-        _ctx: &mut ServiceContext<'_>,
+        ctx: &mut ServiceContext<'_>,
     ) -> Result<IpcResponse> {
+        ctx.log(
+            self.name,
+            format!(
+                "stubbed command {:#010x} {:x?} {:x?}",
+                request.header, request.normal, request.translate
+            ),
+        );
         Ok(IpcResponse::result(request.command_id, ResultCode::SUCCESS))
     }
 }

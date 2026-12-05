@@ -210,6 +210,7 @@ impl Kernel {
                     _ => set_result(cpu, ResultCode::INVALID_HANDLE),
                 }
             }
+            0x1E => self.create_memory_block(cpu, mem),
             0x1F => self.map_memory_block(cpu, mem),
             0x20 => self.unmap_memory_block(cpu, mem),
             0x21 => {
@@ -438,6 +439,34 @@ impl Kernel {
             (timeout > 0).then(|| self.ticks.saturating_add(ns_to_ticks(timeout as u64)));
         self.block(Wait::Arbiter { addr, deadline });
         Ok(SvcOutcome::Blocked)
+    }
+
+    /// `CreateMemoryBlock(other permissions r0, address r1, size r2, own permissions r3)`, handle
+    /// returned in `r1`.
+    ///
+    /// Software uses this to hand part of its own memory to a service. The block is recorded
+    /// with no content of its own: the memory stays where it is in the process (`default_address`
+    /// names it), and a service given the handle reads and writes it there. Blocks the kernel
+    /// would allocate itself (address 0) are not supported.
+    fn create_memory_block(&mut self, cpu: &mut Cpu, mem: &AddressSpace) {
+        let (addr, size) = (cpu.regs[1], cpu.regs[2]);
+        let mapped = |a: u32| mem.query(a).2.is_some();
+        if addr == 0
+            || size == 0
+            || !addr.is_multiple_of(0x1000)
+            || !size.is_multiple_of(0x1000)
+            || u64::from(addr) + u64::from(size) > 1 << 32
+            || !(0..size / 0x1000).all(|page| mapped(addr + page * 0x1000))
+        {
+            return set_result(cpu, ResultCode::INVALID_ADDRESS);
+        }
+        let h = self.handles.insert(Object::SharedMemory {
+            data: Vec::new(),
+            mappings: Vec::new(),
+            default_address: addr,
+        });
+        set_result(cpu, ResultCode::SUCCESS);
+        cpu.regs[1] = h;
     }
 
     /// `MapMemoryBlock(handle r0, address r1, own permissions r2, other permissions r3)`.

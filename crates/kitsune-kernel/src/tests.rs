@@ -969,3 +969,36 @@ fn a_registered_service_can_be_reached_as_a_port() {
         })
     );
 }
+
+#[test]
+fn a_memory_block_can_be_created_over_the_process_own_memory() {
+    let (mut k, mut cpu, mut mem) = setup();
+    call(
+        &mut k,
+        &mut cpu,
+        &mut mem,
+        0x01,
+        &[3, HEAP_BASE, 0, 0x2000, 3],
+    )
+    .unwrap();
+    call(&mut k, &mut cpu, &mut mem, 0x1E, &[3, HEAP_BASE, 0x2000, 0]).unwrap();
+    assert_eq!(cpu.regs[0], 0);
+    assert_eq!(
+        k.handles.get(cpu.regs[1]),
+        Some(&Object::SharedMemory {
+            data: vec![],
+            mappings: vec![],
+            default_address: HEAP_BASE
+        })
+    );
+    // Unmapped, unaligned, empty or kernel-allocated blocks are refused.
+    for regs in [
+        [3, HEAP_BASE, 0x3000, 0],
+        [3, HEAP_BASE + 0x800, 0x1000, 0],
+        [3, HEAP_BASE, 0, 0],
+        [3, 0, 0x1000, 0],
+    ] {
+        call(&mut k, &mut cpu, &mut mem, 0x1E, &regs).unwrap();
+        assert_eq!(cpu.regs[0], ResultCode::INVALID_ADDRESS.0, "{regs:x?}");
+    }
+}

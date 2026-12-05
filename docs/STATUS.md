@@ -19,6 +19,31 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (se llega al mundo; pantalla superior negra)
+
+- **Segundo y tercer error fatal tras el nombre, resueltos.** Con `err:f` visible, cada parada salió
+  en el log: (1) `ndm:u` `EnterExclusiveState` (`0x00010042`) y `APT` `ReplySleepQuery`
+  (`0x003E0080`) sin implementar → `Throw 0xD900182F`; ahora se aceptan (más
+  `LeaveExclusiveState` y `ReplySleepNotificationComplete`). (2) SVC `0x1E` `CreateMemoryBlock`
+  sin implementar; ahora crea un bloque sobre memoria propia del proceso (sin contenido propio:
+  `default_address` apunta a la memoria; no se soporta dirección 0). (3) `cfg:u` bloques
+  `0x00090000` (id único de consola, valor arbitrario) y `0x000D0000` (versión de EULA, layout
+  **supuesto**) ausentes → `Throw`; añadidos. Además `gsp::Gpu` `SetAxiConfigQoSMode` (`0x0010`)
+  se acepta, y `nwm::UDS` queda registrado como stub (responde éxito sin datos: el juego inicializa
+  la red local y sondea balizas sin encontrar a nadie; **no** devuelve el handle de evento que
+  `InitializeWithVersion` debería dar).
+- El stub ahora registra cada comando que recibe (`[servicio] stubbed command ...`).
+- `Cfg::load_state` fusiona: los bloques del snapshot sustituyen a los actuales y los añadidos
+  después a los valores por defecto se conservan (así los snapshots viejos siguen sirviendo).
+- **Estado:** tras la intro el juego entra en la escena del camión: la **pantalla inferior muestra
+  el PokéNav (CartoNav)** y la GPU dibuja (~890 000 draws en 6000 fotogramas), pero la **pantalla
+  superior queda negra**. Es el siguiente problema (render/presentación 3D; la iluminación por
+  fragmento sigue sin implementar). Sin investigar todavía.
+- Pendiente menor: `fs:USER` `0x080C00C2` (`OpenArchive` de SelfNCCH, id 3, ruta vacía) responde
+  error; el juego continúa.
+- Snapshot local: `tests/local/truck.state` (fotograma 17000, camión). Se genera desde
+  `name-confirm.state` con `--press A@N:10` cada 200 fotogramas desde 11020.
+
 ## Actualización 2026-12-04 (resuelto el bloqueo tras el nombre)
 
 - **Causa real del "no avanza" tras confirmar el nombre:** el juego lanzaba un **error fatal**. Al

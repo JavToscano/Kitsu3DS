@@ -21,6 +21,8 @@ mod cmd {
     pub const ENABLE: u16 = 0x0003;
     pub const RECEIVE_PARAMETER: u16 = 0x000D;
     pub const GLANCE_PARAMETER: u16 = 0x000E;
+    pub const REPLY_SLEEP_QUERY: u16 = 0x003E;
+    pub const REPLY_SLEEP_NOTIFICATION_COMPLETE: u16 = 0x003F;
     pub const NOTIFY_TO_WAIT: u16 = 0x0043;
     pub const GET_SHARED_FONT: u16 = 0x0044;
     pub const APPLET_UTILITY: u16 = 0x004B;
@@ -230,6 +232,16 @@ impl HleService for Apt {
                 self.notified_to_wait = Some(request.normal[0]);
                 IpcResponse::result(cmd::NOTIFY_TO_WAIT, ResultCode::SUCCESS)
             }
+            // ReplySleepQuery(app id, reply): the answer to "may the system sleep?". Software also
+            // sends it unprompted to refuse sleep while it is busy. The emulated system never
+            // sleeps, so the answer is only acknowledged.
+            cmd::REPLY_SLEEP_QUERY if request.normal.len() == 2 => {
+                IpcResponse::result(cmd::REPLY_SLEEP_QUERY, ResultCode::SUCCESS)
+            }
+            // ReplySleepNotificationComplete(app id).
+            cmd::REPLY_SLEEP_NOTIFICATION_COMPLETE if request.normal.len() == 1 => {
+                IpcResponse::result(cmd::REPLY_SLEEP_NOTIFICATION_COMPLETE, ResultCode::SUCCESS)
+            }
             // SetScreenCapturePostPermission(permission): one parameter, result only.
             cmd::SET_SCREEN_CAPTURE_POST_PERMISSION if request.normal.len() == 1 => {
                 self.screen_capture_post_permission = Some(request.normal[0]);
@@ -379,6 +391,14 @@ mod tests {
             &[0x0043_0040, 0]
         );
         assert_eq!(apt.notified_to_wait, Some(0x300));
+        assert_eq!(
+            bed.call(&mut apt, 0x003E_0080, &[0x300, 0]).words(),
+            &[0x003E_0040, 0]
+        );
+        assert_eq!(
+            bed.call(&mut apt, 0x003F_0040, &[0x300]).words(),
+            &[0x003F_0040, 0]
+        );
         assert!(bed.events.is_empty(), "no diagnostics for handled commands");
     }
 

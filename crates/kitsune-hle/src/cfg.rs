@@ -58,6 +58,10 @@ pub mod blk {
     pub const STATE_NAME: u32 = 0x000B_0002;
     /// See [`COUNTRY_NAME`].
     pub const COORDINATES: u32 = 0x000B_0003;
+    /// Console unique id (u64).
+    pub const CONSOLE_UNIQUE_ID: u32 = 0x0009_0000;
+    /// EULA version (4 bytes; the first two are the agreed minor and major version).
+    pub const EULA_VERSION: u32 = 0x000D_0000;
     /// Sound output mode (u8: mono 0, stereo 1, surround 2).
     pub const SOUND_OUTPUT_MODE: u32 = 0x0007_0001;
 }
@@ -133,6 +137,13 @@ impl Cfg {
         // Parental controls: all zero (global restriction bit clear, so nothing is restricted).
         cfg.set_block(blk::PARENTAL_CONTROLS, vec![0; 0xC0]);
         cfg.set_block(blk::COPPACS_RESTRICTION, vec![0; 0x14]);
+        // An arbitrary console id (not a real console's), and the EULA agreed at version 1.1
+        // (**assumed** layout: minor, major, then two unused bytes).
+        cfg.set_block(
+            blk::CONSOLE_UNIQUE_ID,
+            0x4B49_5453_5533_4453u64.to_le_bytes().to_vec(),
+        );
+        cfg.set_block(blk::EULA_VERSION, vec![1, 1, 0, 0]);
         cfg
     }
 
@@ -157,7 +168,23 @@ impl HleService for Cfg {
         Self::NAME
     }
 
-    service_state!(blocks, region);
+    fn save_state(
+        &mut self,
+        w: &mut kitsune_memory::state::Writer,
+        _mem: &mut kitsune_memory::AddressSpace,
+    ) -> Result<()> {
+        w.put(&self.blocks);
+        w.put(&self.region);
+        Ok(())
+    }
+
+    /// Blocks in the snapshot replace the current ones; blocks the snapshot does not have (added
+    /// to the defaults since it was written) are kept.
+    fn load_state(&mut self, r: &mut kitsune_memory::state::Reader<'_>) -> Result<()> {
+        self.blocks.extend(r.get::<HashMap<u32, Vec<u8>>>()?);
+        self.region = r.get()?;
+        Ok(())
+    }
 
     fn dispatch(
         &mut self,
