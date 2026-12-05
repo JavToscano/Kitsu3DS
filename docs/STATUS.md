@@ -19,6 +19,75 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (renderizador OpenGL con resolución interna)
+
+- **Qué hay.** Un crate nuevo, `kitsune-gl`, dibuja el 3D con la tarjeta gráfica del equipo en
+  vez de con el rasterizador por software, a 1×, 2×, 3× o 4× la resolución de la consola
+  (hasta 1600×960 la pantalla superior). `kitsune-gpu` sigue haciendo todo lo que es de la
+  consola (registros, shaders de vértices y de geometría, recorte, descarte de caras,
+  decodificación de texturas, lectura y escritura de los destinos de dibujo en la memoria del
+  juego) y entrega al renderizador datos simples por la interfaz `kitsune_gpu::pica::hw`:
+  triángulos ya en coordenadas del destino, un programa de fragmentos en GLSL generado a partir
+  de los combinadores, la iluminación por fragmento, la niebla y la prueba alfa de cada dibujo,
+  y las pruebas de profundidad, stencil, recorte y mezcla. Decisión y alternativas en
+  `docs/adr/ADR-014-opengl-renderer.md`.
+- **Cómo se usa.** `play <rom> --gl [escala]` (2 si no se indica) abre la ventana al tamaño de
+  esa escala y muestra las pantallas tal como se dibujaron. `boot ... --gl <escala> --screens
+  <prefijo>` escribe las capturas a ese tamaño. Sin `--gl` todo sigue igual que antes (software).
+- **La memoria manda.** Tras cada tanda de dibujos las superficies se leen de vuelta a la
+  resolución de la consola y se escriben en memoria, igual que hace el camino por software, así
+  que rellenos, transferencias, texturas y estados guardados funcionan sin cambios. La
+  superficie grande se sigue usando mientras un hash diga que la memoria conserva lo que se
+  leyó de ella; una transferencia a pantalla desde una superficie así lleva a la ventana su
+  imagen a tamaño completo; y una textura que es exactamente una de esas superficies se
+  muestrea de ella directamente. Esto último es lo que hace que los contornos (que el juego
+  saca del stencil leído como textura) sigan el borde fino de las figuras en vez de ir en
+  escalones del tamaño de un píxel de la consola.
+- **Comparación con el rasterizador por software (local).** Diez escenas guardadas (Ruta 104 de
+  día y de noche, Bosque Petalia de día y de noche, hierba alta, tres del primer combate, el
+  combate y la bolsa), 40 fotogramas después de cargar cada una, OpenGL a 1× contra software:
+  entre el 0.4 % y el 5.6 % de los píxeles difieren en algo y como mucho el 0.41 % en más de 24
+  niveles en algún canal (bordes de triángulos, donde las reglas de rasterizado no son
+  idénticas). La pantalla inferior del combate llega al 13.8 % de píxeles distintos pero solo
+  el 0.26 % por más de 24. Además, un arranque en frío completo con OpenGL a 2× (título,
+  intro, menús, hasta la Ruta 104, 7400 fotogramas) terminó sin ningún programa que no
+  compilara y sin errores de OpenGL (`KITSUNE_GL_DEBUG=1`). Imágenes de muestra, sin versionar:
+  `tests/local/opengl-antes-despues.png`, `tests/local/opengl-3x-ruta104.png`,
+  `tests/local/opengl-3x-combate.png`.
+- **Velocidad (mediciones locales en el Mac de desarrollo, Apple M5; no es un benchmark
+  formal).** 300 fotogramas desde la Ruta 104 con `boot`: software 2.95 s de reloj y 13.7 s de
+  CPU; OpenGL 1× 2.69 s y 4.8 s; 2× 2.94 s y 5.0 s; 3× 3.35 s y 5.4 s; 4× 4.00 s y 5.9 s. Es
+  decir, a 2× tarda lo mismo que el software con un tercio de la CPU; a 4× son unos 13 ms por
+  fotograma de media. El sombreado de vértices se reparte en hilos de trabajo y el renderizador
+  recibe los dibujos en orden.
+- **Pruebas.** `kitsune-gl` (solo macOS): ida y vuelta de color, profundidad y stencil a las
+  escalas 1 a 4, un dibujo plano, prueba de profundidad, recorte, escritura de stencil y
+  muestreo de una superficie de color y de la de profundidad como texturas. `kitsune-gpu`: con
+  un renderizador simulado, que una superficie solo se vuelve a subir cuando la memoria deja de
+  coincidir con ella, que la transferencia a pantalla conserva la imagen grande, y la forma
+  del programa de fragmentos generado.
+- **`unsafe`.** `kitsune-gl` es el único crate donde está permitido (ADR-014), porque cada
+  llamada a OpenGL es una función externa; cada bloque explica por qué es correcto y Clippy
+  rechaza los que no lo hagan. Dependencia nueva: `glow` (enlaces tipados a OpenGL), anotada
+  en `THIRD_PARTY_NOTICES.md`. El contexto sin ventana de macOS (CGL) está escrito a mano.
+- **Límites conocidos.**
+  - Solo hay contexto en macOS (OpenGL 4.1). **Pendiente** para Android / Thor: el contexto
+    EGL de OpenGL ES 3.0 y tres cosas que ES 3.0 no tiene y hoy se usan: `GL_DEPTH_CLAMP`,
+    color de borde en texturas y leer profundidad y stencil con `glReadPixels`. El GLSL
+    generado ya se limita a lo común entre OpenGL 4.1 y ES 3.0, pero no se ha compilado en ES.
+  - La imagen sigue llegando a la ventana pasando por memoria principal (se lee de la tarjeta
+    en cada fotograma). En el Mac sale barato; en un móvil habrá que presentar directamente
+    desde la superficie.
+  - Las texturas del juego no cambian: lo que gana resolución es la geometría. El texto y las
+    texturas con filtro "más cercano" se ven con sus píxeles originales, más grandes.
+  - Los contornos miden lo mismo en píxeles de la consola (a 3× son de 3 píxeles), ahora con
+    borde fino.
+  - Las superficies del renderizador no se liberan mientras dure la sesión (son pocas: una
+    por dirección de destino de dibujo).
+  - Con `KITSUNE_GPU_TRACE` y OpenGL no se anotan los detalles por dibujo.
+  - La ventana de `play --gl` se comprobó con `--window-shot` (vuelca a un PNG lo que la
+    ventana muestra) a 2×; no se ha jugado una sesión larga con OpenGL.
+
 ## Actualización 2026-12-05 (comparación de imagen con Azahar)
 
 - **Método.** Se cargó la misma partida (el `/main` del archivo de guardado, a partir del byte 51)
@@ -1146,7 +1215,10 @@ rango del bosque), `KITSUNE_FOREST_WRITE` (escrituras DMA/fill/transfer/flush en
 (redirige el color buffer PICA), `KITSUNE_PICA_LIST=<hex>` (traza una lista),
 `KITSUNE_PICA_BREAK=reg:<hex>|draw:<hex>` (punto de ruptura con volcado de estado),
 `KITSUNE_EVENT_TRACE` (eventos, semáforos y árbitros del kernel),
-`KITSUNE_RO_IMPORTS`.
+`KITSUNE_RO_IMPORTS`, `KITSUNE_GL_DEBUG` (con `--gl`: errores de OpenGL tras cada operación y,
+al terminar, el tiempo gastado por tipo de operación).
+`--gl <escala>` en `boot` y `--gl [escala]` en `play` dibujan con OpenGL; `play --window-shot
+<archivo>` vuelca a un PNG lo que muestra la ventana a los ~5 s.
 
 Referencia externa (solo observación, sin copiar código): Azahar trae un servidor RPC
 (`scripting/AzaharRPC.py`, UDP 45987) para leer memoria, enviar entradas y capturar pantalla. Se

@@ -174,6 +174,11 @@ impl Gsp {
         }
     }
 
+    /// Renders 3D with `backend` (the host's graphics hardware) instead of in software.
+    pub fn set_backend(&mut self, backend: Box<dyn kitsune_gpu::pica::hw::Backend>) {
+        self.pica.set_backend(backend);
+    }
+
     /// Reads the newest framebuffer description of a screen from shared memory.
     fn framebuffer_description(
         &self,
@@ -226,6 +231,13 @@ impl Gsp {
             return Ok(None);
         };
         let width = if bottom { BOTTOM_WIDTH } else { TOP_WIDTH };
+        // A hardware renderer may hold this screen larger than the console shows it.
+        if let Some(image) =
+            self.pica
+                .scaled_screen(ctx.mem, desc.left, width, desc.stride, desc.format)
+        {
+            return Ok(Some(image));
+        }
         Ok(decode_framebuffer(ctx.mem, desc.left, width, desc.stride, desc.format).ok())
     }
 
@@ -292,7 +304,11 @@ impl Gsp {
                         orig.src, orig.dst, orig.in_dim, orig.out_dim, orig.flags
                     );
                 }
-                transfer::display_transfer(ctx.mem, orig)
+                let done = transfer::display_transfer(ctx.mem, orig);
+                if done.is_ok() {
+                    self.pica.transfer_scaled(ctx.mem, &orig);
+                }
+                done
             }
             4 => {
                 self.dirty = true;

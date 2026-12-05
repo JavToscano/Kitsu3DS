@@ -202,7 +202,17 @@ fn main() {
         .position(|a| a == "--save-file")
         .and_then(|i| args.get(i + 1))
         .map(std::path::PathBuf::from);
-    kitsune_hle::register_all_with_save(
+    // `--gl <scale>` renders 3D with OpenGL at that multiple of the console's resolution.
+    let renderer = args
+        .iter()
+        .position(|a| a == "--gl")
+        .map(|i| args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(1))
+        .map(|scale: usize| {
+            let r = kitsune_gl::Renderer::headless(scale).expect("cannot start OpenGL");
+            println!("OpenGL renderer at {scale}x: {}", r.description());
+            Box::new(r) as Box<dyn kitsune_gpu::pica::hw::Backend>
+        });
+    kitsune_hle::register_all_with_renderer(
         &mut kernel,
         rom,
         shared_font,
@@ -210,6 +220,7 @@ fn main() {
         Some(input),
         wav_path.as_ref().map(|_| audio_sink.clone()),
         save_file,
+        renderer,
     );
     kernel.install(&mut memory).unwrap();
     kernel

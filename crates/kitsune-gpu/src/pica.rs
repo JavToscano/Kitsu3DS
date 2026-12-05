@@ -19,6 +19,8 @@ use kitsune_memory::AddressSpace;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub mod hw;
+
 /// Converts a physical address (VRAM or FCRAM) to the guest virtual address the emulator maps.
 pub fn phys_to_virt(phys: u32) -> Option<u32> {
     match phys {
@@ -719,6 +721,10 @@ pub struct Pica {
     /// The epoch at which each decoded texture was last compared with its source bytes.
     texture_checked: HashMap<(u32, usize, usize, u32), u64>,
     worker: RenderPool,
+    /// The hardware renderer that replaces the software rasteriser, when one is set, and what
+    /// is known about its surfaces.
+    backend: Option<Box<dyn hw::Backend>>,
+    hw: hw::Tracking,
     /// The fog look-up table as written: 128 entries of 24 bits.
     fog_lut: Box<[u32; 128]>,
     /// Fragment lighting look-up tables as written, and decoded (until one is written again).
@@ -785,6 +791,8 @@ impl Pica {
             texture_epoch: 0,
             texture_checked: HashMap::new(),
             worker: RenderPool::spawn(),
+            backend: None,
+            hw: hw::Tracking::default(),
             fog_lut: Box::new([0; 128]),
             lut_raw: Box::new([[0; 256]; LUT_COUNT]),
             luts: Mutex::new(None),
@@ -959,13 +967,39 @@ impl Pica {
         }
         self.texture_epoch += 1;
         let flush_start = std::time::Instant::now();
-        let Some(b) = timed(7, || self.worker.fetch()) else {
-            return Ok(());
+        if self.backend.is_some() {
+            timed(7, || self.hw_drain(true));
+        }
+        let b = if let Some(backend) = self.backend.as_mut() {
+            // Only what the draws changed is read back from the backend's surfaces.
+            let (color_dirty, depth_dirty) = (
+                self.hw.color_dirty && self.target.is_some(),
+                self.hw.depth_dirty && self.depth.is_some(),
+            );
+            self.hw.color_dirty = false;
+            self.hw.depth_dirty = false;
+            timed(7, || Buffers {
+                pixels: if color_dirty {
+                    backend.read_color()
+                } else {
+                    Vec::new()
+                },
+                depth: depth_dirty.then(|| backend.read_depth()),
+                color_dirty,
+                depth_dirty,
+                fragments: 0,
+                color_rows: None,
+            })
+        } else {
+            let Some(b) = timed(7, || self.worker.fetch()) else {
+                return Ok(());
+            };
+            self.stats.fragments += b.fragments;
+            let (triangles, tested) = self.worker.take_counts();
+            self.stats.triangles += triangles;
+            self.stats.tested += tested;
+            b
         };
-        self.stats.fragments += b.fragments;
-        let (triangles, tested) = self.worker.take_counts();
-        self.stats.triangles += triangles;
-        self.stats.tested += tested;
         let target = self.target.clone().filter(|_| b.color_dirty);
         if let Some(t) = target.as_ref()
             && let Some(base) = phys_to_virt(t.addr)
@@ -1003,6 +1037,9 @@ impl Pica {
                 let _ = std::fs::write(path, &out);
             }
             mem.kernel_write(base, &out)?;
+            if self.backend.is_some() {
+                self.hw_wrote_color(t.addr, t.width, t.height, &out);
+            }
             self.note_rendered_color(t, b.fragments, b.color_rows);
         }
         if let (Some(d), Some(depth)) = (self.depth.as_ref(), b.depth.as_ref())
@@ -1033,6 +1070,10 @@ impl Pica {
                 }
             }
             mem.kernel_write(base, &out)?;
+            if self.backend.is_some() {
+                let (addr, width, height) = (d.addr, d.width, d.height);
+                self.hw_wrote_depth(addr, width, height, &out);
+            }
         }
         PROFILE[8].fetch_add(
             flush_start.elapsed().as_nanos() as u64,
@@ -1133,6 +1174,7 @@ impl Pica {
     pub fn load_state(&mut self, r: &mut kitsune_memory::state::Reader<'_>) -> Result<()> {
         // Let the workers finish and discard whatever they were rendering.
         let _ = self.worker.fetch();
+        self.hw.reset();
         self.target = None;
         self.depth = None;
         self.textures.clear();
@@ -1320,26 +1362,33 @@ impl Pica {
         let Ok(raw) = mem.read_bytes(base, width * height * bpp) else {
             return false;
         };
-        let mut pixels = vec![[0u8; 4]; width * height];
-        let tiles_per_row = width / 8;
-        for ty in 0..height / 8 {
-            for tx in 0..tiles_per_row {
-                let base_off = (ty * tiles_per_row + tx) * 64 * bpp;
-                let tile = &raw[base_off..base_off + 64 * bpp];
-                let corner = ty * 8 * width + tx * 8;
-                if fmt == PixelFormat::Rgba8 {
-                    // The usual format, without going through the per-pixel format switch.
-                    for (s, &(mx, my)) in tile.as_chunks::<4>().0.iter().zip(&MORTON_XY) {
-                        pixels[corner + my * width + mx] = [s[3], s[2], s[1], s[0]];
-                    }
-                } else {
-                    for (s, &(mx, my)) in tile.chunks_exact(bpp).zip(&MORTON_XY) {
-                        pixels[corner + my * width + mx] = fmt.read(s);
+        let decode = || {
+            let mut pixels = vec![[0u8; 4]; width * height];
+            let tiles_per_row = width / 8;
+            for ty in 0..height / 8 {
+                for tx in 0..tiles_per_row {
+                    let base_off = (ty * tiles_per_row + tx) * 64 * bpp;
+                    let tile = &raw[base_off..base_off + 64 * bpp];
+                    let corner = ty * 8 * width + tx * 8;
+                    if fmt == PixelFormat::Rgba8 {
+                        // The usual format, without going through the per-pixel format switch.
+                        for (s, &(mx, my)) in tile.as_chunks::<4>().0.iter().zip(&MORTON_XY) {
+                            pixels[corner + my * width + mx] = [s[3], s[2], s[1], s[0]];
+                        }
+                    } else {
+                        for (s, &(mx, my)) in tile.chunks_exact(bpp).zip(&MORTON_XY) {
+                            pixels[corner + my * width + mx] = fmt.read(s);
+                        }
                     }
                 }
             }
+            pixels
+        };
+        if self.backend.is_some() {
+            self.hw_bind_color(addr, width, height, fmt, &raw, decode);
+        } else {
+            self.worker.install_color(width, height, decode());
         }
-        self.worker.install_color(width, height, pixels);
         self.target = Some(Target {
             addr,
             width,
@@ -1367,25 +1416,32 @@ impl Pica {
         let Ok(raw) = mem.read_bytes(base, width * height * bytes) else {
             return;
         };
-        let mut depth = vec![0u32; width * height];
-        // Tile by tile (8x8 pixels in Morton order), which is how the buffer is laid out.
-        let tiles_per_row = width / 8;
-        for (t, tile) in raw
-            .chunks_exact(64 * bytes)
-            .take(tiles_per_row * (height / 8))
-            .enumerate()
-        {
-            let corner = (t / tiles_per_row) * 8 * width + (t % tiles_per_row) * 8;
-            for (r, &(mx, my)) in tile.chunks_exact(bytes).zip(&MORTON_XY) {
-                let i = corner + my * width + mx;
-                match bytes {
-                    2 => depth[i] = u32::from(u16::from_le_bytes([r[0], r[1]])) << 8,
-                    3 => depth[i] = u32::from_le_bytes([r[0], r[1], r[2], 0]),
-                    _ => depth[i] = u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
+        let decode = || {
+            let mut depth = vec![0u32; width * height];
+            // Tile by tile (8x8 pixels in Morton order), which is how the buffer is laid out.
+            let tiles_per_row = width / 8;
+            for (t, tile) in raw
+                .chunks_exact(64 * bytes)
+                .take(tiles_per_row * (height / 8))
+                .enumerate()
+            {
+                let corner = (t / tiles_per_row) * 8 * width + (t % tiles_per_row) * 8;
+                for (r, &(mx, my)) in tile.chunks_exact(bytes).zip(&MORTON_XY) {
+                    let i = corner + my * width + mx;
+                    match bytes {
+                        2 => depth[i] = u32::from(u16::from_le_bytes([r[0], r[1]])) << 8,
+                        3 => depth[i] = u32::from_le_bytes([r[0], r[1], r[2], 0]),
+                        _ => depth[i] = u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
+                    }
                 }
             }
+            depth
+        };
+        if self.backend.is_some() {
+            self.hw_bind_depth(addr, width, height, &raw, decode);
+        } else {
+            self.worker.install_depth(decode());
         }
-        self.worker.install_depth(depth);
         self.depth = Some(DepthTarget {
             addr,
             bits,
@@ -1632,6 +1688,15 @@ impl Pica {
             }),
             state: self.draw_state(units, tw, th),
         };
+        if self.backend.is_some() {
+            // A hardware backend gets its draws in order; their vertices are shaded meanwhile.
+            if self.depth.is_none() {
+                self.hw_unbind_depth();
+            }
+            let unit_addrs = [0x85, 0x95, 0x9D].map(|r| (self.regs[r] & 0x0FFF_FFFF) << 3);
+            timed(6, || self.hw_draw(job, unit_addrs));
+            return Ok(());
+        }
         if !self.trace {
             // The geometry thread shades, assembles and sets up the triangles while this one
             // carries on with the command list.

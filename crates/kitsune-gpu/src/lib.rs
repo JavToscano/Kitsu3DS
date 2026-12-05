@@ -3,7 +3,8 @@
 //!
 //! This stage covers what the GX command queue asks of the memory side of the GPU: memory fills,
 //! DMA, texture copies, display transfers (tiling and pixel format conversion) and decoding the
-//! LCD framebuffers into RGBA images. 3D rendering is not implemented yet.
+//! LCD framebuffers into RGBA images. [`pica`] runs the 3D command lists, with a software
+//! rasteriser or, through [`pica::hw`], a renderer on the host's graphics hardware.
 
 /// The value of a debugging environment variable, read once per call site: these are consulted on
 /// hot paths (every register write, draw or transfer), where a real lookup each time is measurable.

@@ -105,6 +105,31 @@ pub fn register_all_with_save(
     audio: Option<audio::SharedAudio>,
     save_file: Option<std::path::PathBuf>,
 ) {
+    register_all_with_renderer(
+        kernel,
+        rom,
+        shared_font,
+        screens,
+        input,
+        audio,
+        save_file,
+        None,
+    );
+}
+
+/// Like [`register_all_with_save`], and renders 3D with `renderer` (the host's graphics
+/// hardware) instead of the software rasteriser when one is given.
+#[allow(clippy::too_many_arguments)]
+pub fn register_all_with_renderer(
+    kernel: &mut Kernel,
+    rom: Option<RomImage>,
+    shared_font: Option<Vec<u8>>,
+    screens: Option<gsp::SharedFrames>,
+    input: Option<hid::SharedInput>,
+    audio: Option<audio::SharedAudio>,
+    save_file: Option<std::path::PathBuf>,
+    renderer: Option<Box<dyn kitsune_gpu::pica::hw::Backend>>,
+) {
     let mut apt = Apt::new();
     if let Some(font) = shared_font {
         apt.set_shared_font(font);
@@ -123,10 +148,14 @@ pub fn register_all_with_save(
         Some(i) => Hid::with_input(i),
         None => Hid::new(),
     }));
-    kernel.register_service(Box::new(match screens {
+    let mut gsp = match screens {
         Some(sink) => Gsp::with_sink(sink),
         None => Gsp::new(),
-    }));
+    };
+    if let Some(renderer) = renderer {
+        gsp.set_backend(renderer);
+    }
+    kernel.register_service(Box::new(gsp));
     kernel.register_service(Box::new(match audio {
         Some(sink) => Dsp::with_audio(sink),
         None => Dsp::new(),

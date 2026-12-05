@@ -1,0 +1,1218 @@
+//! Rendering on the host's graphics hardware instead of the software rasteriser.
+//!
+//! [`Pica`] keeps doing everything that is about the console: registers, vertex and geometry
+//! shaders, clipping, culling, texture decoding, and reading and writing the render targets in
+//! guest memory. What it hands to a [`Backend`] is plain data: triangles already in target
+//! coordinates, a fragment program written in GLSL (generated here from the combiner stages, the
+//! lighting environment, fog and the alpha test of the draw), and the per-fragment tests.
+//!
+//! Guest memory stays the source of truth. After a batch of draws the backend's surfaces are read
+//! back at the console's resolution and written to memory, exactly like the software path. What a
+//! backend adds is surfaces larger than the console's: as long as the bytes in memory are the
+//! ones written at the last read-back (compared by hash), the next draws go on in the large
+//! surface, and a display transfer from it takes the large image to the screen.
+
+use super::{DrawState, GeometryJob, NATTR, Pica, SUBPIXEL, Vertex, clip};
+use crate::lighting::Luts;
+use crate::screen::{Image, SCREEN_HEIGHT};
+use crate::texture::{Sampler, Texture};
+use crate::transfer::DisplayTransfer;
+use crate::{PixelFormat, format};
+use kitsune_memory::AddressSpace;
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex, mpsc};
+
+/// Floats per vertex handed to a backend: clip-space position (4), colour (4), texture
+/// coordinate 0 with its `w` (3), texture coordinates 1 and 2 (4), normal quaternion (4) and view
+/// vector (3).
+pub const VERTEX_FLOATS: usize = 4 + NATTR;
+
+/// The vertex shader every draw uses, without its `#version` line (the backend adds the one its
+/// context needs). Attribute locations 0..=5 follow the layout of [`VERTEX_FLOATS`].
+pub const VERTEX_SHADER: &str = "\
+layout(location = 0) in vec4 a_pos;
+layout(location = 1) in vec4 a_color;
+layout(location = 2) in vec3 a_tc0;
+layout(location = 3) in vec4 a_tc12;
+layout(location = 4) in vec4 a_quat;
+layout(location = 5) in vec3 a_view;
+out vec4 v_color;
+out vec3 v_tc0;
+out vec4 v_tc12;
+out vec4 v_quat;
+out vec3 v_view;
+void main() {
+    v_color = a_color;
+    v_tc0 = a_tc0;
+    v_tc12 = a_tc12;
+    v_quat = a_quat;
+    v_view = a_view;
+    gl_Position = a_pos;
+}
+";
+
+/// A fragment program: GLSL without its `#version` line. Programs are shared between draws with
+/// the same structure (numbers that vary travel as uniforms), so `id` can key a backend's cache
+/// of compiled programs.
+#[derive(Debug)]
+pub struct Program {
+    /// Unique among the programs of one [`Pica`].
+    pub id: u64,
+    /// The fragment shader. Uniforms: `u[N]` (vec4 values of [`Draw::uniforms`]), `tex0`,
+    /// `tex1`, `tex2` (the texture units), `lut` (the lighting tables, when used) and
+    /// `fog_lut[128]` (when used). Output: `frag`.
+    pub fragment: String,
+}
+
+/// The stencil test of a draw, in the console's encodings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StencilState {
+    /// Comparison (0 never, 1 always, 2 equal, 3 not equal, 4 less, 5 less or equal, 6 greater,
+    /// 7 greater or equal) of `reference & mask` with `stored & mask`.
+    pub func: u32,
+    /// Reference value.
+    pub reference: u32,
+    /// Mask applied to both sides of the comparison.
+    pub mask: u32,
+    /// Bits of the stored value that may change.
+    pub write_mask: u32,
+    /// Operation when the stencil test fails, when it passes and the depth test fails, and when
+    /// both pass: 0 keep, 1 zero, 2 replace, 3 increment, 4 decrement, 5 invert, 6 increment
+    /// wrapping, 7 decrement wrapping.
+    pub ops: [u32; 3],
+}
+
+/// Blending of a draw, in the console's encodings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlendState {
+    /// Equations for colour and alpha: 0 add, 1 subtract, 2 reverse subtract, 3 min, 4 max.
+    pub equations: [u32; 2],
+    /// Factors: source colour, destination colour, source alpha, destination alpha. 0 zero,
+    /// 1 one, 2 source colour, 3 one minus it, 4 destination colour, 5 one minus it, 6 source
+    /// alpha, 7 one minus it, 8 destination alpha, 9 one minus it, 10 constant colour, 11 one
+    /// minus it, 12 constant alpha, 13 one minus it, 14 source alpha saturated.
+    pub factors: [u32; 4],
+    /// The constant colour.
+    pub color: [f32; 4],
+}
+
+/// Where a texture unit's texels come from.
+#[derive(Debug, Clone, Copy)]
+pub enum TextureSource<'a> {
+    /// A texture decoded from memory. Rows are stored top first. The `Arc` identifies it: a new
+    /// one means new contents.
+    Decoded(&'a Arc<Texture>),
+    /// The colour surface of the render target at this address, at its full size: the game
+    /// drew the texture, and memory still holds what was read back from the surface.
+    Color(u32),
+    /// The depth and stencil surface at this address read as colours, the way the console sees
+    /// that memory as an RGBA texture: stencil in red, then the depth bytes from the most
+    /// significant in green to the least in alpha.
+    Depth(u32),
+}
+
+/// One draw call, ready for the host's graphics API.
+#[derive(Debug)]
+pub struct Draw<'a> {
+    /// The fragment program.
+    pub program: &'a Arc<Program>,
+    /// Values of the program's `u` array.
+    pub uniforms: &'a [[f32; 4]],
+    /// The fog table (`[value, difference]` per entry), when the program reads `fog_lut`.
+    pub fog_table: Option<&'a [[f32; 2]; 128]>,
+    /// The lighting tables (`[value, difference]`, 256 entries for each of the 24 tables), when
+    /// the program reads `lut`. The `Arc` identifies them: a new one means new contents.
+    pub lighting_tables: Option<&'a Arc<Luts>>,
+    /// A triangle list, [`VERTEX_FLOATS`] floats per vertex. Positions are clip coordinates for
+    /// a viewport covering the whole target with memory row 0 at window row 0, and depth in
+    /// `z / w` over -1..=1 (to be clamped, not clipped). Already clipped against the near and
+    /// far planes and culled.
+    pub vertices: &'a [f32],
+    /// The texture units the program samples, at `t = 1 - v` with the first row at `t = 0`.
+    pub textures: [Option<(TextureSource<'a>, Sampler)>; 3],
+    /// Scissor rectangle in target pixels: x, y (from window row 0), width, height.
+    pub scissor: [i32; 4],
+    /// The depth comparison (same encoding as [`StencilState::func`], new against stored), or
+    /// `None` when depth is neither tested nor written.
+    pub depth_test: Option<u32>,
+    /// Whether fragments that pass write their depth.
+    pub depth_write: bool,
+    /// The stencil test, when enabled.
+    pub stencil: Option<StencilState>,
+    /// Which of red, green, blue and alpha are written.
+    pub color_mask: [bool; 4],
+    /// Blending, when enabled.
+    pub blend: Option<BlendState>,
+}
+
+/// A renderer on the host's graphics hardware. Surfaces are identified by the physical address
+/// of the render target they stand for; the one bound last receives the draws.
+pub trait Backend: Send {
+    /// How many surface pixels one console pixel takes along each axis (1 or more).
+    fn scale(&self) -> usize;
+
+    /// Makes the colour surface of the target at `addr` current. With `upload`, its contents are
+    /// replaced first (`width * height` pixels, row-major from memory row 0); without, the
+    /// surface is the one bound before under this address and size, and keeps its contents.
+    fn bind_color(&mut self, addr: u32, width: usize, height: usize, upload: Option<&[[u8; 4]]>);
+
+    /// Makes the depth and stencil surface at `addr` current (same rules as
+    /// [`Backend::bind_color`]; values are 24 bits of depth with the stencil byte above), or
+    /// none at all when `target` is `None`.
+    fn bind_depth(&mut self, target: Option<(u32, usize, usize)>, upload: Option<&[u32]>);
+
+    /// Draws into the current surfaces.
+    fn draw(&mut self, draw: &Draw<'_>);
+
+    /// The current colour surface at the console's resolution, row-major from memory row 0.
+    fn read_color(&mut self) -> Vec<[u8; 4]>;
+
+    /// The current depth and stencil surface at the console's resolution.
+    fn read_depth(&mut self) -> Vec<u32>;
+
+    /// `rows` target rows starting at `first_row` of the colour surface of the target at `addr`,
+    /// at the surface's full size (`width * scale` by `rows * scale` RGBA pixels, row-major from
+    /// the lowest memory row), if there is such a surface.
+    fn read_color_scaled(
+        &mut self,
+        addr: u32,
+        width: usize,
+        height: usize,
+        first_row: usize,
+        rows: usize,
+    ) -> Option<Vec<u8>>;
+}
+
+/// What is known about a surface the backend holds: its size, how many bytes a pixel takes in
+/// memory, and the hash of the bytes memory held when the surface was last in step with it.
+type Known = (usize, usize, usize, u64);
+
+/// A screen image larger than the console's, taken from a backend surface by a display transfer.
+struct ScaledScreen {
+    /// Hash of the framebuffer bytes the display transfer wrote (`len` of them).
+    hash: u64,
+    len: usize,
+    /// The screen, upright.
+    image: Image,
+}
+
+/// Where a queued draw takes each texture unit from, decided when the draw was issued.
+#[derive(Clone, Copy)]
+enum Source {
+    Decoded,
+    Color(u32),
+    Depth(u32),
+}
+
+/// What a worker thread makes of a draw: its triangles as backend vertices and its fragment
+/// program.
+struct Shaded {
+    state: DrawState,
+    vertices: Vec<f32>,
+    triangles: u64,
+    fragment: String,
+    uniforms: Vec<[f32; 4]>,
+}
+
+/// A draw whose vertices are being shaded on a worker thread.
+struct Pending {
+    result: mpsc::Receiver<Shaded>,
+    sources: [Source; 3],
+}
+
+type Task = Box<dyn FnOnce() + Send>;
+
+/// Threads that shade vertices and assemble triangles while the command list goes on. The
+/// backend still receives the draws in order, from the thread that owns [`Pica`].
+struct Workers {
+    tasks: mpsc::Sender<Task>,
+}
+
+impl Workers {
+    fn spawn() -> Self {
+        let (tasks, queue) = mpsc::channel::<Task>();
+        let queue = Arc::new(Mutex::new(queue));
+        let count = std::thread::available_parallelism()
+            .map_or(2, |n| n.get().saturating_sub(1))
+            .clamp(1, 6);
+        for i in 0..count {
+            let queue = queue.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("hw-geometry-{i}"))
+                .spawn(move || {
+                    loop {
+                        // The lock is held only to take a task, not while running it.
+                        let task = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        match task {
+                            Ok(task) => task(),
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+        Self { tasks }
+    }
+}
+
+/// What [`Pica`] remembers on behalf of its backend.
+#[derive(Default)]
+pub(super) struct Tracking {
+    color: HashMap<u32, Known>,
+    depth: HashMap<u32, Known>,
+    /// Whether draws changed the current surfaces since they were bound.
+    pub(super) color_dirty: bool,
+    pub(super) depth_dirty: bool,
+    /// Whether the backend has a depth surface bound.
+    pub(super) depth_bound: bool,
+    programs: HashMap<String, Arc<Program>>,
+    screens: HashMap<u32, ScaledScreen>,
+    workers: Option<Workers>,
+    /// Draws issued and not yet handed to the backend, oldest first.
+    pending: VecDeque<Pending>,
+}
+
+impl Tracking {
+    /// Forgets every surface (their contents can no longer be trusted) and every queued draw.
+    pub(super) fn reset(&mut self) {
+        self.color.clear();
+        self.depth.clear();
+        self.screens.clear();
+        self.pending.clear();
+        self.color_dirty = false;
+        self.depth_dirty = false;
+        self.depth_bound = false;
+    }
+}
+
+/// A fast 64-bit hash of `bytes`, to notice when memory no longer holds what was written to it.
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h = K ^ bytes.len() as u64;
+    let (words, rest) = bytes.as_chunks::<8>();
+    for w in words {
+        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(K).rotate_left(27);
+    }
+    for &b in rest {
+        h = (h ^ u64::from(b)).wrapping_mul(K).rotate_left(27);
+    }
+    h ^ (h >> 31)
+}
+
+/// The physical address of a virtual one inside VRAM or the linear heap (the inverse of
+/// [`super::phys_to_virt`]).
+fn virt_to_phys(virt: u32) -> Option<u32> {
+    match virt {
+        0x1F00_0000..=0x1F5F_FFFF => Some(virt - 0x1F00_0000 + 0x1800_0000),
+        0x1400_0000..=0x1BFF_FFFF => Some(virt - 0x1400_0000 + 0x2000_0000),
+        _ => None,
+    }
+}
+
+impl Pica {
+    /// Renders with `backend` from now on instead of the software rasteriser.
+    pub fn set_backend(&mut self, backend: Box<dyn Backend>) {
+        self.target = None;
+        self.depth = None;
+        self.hw.reset();
+        self.backend = Some(backend);
+    }
+
+    /// Whether a hardware backend is in use.
+    pub fn has_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    /// Binds the backend's colour surface for the target at `addr`, whose bytes in memory are
+    /// `raw`; `decode` turns them into pixels when the surface has to be filled from memory.
+    pub(super) fn hw_bind_color(
+        &mut self,
+        addr: u32,
+        width: usize,
+        height: usize,
+        format: PixelFormat,
+        raw: &[u8],
+        decode: impl FnOnce() -> Vec<[u8; 4]>,
+    ) {
+        self.hw_drain(true);
+        let Some(backend) = self.backend.as_mut() else {
+            return;
+        };
+        let known = (width, height, format.bytes(), hash_bytes(raw));
+        if self.hw.color.get(&addr) == Some(&known) {
+            backend.bind_color(addr, width, height, None);
+        } else {
+            backend.bind_color(addr, width, height, Some(&decode()));
+            self.hw.color.insert(addr, known);
+        }
+        self.hw.color_dirty = false;
+    }
+
+    /// The same for the depth and stencil surface.
+    pub(super) fn hw_bind_depth(
+        &mut self,
+        addr: u32,
+        width: usize,
+        height: usize,
+        raw: &[u8],
+        decode: impl FnOnce() -> Vec<u32>,
+    ) {
+        self.hw_drain(true);
+        let Some(backend) = self.backend.as_mut() else {
+            return;
+        };
+        self.hw.depth_bound = true;
+        let known = (
+            width,
+            height,
+            raw.len() / (width * height).max(1),
+            hash_bytes(raw),
+        );
+        if self.hw.depth.get(&addr) == Some(&known) {
+            backend.bind_depth(Some((addr, width, height)), None);
+        } else {
+            backend.bind_depth(Some((addr, width, height)), Some(&decode()));
+            self.hw.depth.insert(addr, known);
+        }
+        self.hw.depth_dirty = false;
+    }
+
+    /// Records that memory at the colour target `addr` now holds `bytes`, read back from the
+    /// backend's surface.
+    pub(super) fn hw_wrote_color(&mut self, addr: u32, width: usize, height: usize, bytes: &[u8]) {
+        let bpp = bytes.len() / (width * height).max(1);
+        self.hw
+            .color
+            .insert(addr, (width, height, bpp, hash_bytes(bytes)));
+    }
+
+    /// The same for the depth target.
+    pub(super) fn hw_wrote_depth(&mut self, addr: u32, width: usize, height: usize, bytes: &[u8]) {
+        let bpp = bytes.len() / (width * height).max(1);
+        self.hw
+            .depth
+            .insert(addr, (width, height, bpp, hash_bytes(bytes)));
+    }
+
+    /// Where the backend should take the texels of `texture` (decoded from the memory at
+    /// physical address `addr`) from: one of its own surfaces when the texture is exactly a
+    /// render target that is in step with memory and is not being drawn to, so that what the
+    /// game rendered into a texture keeps the surface's resolution.
+    fn texture_source(&self, texture: &Arc<Texture>, addr: u32) -> Source {
+        let decoded = Source::Decoded;
+        if texture.format != crate::texture::TextureFormat::Rgba8 {
+            return decoded;
+        }
+        let matches = |known: Option<&Known>| {
+            known.is_some_and(|&(w, h, bpp, hash)| {
+                (w, h, bpp) == (texture.width, texture.height, 4)
+                    && hash == hash_bytes(&texture.data)
+            })
+        };
+        // A colour surface cannot be sampled while it is drawn to; the backend reads depth
+        // through a copy, so that one can.
+        let drawing_to = self.target.as_ref().is_some_and(|t| t.addr == addr);
+        if !drawing_to && matches(self.hw.color.get(&addr)) {
+            return Source::Color(addr);
+        }
+        if matches(self.hw.depth.get(&addr)) {
+            return Source::Depth(addr);
+        }
+        decoded
+    }
+
+    /// Tells the backend that draws have no depth surface from now on.
+    pub(super) fn hw_unbind_depth(&mut self) {
+        if !self.hw.depth_bound {
+            return;
+        }
+        self.hw_drain(true);
+        self.hw.depth_bound = false;
+        if let Some(backend) = self.backend.as_mut() {
+            backend.bind_depth(None, None);
+        }
+    }
+
+    /// Queues one draw for the backend. Its vertices are shaded, clipped and culled (as the
+    /// software rasteriser's setup does) and its fragment program is written on a worker
+    /// thread; the backend gets the draws in the order they were issued.
+    pub(super) fn hw_draw(&mut self, job: GeometryJob, unit_addrs: [u32; 3]) {
+        let st = &job.state;
+        let sources = [0, 1, 2].map(|u| match &st.units[u] {
+            Some((texture, _)) if st.uses_tex[u] => self.texture_source(texture, unit_addrs[u]),
+            _ => Source::Decoded,
+        });
+        let dm = st.depth_ctl;
+        if st.color_write && (dm >> 8) & 0xF != 0 {
+            self.hw.color_dirty = true;
+        }
+        if (dm & 1 != 0 && dm & (1 << 12) != 0 && st.depth_write)
+            || st.stencil.is_some_and(|s| s.write_mask != 0)
+        {
+            self.hw.depth_dirty = true;
+        }
+        let (sender, result) = mpsc::channel();
+        let task: Task = Box::new(move || {
+            let mut job = job;
+            let tris = job.triangles();
+            let (vertices, triangles) = backend_vertices(&job.state, &tris);
+            let (fragment, uniforms) = fragment_program(&job.state);
+            let _ = sender.send(Shaded {
+                state: job.state,
+                vertices,
+                triangles,
+                fragment,
+                uniforms,
+            });
+        });
+        let workers = self.hw.workers.get_or_insert_with(Workers::spawn);
+        if let Err(mpsc::SendError(task)) = workers.tasks.send(task) {
+            // No worker is left to take it: do the work here.
+            task();
+        }
+        self.hw.pending.push_back(Pending { result, sources });
+        // Hand over what is ready, and do not let the queue grow without bound.
+        let wait = self.hw.pending.len() > 512;
+        self.hw_drain(wait);
+    }
+
+    /// Hands queued draws to the backend, oldest first: all of them when `wait` is set,
+    /// otherwise those whose vertices are ready.
+    pub(super) fn hw_drain(&mut self, wait: bool) {
+        while let Some(front) = self.hw.pending.front() {
+            let shaded = if wait {
+                front.result.recv().ok()
+            } else {
+                match front.result.try_recv() {
+                    Ok(shaded) => Some(shaded),
+                    Err(mpsc::TryRecvError::Empty) => return,
+                    Err(mpsc::TryRecvError::Disconnected) => None,
+                }
+            };
+            let Some(pending) = self.hw.pending.pop_front() else {
+                return;
+            };
+            if let Some(shaded) = shaded {
+                self.hw_submit(&shaded, pending.sources);
+            }
+        }
+    }
+
+    /// Describes the fragment pipeline of a shaded draw and sends it to the backend.
+    fn hw_submit(&mut self, shaded: &Shaded, sources: [Source; 3]) {
+        let st = &shaded.state;
+        self.stats.triangles += shaded.triangles;
+        if shaded.vertices.is_empty() {
+            return;
+        }
+        let program = match self.hw.programs.get(&shaded.fragment) {
+            Some(program) => program.clone(),
+            None => {
+                let program = Arc::new(Program {
+                    id: self.hw.programs.len() as u64,
+                    fragment: shaded.fragment.clone(),
+                });
+                self.hw
+                    .programs
+                    .insert(shaded.fragment.clone(), program.clone());
+                program
+            }
+        };
+        let dm = st.depth_ctl;
+        let mask = (dm >> 8) & 0xF;
+        let color_mask = [0, 1, 2, 3].map(|c| st.color_write && mask & (1 << c) != 0);
+        let depth_write = dm & 1 != 0 && dm & (1 << 12) != 0 && st.depth_write;
+        let (sx0, sy0, sx1, sy1) = st.scissor;
+        let (sx0, sy0) = (sx0.clamp(0, st.tw), sy0.clamp(0, st.th));
+        let (sx1, sy1) = (sx1.clamp(sx0, st.tw), sy1.clamp(sy0, st.th));
+        let func = st.blend_func;
+        let draw = Draw {
+            program: &program,
+            uniforms: &shaded.uniforms,
+            fog_table: st.fog_lut.as_deref(),
+            lighting_tables: st
+                .lighting
+                .as_ref()
+                .filter(|_| st.uses_light)
+                .map(|l| l.tables()),
+            vertices: &shaded.vertices,
+            textures: [0, 1, 2].map(|u| {
+                st.units[u]
+                    .as_ref()
+                    .filter(|_| st.uses_tex[u])
+                    .map(|(t, s)| {
+                        let source = match sources[u] {
+                            Source::Decoded => TextureSource::Decoded(t),
+                            Source::Color(addr) => TextureSource::Color(addr),
+                            Source::Depth(addr) => TextureSource::Depth(addr),
+                        };
+                        (source, *s)
+                    })
+            }),
+            // Window y counts from the bottom of the target and memory row 0 is its top, the
+            // row the backend puts first.
+            scissor: [sx0, st.th - sy1, sx1 - sx0, sy1 - sy0],
+            depth_test: (dm & 1 != 0).then_some((dm >> 4) & 7),
+            depth_write,
+            stencil: st.stencil.map(|s| StencilState {
+                func: s.func,
+                reference: s.reference,
+                mask: s.mask,
+                write_mask: s.write_mask,
+                ops: s.ops,
+            }),
+            color_mask,
+            blend: st.blend.then_some(BlendState {
+                equations: [func & 7, (func >> 8) & 7],
+                factors: [
+                    (func >> 16) & 0xF,
+                    (func >> 20) & 0xF,
+                    (func >> 24) & 0xF,
+                    (func >> 28) & 0xF,
+                ],
+                color: st.blend_color,
+            }),
+        };
+        if let Some(backend) = self.backend.as_mut() {
+            backend.draw(&draw);
+        }
+    }
+
+    /// After a display transfer has run in memory: if its source is a backend surface that is in
+    /// step with memory, keeps the surface's full-size image for the screen the transfer wrote.
+    pub fn transfer_scaled(&mut self, mem: &AddressSpace, t: &DisplayTransfer) {
+        let Some(backend) = self.backend.as_mut() else {
+            return;
+        };
+        self.hw.screens.remove(&t.dst);
+        let scale = backend.scale();
+        let f = t.flags;
+        let (in_w, in_h) = ((t.in_dim & 0xFFFF) as usize, (t.in_dim >> 16) as usize);
+        let (out_w, out_h) = ((t.out_dim & 0xFFFF) as usize, (t.out_dim >> 16) as usize);
+        let (sx, sy) = match (f >> 24) & 3 {
+            0 => (1, 1),
+            1 => (2, 1),
+            2 => (2, 2),
+            _ => return,
+        };
+        let (out_w, out_h) = (out_w / sx, out_h / sy);
+        let (Some(in_fmt), Some(out_fmt)) = (
+            format::PixelFormat::from_id((f >> 8) & 7),
+            format::PixelFormat::from_id((f >> 12) & 7),
+        ) else {
+            return;
+        };
+        // Only the usual shape: a tiled source read from its first row into a linear screen.
+        if f & ((1 << 1) | (1 << 5) | (1 << 16)) != 0 || out_w == 0 || out_h == 0 {
+            return;
+        }
+        let Some(phys) = virt_to_phys(t.src) else {
+            return;
+        };
+        // The source may start some rows into a target (a screen drawn at the end of a taller
+        // buffer), whole tiles down.
+        let Some((base, (width, height, bpp, hash))) = self
+            .hw
+            .color
+            .iter()
+            .map(|(&addr, &known)| (addr, known))
+            .find(|&(addr, (w, h, bpp, _))| phys >= addr && ((phys - addr) as usize) < w * h * bpp)
+        else {
+            return;
+        };
+        let offset = (phys - base) as usize;
+        let first_row = offset / (width * bpp);
+        if !offset.is_multiple_of(width * bpp * 8) || width != in_w || bpp != in_fmt.bytes() {
+            return;
+        }
+        if out_w * sx > in_w || out_h * sy > in_h || first_row + out_h * sy > height {
+            return;
+        }
+        let Some(virt) = super::phys_to_virt(base) else {
+            return;
+        };
+        let in_step = mem
+            .read_bytes(virt, width * height * bpp)
+            .is_ok_and(|bytes| hash_bytes(&bytes) == hash);
+        if !in_step {
+            return;
+        }
+        let len = out_w * out_h * out_fmt.bytes();
+        let Ok(written) = mem.read_bytes(t.dst, len) else {
+            return;
+        };
+        let Some(src) = backend.read_color_scaled(base, width, height, first_row, out_h * sy)
+        else {
+            return;
+        };
+        let (big_w, big_h) = (out_w * scale, out_h * scale);
+        let src_w = width * scale;
+        let image = if sx == 1 && sy == 1 {
+            upright(&src, src_w, big_w, big_h, f & 1 != 0)
+        } else {
+            // A transfer that shrinks averages blocks of the surface first.
+            let mut rgba = vec![0u8; big_w * big_h * 4];
+            for (y, row) in rgba.chunks_exact_mut(big_w * 4).enumerate() {
+                for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let mut acc = [0u32; 4];
+                    for dy in 0..sy {
+                        for dx in 0..sx {
+                            let at = ((y * sy + dy) * src_w + x * sx + dx) * 4;
+                            for (a, c) in acc.iter_mut().zip(&src[at..at + 4]) {
+                                *a += u32::from(*c);
+                            }
+                        }
+                    }
+                    *px = acc.map(|a| (a / (sx * sy) as u32) as u8);
+                }
+            }
+            upright(&rgba, big_w, big_w, big_h, f & 1 != 0)
+        };
+        self.hw.screens.insert(
+            t.dst,
+            ScaledScreen {
+                hash: hash_bytes(&written),
+                len,
+                image,
+            },
+        );
+    }
+
+    /// The screen whose framebuffer is at `address` (`width` by 240 pixels at the console's
+    /// size), larger than the console shows it, when a display transfer took it from a backend
+    /// surface and the framebuffer still holds what that transfer wrote.
+    pub fn scaled_screen(
+        &self,
+        mem: &AddressSpace,
+        address: u32,
+        width: usize,
+        stride: u32,
+        format: PixelFormat,
+    ) -> Option<Image> {
+        let scale = self.backend.as_ref()?.scale();
+        let screen = self.hw.screens.get(&address)?;
+        let bpp = format.bytes();
+        if stride as usize != SCREEN_HEIGHT * bpp
+            || screen.len != width * SCREEN_HEIGHT * bpp
+            || screen.image.width != width * scale
+            || screen.image.height != SCREEN_HEIGHT * scale
+        {
+            return None;
+        }
+        let bytes = mem.read_bytes(address, screen.len).ok()?;
+        (hash_bytes(&bytes) == screen.hash).then(|| screen.image.clone())
+    }
+}
+
+/// Turns what a display transfer writes into an upright image. The source holds the transfer's
+/// output rows (`rows` of them, `width` pixels each, `src_width` pixels apart; taken in reverse
+/// order when the transfer flips). Framebuffer memory is column-major with the bottom pixel of
+/// each column first, so each of those rows is one screen column.
+fn upright(src: &[u8], src_width: usize, width: usize, rows: usize, flip: bool) -> Image {
+    let (w, h) = (rows, width);
+    let mut rgba = vec![0u8; w * h * 4];
+    // A band of columns at a time: the band's source rows are read side by side and the image
+    // rows are written in order, which keeps both within the processor's caches.
+    const BAND: usize = 32;
+    for x0 in (0..w).step_by(BAND) {
+        let x1 = (x0 + BAND).min(w);
+        for (y, line) in rgba.chunks_exact_mut(w * 4).enumerate() {
+            let column = h - 1 - y;
+            for (x, px) in line.as_chunks_mut::<4>().0[x0..x1].iter_mut().enumerate() {
+                let x = x0 + x;
+                let row = if flip { rows - 1 - x } else { x };
+                let at = (row * src_width + column) * 4;
+                *px = [src[at], src[at + 1], src[at + 2], 255];
+            }
+        }
+    }
+    Image {
+        width: w,
+        height: h,
+        rgba,
+    }
+}
+
+/// The triangles of a draw as backend vertices: clipped against the near and far planes and
+/// culled. Also returns how many triangles are left.
+fn backend_vertices(st: &DrawState, tris: &[[Vertex; 3]]) -> (Vec<f32>, u64) {
+    let mut vertices = Vec::with_capacity(tris.len() * 3 * VERTEX_FLOATS);
+    let mut count = 0u64;
+    for tri in tris {
+        if tri
+            .iter()
+            .all(|v| v.pos[2] <= 0.0 && v.pos[2] + v.pos[3] >= 0.0)
+        {
+            count += u64::from(push_triangle(st, tri, &mut vertices));
+            continue;
+        }
+        let mut poly: Vec<Vertex> = tri.to_vec();
+        for plane in 0..2 {
+            poly = clip(&poly, plane);
+            if poly.len() < 3 {
+                break;
+            }
+        }
+        if poly.len() < 3 {
+            continue;
+        }
+        for i in 1..poly.len() - 1 {
+            count += u64::from(push_triangle(
+                st,
+                &[poly[0], poly[i], poly[i + 1]],
+                &mut vertices,
+            ));
+        }
+    }
+    (vertices, count)
+}
+
+/// Appends one triangle to `out` unless it is degenerate, behind the eye or culled. Returns
+/// whether it was kept.
+fn push_triangle(st: &DrawState, tri: &[Vertex; 3], out: &mut Vec<f32>) -> bool {
+    let mut screen = [[0.0f32; 2]; 3];
+    let mut pos = [[0.0f32; 4]; 3];
+    for (i, v) in tri.iter().enumerate() {
+        let w = v.pos[3];
+        if w <= 0.0 {
+            return false;
+        }
+        let (nx, ny, nz) = (v.pos[0] / w, v.pos[1] / w, v.pos[2] / w);
+        let mut depth = if st.transform {
+            st.scale * nz + st.offset
+        } else {
+            -nz
+        };
+        if st.w_buffer {
+            depth *= w;
+        }
+        if st.depth_ctl & 1 == 0 {
+            depth = 0.0;
+        }
+        let (sx, sy) = (
+            st.vp_x + st.half_w * (nx + 1.0),
+            st.vp_y + st.half_h * (ny + 1.0),
+        );
+        screen[i] = [sx, sy];
+        pos[i] = [
+            (2.0 * sx / st.tw as f32 - 1.0) * w,
+            (1.0 - 2.0 * sy / st.th as f32) * w,
+            (2.0 * depth - 1.0) * w,
+            w,
+        ];
+    }
+    // The facing is decided as the software rasteriser decides it: on positions snapped to
+    // sixteenths of a pixel.
+    let fixed =
+        screen.map(|p| p.map(|c| (c * SUBPIXEL as f32).round().clamp(-2.0e8, 2.0e8) as i64));
+    let [f0, f1, f2] = fixed;
+    let area2 = (f1[0] - f0[0]) * (f2[1] - f0[1]) - (f2[0] - f0[0]) * (f1[1] - f0[1]);
+    match (area2, st.cull) {
+        (0, _) => return false,
+        (a, 1) if a > 0 => return false,
+        (a, 2) if a < 0 => return false,
+        _ => {}
+    }
+    let mut attrs = [tri[0].attr, tri[1].attr, tri[2].attr];
+    if st.lighting.is_some() {
+        // A quaternion and its negative are the same rotation: bring the three to the same side
+        // so interpolating between them does not pass through zero.
+        let [first, rest @ ..] = &mut attrs;
+        for other in rest {
+            let dot: f32 = (11..15).map(|k| first[k] * other[k]).sum();
+            if dot < 0.0 {
+                for q in &mut other[11..15] {
+                    *q = -*q;
+                }
+            }
+        }
+    }
+    for (p, a) in pos.iter().zip(&attrs) {
+        out.extend_from_slice(p);
+        out.extend_from_slice(a);
+    }
+    true
+}
+
+/// Component selection of a combiner colour operand.
+fn swizzle(sel: [u8; 3]) -> String {
+    sel.iter()
+        .map(|&c| ['r', 'g', 'b', 'a'][c as usize])
+        .collect()
+}
+
+/// A combiner function over GLSL expressions `a`, `b` and `c` (of any one type).
+fn combine(func: u8, zero_five: &str) -> String {
+    match func {
+        1 => "a * b".into(),
+        2 => "a + b".into(),
+        3 => format!("a + b - {zero_five}"),
+        4 => "a * c + b * (1.0 - c)".into(),
+        5 => "a - b".into(),
+        8 => "a * b + c".into(),
+        9 => "min(a + b, 1.0) * c".into(),
+        _ => "a".into(),
+    }
+}
+
+/// Writes the fragment program of a draw: its GLSL source and the values of its `u` array.
+/// Everything that is structure (which stages, sources, functions, tests) is in the source;
+/// colours and other numbers are uniforms, so draws that differ only in those share a program.
+fn fragment_program(st: &DrawState) -> (String, Vec<[f32; 4]>) {
+    let mut u: Vec<[f32; 4]> = Vec::new();
+    let mut body = String::new();
+    let mut uses_lut = false;
+    // Slots, as the software combiner numbers them: 0 vertex colour, 1-3 textures, 4 zero,
+    // 5 the combiner buffer, 6 the stage's constant, 7 the previous stage, 8-9 lighting.
+    body.push_str("    vec4 s0 = v_color;\n    vec4 s4 = vec4(0.0);\n");
+    for unit in 0..3 {
+        let coords = match unit {
+            0 if st.tex0_projected => {
+                "(v_tc0.z != 0.0 ? v_tc0.xy / v_tc0.z : v_tc0.xy)".to_string()
+            }
+            0 => "v_tc0.xy".to_string(),
+            1 => "v_tc12.xy".to_string(),
+            _ if st.tex2_uses_tc1 => "v_tc12.xy".to_string(),
+            _ => "v_tc12.zw".to_string(),
+        };
+        if st.uses_tex[unit] && st.units[unit].is_some() {
+            let _ = writeln!(
+                body,
+                "    vec2 c{unit} = {coords};\n    vec4 s{n} = texture(tex{unit}, vec2(c{unit}.x, 1.0 - c{unit}.y));",
+                n = unit + 1
+            );
+        } else {
+            let _ = writeln!(body, "    vec4 s{} = vec4(0.0);", unit + 1);
+        }
+    }
+    match st.lighting.as_ref().filter(|_| st.uses_light) {
+        Some(lighting) => {
+            uses_lut = true;
+            let texel = lighting.bump_unit().map(|unit| format!("s{}", unit + 1));
+            body.push_str(&lighting.glsl(&mut u, texel.as_deref()));
+        }
+        None => body.push_str("    vec4 s8 = vec4(0.0);\n    vec4 s9 = vec4(0.0);\n"),
+    }
+    u.push(st.buffer_color);
+    let _ = writeln!(
+        body,
+        "    vec4 s5 = u[{}];\n    vec4 s7 = vec4(0.0);",
+        u.len() - 1
+    );
+    for cfg in &st.program {
+        u.push(cfg.constant);
+        let constant = format!("u[{}]", u.len() - 1);
+        let slot = |s: u8| {
+            if s == 6 {
+                constant.clone()
+            } else {
+                format!("s{s}")
+            }
+        };
+        body.push_str("    {\n");
+        for (i, name) in ["a", "b", "c"].iter().enumerate() {
+            let invert = |expr: String, inverted: bool| {
+                if inverted {
+                    format!("(1.0 - {expr})")
+                } else {
+                    expr
+                }
+            };
+            let rgb = invert(
+                format!("{}.{}", slot(cfg.rgb_slot[i]), swizzle(cfg.rgb_sel[i])),
+                cfg.sign[i][0] < 0.0,
+            );
+            let alpha = invert(
+                format!(
+                    "{}.{}",
+                    slot(cfg.a_slot[i]),
+                    ['r', 'g', 'b', 'a'][cfg.a_sel[i] as usize]
+                ),
+                cfg.sign[i][3] < 0.0,
+            );
+            let _ = writeln!(body, "        vec4 {name} = vec4({rgb}, {alpha});");
+        }
+        if (6..=7).contains(&cfg.f_rgb) {
+            body.push_str(
+                "        float d = clamp(4.0 * dot(a.rgb - 0.5, b.rgb - 0.5), 0.0, 1.0);\n",
+            );
+            if cfg.f_rgb == 7 {
+                body.push_str("        vec4 o = vec4(d);\n");
+            } else {
+                let _ = writeln!(
+                    body,
+                    "        vec4 o = vec4(vec3(d), ({}).a);",
+                    combine(cfg.f_alpha, "0.5")
+                );
+            }
+        } else {
+            let _ = writeln!(
+                body,
+                "        vec4 o = vec4(({}).rgb, ({}).a);",
+                combine(cfg.f_rgb, "0.5"),
+                combine(cfg.f_alpha, "0.5")
+            );
+        }
+        if cfg.clamp {
+            let _ = writeln!(
+                body,
+                "        o = clamp(clamp(o, 0.0, 1.0) * vec4(vec3({:?}), {:?}), 0.0, 1.0);",
+                cfg.scale[0], cfg.scale[3]
+            );
+        }
+        body.push_str("        s7 = o;\n");
+        if cfg.buffer_rgb {
+            body.push_str("        s5.rgb = o.rgb;\n");
+        }
+        if cfg.buffer_alpha {
+            body.push_str("        s5.a = o.a;\n");
+        }
+        body.push_str("    }\n");
+    }
+    body.push_str("    vec4 color = s7;\n");
+    let fog = st.fog_mode == 1 || st.fog_lut.is_some();
+    if fog {
+        u.push([st.fog_color[0], st.fog_color[1], st.fog_color[2], 0.0]);
+        u.push([st.fog_slope, st.fog_offset, 0.0, 0.0]);
+        let (color, linear) = (u.len() - 2, u.len() - 1);
+        let _ = writeln!(
+            body,
+            "    float fd = clamp(gl_FragCoord.z, 0.0, 1.0);{}",
+            if st.fog_zflip { " fd = 1.0 - fd;" } else { "" }
+        );
+        // Linear fog first and the table after it, as the software pipeline applies them.
+        if st.fog_mode == 1 {
+            let _ = writeln!(
+                body,
+                "    float fl = clamp(u[{linear}].x * fd + u[{linear}].y, 0.0, 1.0);\n    color.rgb = fl * color.rgb + (1.0 - fl) * u[{color}].rgb;"
+            );
+        }
+        if st.fog_lut.is_some() {
+            let _ = writeln!(
+                body,
+                "    float fp = fd * 128.0;\n    int fi = min(int(fp), 127);\n    vec2 fe = fog_lut[fi];\n    float ft = clamp(fe.x + fe.y * (fp - float(fi)), 0.0, 1.0);\n    color.rgb = ft * color.rgb + (1.0 - ft) * u[{color}].rgb;"
+            );
+        }
+    }
+    let at = st.alpha_test;
+    if at & 1 != 0 {
+        u.push([((at >> 8) & 0xFF) as f32, 0.0, 0.0, 0.0]);
+        let reference = format!("u[{}].x", u.len() - 1);
+        let a8 = "floor(clamp(color.a, 0.0, 1.0) * 255.0 + 0.5)";
+        match (at >> 4) & 7 {
+            0 => body.push_str("    discard;\n"),
+            1 => {}
+            func => {
+                let op = ["", "", "==", "!=", "<", "<=", ">", ">="][func as usize];
+                let _ = writeln!(body, "    if (!({a8} {op} {reference})) discard;");
+            }
+        }
+    }
+    body.push_str("    frag = clamp(color, 0.0, 1.0);\n");
+    let mut source = String::with_capacity(body.len() + 1024);
+    let _ = writeln!(source, "uniform vec4 u[{}];", u.len().max(1));
+    source.push_str("uniform sampler2D tex0;\nuniform sampler2D tex1;\nuniform sampler2D tex2;\n");
+    if uses_lut {
+        source.push_str(crate::lighting::GLSL_TABLE_READ);
+    }
+    if st.fog_lut.is_some() {
+        source.push_str("uniform vec2 fog_lut[128];\n");
+    }
+    source.push_str(
+        "in vec4 v_color;\nin vec3 v_tc0;\nin vec4 v_tc12;\nin vec4 v_quat;\nin vec3 v_view;\n\
+         out vec4 frag;\nvoid main() {\n",
+    );
+    source.push_str(&body);
+    source.push_str("}\n");
+    (source, u)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::phys_to_virt;
+    use super::*;
+
+    /// A backend that records what it is asked and hands back fixed contents.
+    struct Recorder {
+        log: Arc<Mutex<Vec<String>>>,
+        pixel: [u8; 4],
+    }
+
+    impl Backend for Recorder {
+        fn scale(&self) -> usize {
+            2
+        }
+        fn bind_color(&mut self, addr: u32, w: usize, h: usize, upload: Option<&[[u8; 4]]>) {
+            let what = upload.map(|p| p[0]);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("color {addr:#x} {w}x{h} {what:?}"));
+        }
+        fn bind_depth(&mut self, target: Option<(u32, usize, usize)>, upload: Option<&[u32]>) {
+            let what = upload.map(|d| d[0]);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("depth {target:x?} {what:x?}"));
+        }
+        fn draw(&mut self, draw: &Draw<'_>) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("draw {}", draw.vertices.len() / VERTEX_FLOATS));
+        }
+        fn read_color(&mut self) -> Vec<[u8; 4]> {
+            vec![self.pixel; 64]
+        }
+        fn read_depth(&mut self) -> Vec<u32> {
+            vec![0; 64]
+        }
+        fn read_color_scaled(
+            &mut self,
+            _addr: u32,
+            width: usize,
+            _height: usize,
+            _first_row: usize,
+            rows: usize,
+        ) -> Option<Vec<u8>> {
+            Some(self.pixel.repeat(width * rows * 4))
+        }
+    }
+
+    /// A GPU with a recording backend and an 8x8 RGBA8 colour buffer at the start of VRAM.
+    fn recorded() -> (Pica, AddressSpace, Arc<Mutex<Vec<String>>>) {
+        let mut mem = AddressSpace::new();
+        mem.map_zeroed(0x1F00_0000, 0x1000, kitsune_memory::Perm::RW)
+            .unwrap();
+        let mut pica = Pica::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        pica.set_backend(Box::new(Recorder {
+            log: log.clone(),
+            pixel: [10, 20, 30, 40],
+        }));
+        pica.regs[0x11D] = 0x1800_0000 >> 3;
+        pica.regs[0x11E] = 8 | (7 << 12);
+        (pica, mem, log)
+    }
+
+    #[test]
+    fn a_surface_is_uploaded_only_when_memory_no_longer_matches_it() {
+        let (mut pica, mut mem, log) = recorded();
+        let take = || std::mem::take(&mut *log.lock().unwrap());
+        // First use: the surface is filled from memory.
+        assert!(pica.load_target(&mem));
+        assert_eq!(take(), ["color 0x18000000 8x8 Some([0, 0, 0, 0])"]);
+        // Draws changed it: it is read back and memory gets the pixels (stored A, B, G, R).
+        pica.hw.color_dirty = true;
+        pica.sync(&mut mem).unwrap();
+        assert_eq!(
+            mem.read_bytes(0x1F00_0000, 4).unwrap(),
+            [40, 30, 20, 10],
+            "written back"
+        );
+        // Memory still holds what was read back: the surface is bound as it is.
+        assert!(pica.load_target(&mem));
+        assert_eq!(take(), ["color 0x18000000 8x8 None"]);
+        pica.sync(&mut mem).unwrap();
+        // Something else wrote the buffer (a fill, the game itself): upload again.
+        mem.kernel_write(0x1F00_0000, &[0xFF; 4]).unwrap();
+        assert!(pica.load_target(&mem));
+        assert_eq!(take(), ["color 0x18000000 8x8 Some([255, 255, 255, 255])"]);
+    }
+
+    #[test]
+    fn a_display_transfer_from_a_surface_keeps_its_full_size_image() {
+        let (mut pica, mut mem, _log) = recorded();
+        // An 8x8 "screen" is not one of the console's, so shrink the check to the bookkeeping:
+        // the image is kept for the destination while the framebuffer holds what was written.
+        assert!(pica.load_target(&mem));
+        pica.hw.color_dirty = true;
+        pica.sync(&mut mem).unwrap();
+        let transfer = DisplayTransfer {
+            src: 0x1F00_0000,
+            dst: 0x1F00_0800,
+            in_dim: (8 << 16) | 8,
+            out_dim: (8 << 16) | 8,
+            flags: 0,
+        };
+        crate::transfer::display_transfer(&mut mem, transfer).unwrap();
+        pica.transfer_scaled(&mem, &transfer);
+        let screen = pica.hw.screens.get(&0x1F00_0800).expect("kept");
+        assert_eq!((screen.image.width, screen.image.height), (16, 16));
+        assert_eq!(screen.image.rgba[..4], [10, 20, 30, 255]);
+        // A transfer from memory the backend has no surface for forgets it.
+        let other = DisplayTransfer {
+            src: 0x1F00_0400,
+            ..transfer
+        };
+        pica.transfer_scaled(&mem, &other);
+        assert!(pica.hw.screens.is_empty());
+    }
+
+    #[test]
+    fn the_fragment_program_follows_the_draw_state() {
+        let mut pica = Pica::new();
+        // One stage that replaces with the vertex colour; alpha test "greater than 0x80".
+        pica.regs[0xC0] = 0;
+        pica.regs[0x104] = 1 | (6 << 4) | (0x80 << 8);
+        let (plain, uniforms) = fragment_program(&pica.draw_state([None, None, None], 64, 64));
+        assert!(plain.starts_with("uniform vec4 u["));
+        assert!(plain.contains("vec4 a = vec4(s0.rgb, s0.a);"), "{plain}");
+        assert!(plain.contains("> u["), "{plain}");
+        assert!(!plain.contains("lut_read"), "{plain}");
+        assert!(uniforms.contains(&[128.0, 0.0, 0.0, 0.0]));
+        // Another reference value is the same program with another uniform.
+        pica.regs[0x104] = 1 | (6 << 4) | (0x40 << 8);
+        let (again, _) = fragment_program(&pica.draw_state([None, None, None], 64, 64));
+        assert_eq!(plain, again);
+        // Lighting brings in the table lookups and one block per light.
+        pica.regs[0x8F] = 1;
+        pica.regs[0xC0] = 1;
+        let (lit, _) = fragment_program(&pica.draw_state([None, None, None], 64, 64));
+        assert!(
+            lit.contains("lut_read") && lit.contains("vec4 s8 = clamp(pri"),
+            "{lit}"
+        );
+    }
+
+    #[test]
+    fn hashes_tell_contents_and_lengths_apart() {
+        let a = hash_bytes(&[0u8; 64]);
+        let mut changed = [0u8; 64];
+        changed[63] = 1;
+        assert_ne!(a, hash_bytes(&changed));
+        assert_ne!(a, hash_bytes(&[0u8; 65]));
+        assert_eq!(a, hash_bytes(&[0u8; 64]));
+    }
+
+    #[test]
+    fn transfer_rows_become_screen_columns_bottom_first() {
+        // Two transfer rows of three pixels: a screen two wide and three tall.
+        let px = |v: u8| [v, v, v, 0];
+        let src: Vec<u8> = [1, 2, 3, 4, 5, 6].into_iter().flat_map(px).collect();
+        let image = upright(&src, 3, 3, 2, false);
+        assert_eq!((image.width, image.height), (2, 3));
+        let reds: Vec<u8> = image.rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+        // The first row is the left column, its first pixel at the bottom.
+        assert_eq!(reds, [3, 6, 2, 5, 1, 4]);
+        assert!(image.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        let flipped = upright(&src, 3, 3, 2, true);
+        let reds: Vec<u8> = flipped
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0])
+            .collect();
+        assert_eq!(reds, [6, 3, 5, 2, 4, 1]);
+    }
+
+    #[test]
+    fn addresses_convert_both_ways() {
+        for phys in [0x1800_0000u32, 0x1841_9800, 0x2000_0000, 0x27FF_FFF8] {
+            assert_eq!(virt_to_phys(phys_to_virt(phys).unwrap()), Some(phys));
+        }
+        assert_eq!(virt_to_phys(0x0010_0000), None);
+    }
+}

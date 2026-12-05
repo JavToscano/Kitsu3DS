@@ -1,0 +1,21 @@
+[package]
+name = "kitsune-gl"
+description = "OpenGL renderer for Kitsu3DS: draws the PICA200 pipeline on the host's graphics hardware"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+glow = "0.17.0"
+kitsune-gpu = { path = "../kitsune-gpu" }
+
+# Calling OpenGL is foreign-function work: this crate is the one place where `unsafe` is allowed
+# (docs/adr/ADR-014-opengl-renderer.md). Every block states why it is sound.
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

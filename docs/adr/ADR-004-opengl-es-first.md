@@ -17,3 +17,9 @@ Driver-specific GLES quirks (Mali/Adreno) will surface during K3DS-007/008.
 
 ## Validation
 Render a GPU test fixture on the Thor Max (Pending).
+
+## Update (2026-12-05)
+"Via the upstream renderer" no longer applies (ADR-013). The renderer is written from scratch in
+`kitsune-gl` (ADR-014); its first version runs on desktop OpenGL 4.1 on the development Mac, with
+GLSL kept inside the OpenGL ES 3.0 subset. The ES context and the three desktop-only calls it
+still uses are Pending.

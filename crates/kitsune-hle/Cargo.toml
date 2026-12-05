@@ -16,6 +16,7 @@ kitsune-memory = { path = "../kitsune-memory" }
 [dev-dependencies]
 cpal = "0.18.2"
 kitsune-arm = { path = "../kitsune-arm" }
+kitsune-gl = { path = "../kitsune-gl" }
 minifb = "0.29.0"
 
 [lints]

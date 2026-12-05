@@ -3,10 +3,14 @@
 //! mouse.
 //!
 //! Usage: `play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state] [--save <file>]
-//! [--sharp]`
+//! [--sharp] [--gl [scale]]`
 //!
 //! The window shows the screens at twice their size, smoothed (bilinear). `--sharp` repeats each
 //! pixel instead.
+//!
+//! `--gl [scale]` renders 3D with OpenGL instead of in software, at `scale` times the console's
+//! resolution (2 by default, up to 4); the window then shows the screens at that size as they
+//! were rendered.
 //!
 //! `--save` names the file the game's own save data is kept in (default `tests/local/kitsu.sav`;
 //! game data, so it must stay out of the repository): saving in the game writes it, and the next
@@ -14,6 +18,10 @@
 //!
 //! `--state` names the snapshot file used by F5/F9 (default `tests/local/kitsu.state`; it holds the
 //! game's memory, so it must stay out of the repository). `--load-state` resumes from it at start.
+//!
+//! `--window-shot <file>` writes what the window shows to that PNG once, some five seconds in (a
+//! debugging aid for checking the presentation without looking at the screen; it holds game
+//! images, so keep it out of the repository).
 //!
 //! Controls:
 //!   Arrows        D-pad
@@ -69,7 +77,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         println!(
-            "usage: play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state] [--save <file>] [--sharp]"
+            "usage: play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state] [--save <file>] [--sharp] [--gl [scale]]"
         );
         return;
     }
@@ -101,13 +109,19 @@ fn main() {
     // Smoothed, the window is given an image already doubled; sharp, the window doubles it itself
     // by repeating pixels. `zoom` is how many window-buffer pixels one screen pixel takes.
     let sharp = std::env::args().any(|a| a == "--sharp");
-    let zoom = if sharp { 1 } else { 2 };
+    // With OpenGL above the console's resolution the screens arrive already enlarged.
+    let gl_zoom = gl_scale(&std::env::args().collect::<Vec<_>>()).filter(|&s| s > 1);
+    let zoom = gl_zoom.unwrap_or(if sharp { 1 } else { 2 });
     let mut window = Window::new(
         "Kitsu3DS (dev)",
         WIDTH * zoom,
         HEIGHT * zoom,
         WindowOptions {
-            scale: if sharp { Scale::X2 } else { Scale::X1 },
+            scale: if sharp && gl_zoom.is_none() {
+                Scale::X2
+            } else {
+                Scale::X1
+            },
             resize: false,
             ..WindowOptions::default()
         },
@@ -116,6 +130,10 @@ fn main() {
     window.set_target_fps(60);
     let mut buffer = vec![0u32; WIDTH * HEIGHT];
     let mut shown = vec![0u32; WIDTH * HEIGHT * zoom * zoom];
+    let window_shot = std::env::args()
+        .position(|a| a == "--window-shot")
+        .and_then(|i| std::env::args().nth(i + 1));
+    let mut presented_frames = 0u32;
 
     while window.is_open() && !window.is_key_down(Key::Escape) && !stopped.load(Ordering::Relaxed) {
         // Host keyboard -> 3DS pad (held state, so holding A/B fast-forwards dialogue).
@@ -159,14 +177,25 @@ fn main() {
 
         // Present the latest screens (top above bottom).
         if let Ok(sink) = frames_sink.lock() {
-            if let Some(top) = &sink.top {
-                blit(&mut buffer, top, 0, 0);
-            }
-            if let Some(bottom) = &sink.bottom {
-                blit(&mut buffer, bottom, BOTTOM_X, 240);
+            if let Some(zoom) = gl_zoom {
+                if let Some(top) = &sink.top {
+                    blit_zoomed(&mut shown, top, 0, 0, 400, zoom);
+                }
+                if let Some(bottom) = &sink.bottom {
+                    blit_zoomed(&mut shown, bottom, BOTTOM_X, 240, 320, zoom);
+                }
+            } else {
+                if let Some(top) = &sink.top {
+                    blit(&mut buffer, top, 0, 0);
+                }
+                if let Some(bottom) = &sink.bottom {
+                    blit(&mut buffer, bottom, BOTTOM_X, 240);
+                }
             }
         }
-        let presented = if sharp {
+        let presented = if let Some(zoom) = gl_zoom {
+            window.update_with_buffer(&shown, WIDTH * zoom, HEIGHT * zoom)
+        } else if sharp {
             window.update_with_buffer(&buffer, WIDTH, HEIGHT)
         } else {
             smooth(&buffer, &mut shown);
@@ -174,6 +203,25 @@ fn main() {
         };
         if presented.is_err() {
             break;
+        }
+        presented_frames += 1;
+        if presented_frames == 300
+            && let Some(file) = &window_shot
+        {
+            let (pixels, w, h) = if gl_zoom.is_some() || !sharp {
+                (&shown, WIDTH * zoom.max(2), HEIGHT * zoom.max(2))
+            } else {
+                (&buffer, WIDTH, HEIGHT)
+            };
+            let rgba: Vec<u8> = pixels
+                .iter()
+                .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255])
+                .collect();
+            let png = kitsune_formats::png::encode_rgba(w as u32, h as u32, &rgba);
+            match std::fs::write(file, png) {
+                Ok(()) => println!("wrote the window's contents to {file}"),
+                Err(e) => println!("cannot write {file}: {e}"),
+            }
         }
     }
     if let Ok(mut c) = control.lock() {
@@ -226,7 +274,21 @@ fn emulate(
         .cloned()
         .unwrap_or_else(|| "tests/local/kitsu.sav".to_string());
     println!("The game's save data is kept in {save_file}.");
-    kitsune_hle::register_all_with_save(
+    // The OpenGL context is created here, on the thread that will draw with it.
+    let renderer = gl_scale(args).and_then(|scale| match kitsune_gl::Renderer::headless(scale) {
+        Ok(r) => {
+            println!(
+                "3D is rendered with OpenGL at {scale}x: {}",
+                r.description()
+            );
+            Some(Box::new(r) as Box<dyn kitsune_gpu::pica::hw::Backend>)
+        }
+        Err(e) => {
+            println!("OpenGL is not available ({e}); rendering in software.");
+            None
+        }
+    });
+    kitsune_hle::register_all_with_renderer(
         &mut kernel,
         rom,
         shared_font,
@@ -234,6 +296,7 @@ fn emulate(
         Some(input.clone()),
         Some(audio_sink),
         Some(save_file.into()),
+        renderer,
     );
     kernel.install(&mut memory).unwrap();
     kernel
@@ -493,6 +556,47 @@ fn smooth(buffer: &[u32], shown: &mut [u32]) {
         for (y, line) in big.chunks_exact(width * 2).enumerate() {
             let row = (oy * 2 + y) * WIDTH * 2 + ox * 2;
             shown[row..row + width * 2].copy_from_slice(line);
+        }
+    }
+}
+
+/// The scale of `--gl [scale]`, when the flag is given: 2 unless a number from 1 to 4 follows.
+fn gl_scale(args: &[String]) -> Option<usize> {
+    let at = args.iter().position(|a| a == "--gl")?;
+    Some(
+        args.get(at + 1)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2)
+            .clamp(1, 4),
+    )
+}
+
+/// Draws a screen of `width` by 240 console pixels at console position `(ox, oy)` of a window
+/// buffer that holds `zoom` pixels per console pixel. The image is copied as it is when it was
+/// rendered at that size and stretched by repeating pixels otherwise (a screen the 3D renderer
+/// did not draw arrives at the console's size).
+fn blit_zoomed(
+    shown: &mut [u32],
+    image: &kitsune_gpu::screen::Image,
+    ox: usize,
+    oy: usize,
+    width: usize,
+    zoom: usize,
+) {
+    let (w, h) = (width * zoom, 240 * zoom);
+    if image.width == 0 || image.height == 0 {
+        return;
+    }
+    for y in 0..h {
+        let sy = y * image.height / h;
+        let row = (oy * zoom + y) * WIDTH * zoom + ox * zoom;
+        let Some(line) = shown.get_mut(row..row + w) else {
+            return;
+        };
+        for (x, out) in line.iter_mut().enumerate() {
+            let src = (sy * image.width + x * image.width / w) * 4;
+            let px = &image.rgba[src..src + 3];
+            *out = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
         }
     }
 }

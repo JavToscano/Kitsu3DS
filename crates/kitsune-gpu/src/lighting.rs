@@ -37,6 +37,23 @@ pub fn decode_luts(raw: &RawLuts) -> Box<Luts> {
     out
 }
 
+/// GLSL declarations the statements of [`Lighting::glsl`] rely on: the tables as a 256x24
+/// texture `lut` holding `[value, difference]` per entry, read as [`Lighting::read`] reads
+/// them, and a normalisation that leaves the zero vector alone.
+pub(crate) const GLSL_TABLE_READ: &str = "\
+uniform sampler2D lut;
+float lut_read(int table, float x, bool absolute) {
+    float pos = absolute ? clamp(abs(x) * 256.0, 0.0, 255.999) : clamp(x * 128.0, -128.0, 127.999);
+    float base = floor(pos);
+    vec2 e = texelFetch(lut, ivec2(int(base) & 255, table), 0).rg;
+    return e.x + e.y * (pos - base);
+}
+vec3 lit_norm(vec3 v) {
+    float len = length(v);
+    return len > 0.0 ? v / len : v;
+}
+";
+
 /// How one of the shared look-up tables is used.
 #[derive(Clone, Copy, Debug)]
 struct LutUse {
@@ -125,6 +142,12 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 fn normalize(v: [f32; 3]) -> [f32; 3] {
     let len = dot(v, v).sqrt();
     if len > 0.0 { v.map(|c| c / len) } else { v }
+}
+
+/// Appends a colour or vector to the uniform values and returns the GLSL expression reading it.
+fn push3(u: &mut Vec<[f32; 4]>, c: [f32; 3]) -> String {
+    u.push([c[0], c[1], c[2], 0.0]);
+    format!("u[{}].xyz", u.len() - 1)
 }
 
 impl Lighting {
@@ -232,6 +255,123 @@ impl Lighting {
         };
         let [value, diff] = self.luts[table][index];
         value + diff * frac
+    }
+
+    /// The decoded look-up tables this environment reads.
+    pub(crate) fn tables(&self) -> &Arc<Luts> {
+        &self.luts
+    }
+
+    /// [`Lighting::shade`] as GLSL statements for a hardware backend: they read the varyings
+    /// `v_quat` and `v_view` and the tables through [`GLSL_TABLE_READ`], and declare the primary
+    /// and secondary colours as `s8` and `s9`. Colours, positions and attenuation parameters are
+    /// appended to `u` and read from the uniform array of the same name, so environments that
+    /// differ only in those share the text. `texel` is the expression of the bump map's colour.
+    pub(crate) fn glsl(&self, u: &mut Vec<[f32; 4]>, texel: Option<&str>) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        let table = |use_: &Option<LutUse>| {
+            use_.as_ref().map(|t| {
+                let input = if t.input < 5 {
+                    format!("li[{}]", t.input)
+                } else {
+                    "0.0".to_string()
+                };
+                format!(
+                    "(lut_read({}, {input}, {}) * {:?})",
+                    t.table, t.abs, t.scale
+                )
+            })
+        };
+        s.push_str(
+            "    float ql = length(v_quat);\n    \
+             vec4 q = ql > 0.0 ? v_quat / ql : vec4(0.0, 0.0, 0.0, 1.0);\n",
+        );
+        match (self.bump, texel) {
+            (Some((_, recompute_z)), Some(t)) => {
+                let _ = writeln!(s, "    vec3 nl = 2.0 * {t}.rgb - 1.0;");
+                if recompute_z {
+                    s.push_str("    nl.z = sqrt(max(1.0 - nl.x * nl.x - nl.y * nl.y, 0.0));\n");
+                }
+            }
+            _ => s.push_str("    vec3 nl = vec3(0.0, 0.0, 1.0);\n"),
+        }
+        let _ = writeln!(
+            s,
+            "    vec3 qn = cross(q.xyz, nl);\n    \
+             vec3 n = lit_norm(nl + 2.0 * (q.w * qn + cross(q.xyz, qn)));\n    \
+             vec3 v = lit_norm(v_view);\n    \
+             float li[5] = float[5](0.0, 0.0, 0.0, 0.0, 0.0);\n    \
+             vec4 pri = vec4({}, 1.0);\n    \
+             vec4 sec = vec4(0.0, 0.0, 0.0, 1.0);",
+            push3(u, self.ambient)
+        );
+        for light in &self.lights {
+            let position = push3(u, light.position);
+            let _ = writeln!(
+                s,
+                "    {{\n        vec3 tl = {position}{};\n        \
+                 vec3 l = lit_norm(tl);\n        vec3 hv = l + v;\n        \
+                 vec3 h = lit_norm(hv);\n        float ln = dot(l, n);\n        \
+                 li = float[5](dot(n, h), dot(v, h), dot(n, v), ln, dot(l, {}));",
+                if light.directional { "" } else { " + v_view" },
+                push3(u, light.spot_dir)
+            );
+            let spot = table(&light.spot).unwrap_or_else(|| "1.0".into());
+            let distance = match light.distance {
+                Some((t, bias, scale)) => {
+                    u.push([bias, scale, 0.0, 0.0]);
+                    let at = u.len() - 1;
+                    format!(
+                        "lut_read({t}, clamp(u[{at}].x + u[{at}].y * length(tl), 0.0, 1.0), true)"
+                    )
+                }
+                None => "1.0".into(),
+            };
+            let term = |k: usize| if light.geometric[k] { " * geo" } else { "" };
+            let red = table(&self.reflection[0]).unwrap_or_else(|| "1.0".into());
+            let _ = writeln!(
+                s,
+                "        float att = {spot} * {distance};\n        \
+                 float diff = {};\n        float hs = dot(hv, hv);\n        \
+                 float geo = hs > 0.0 ? clamp(ln / hs, 0.0, 1.0) : 0.0;\n        \
+                 float d0 = {}{};\n        float d1 = {}{};\n        float rr = {red};\n        \
+                 vec3 refl = vec3(rr, {}, {});\n        float hl = {};\n        \
+                 pri.rgb += ({} + {} * diff) * att;\n        \
+                 sec.rgb += ({} * d0 + {} * refl * d1) * hl * att;\n    }}",
+                if light.two_sided {
+                    "abs(ln)"
+                } else {
+                    "max(ln, 0.0)"
+                },
+                table(&self.d0).unwrap_or_else(|| "1.0".into()),
+                term(0),
+                table(&self.d1).unwrap_or_else(|| "1.0".into()),
+                term(1),
+                table(&self.reflection[1]).unwrap_or_else(|| "rr".into()),
+                table(&self.reflection[2]).unwrap_or_else(|| "rr".into()),
+                if self.clamp_highlights {
+                    "(ln <= 0.0 ? 0.0 : 1.0)"
+                } else {
+                    "1.0"
+                },
+                push3(u, light.ambient),
+                push3(u, light.diffuse),
+                push3(u, light.specular0),
+                push3(u, light.specular1),
+            );
+        }
+        if let Some(fresnel) = table(&self.fresnel) {
+            let _ = writeln!(s, "    float fr = clamp({fresnel}, 0.0, 1.0);");
+            if self.fresnel_to & 1 != 0 {
+                s.push_str("    pri.a = fr;\n");
+            }
+            if self.fresnel_to & 2 != 0 {
+                s.push_str("    sec.a = fr;\n");
+            }
+        }
+        s.push_str("    vec4 s8 = clamp(pri, 0.0, 1.0);\n    vec4 s9 = clamp(sec, 0.0, 1.0);\n");
+        s
     }
 
     /// The texture unit used as a bump map, whose texel [`Lighting::shade`] then needs.

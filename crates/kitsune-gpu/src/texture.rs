@@ -192,6 +192,15 @@ impl Texture {
         t
     }
 
+    /// Every texel as RGBA bytes, row-major with the top row first (for uploading the texture
+    /// to a hardware backend).
+    pub fn rgba8(&self) -> Vec<u8> {
+        self.decoded
+            .iter()
+            .flat_map(|px| px.map(|c| (c * 255.0 + 0.5) as u8))
+            .collect()
+    }
+
     /// Decodes texel `(x, y)` (both inside the image) to `[r, g, b, a]`, 0..=255.
     pub fn texel(&self, x: usize, y: usize) -> [u8; 4] {
         use TextureFormat::*;

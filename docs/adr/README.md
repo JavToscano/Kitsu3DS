@@ -11,6 +11,7 @@
 | [008](ADR-008-execution-isolation.md) | Native execution isolation | Proposed |
 | [013](ADR-013-from-scratch.md) | Build everything from scratch, no upstream code | Proposed |
 | [011](ADR-011-licensing.md) | Distribution and licensing strategy | Proposed |
+| [014](ADR-014-opengl-renderer.md) | OpenGL renderer in its own crate, where `unsafe` is allowed | Proposed |
 
 Not yet drafted (no evidence gathered in K3DS-000): ADR-007 artifact cache, ADR-009 SQLite, ADR-010 remote build protocol, ADR-012 Rust recompiler migration (obsolete: the recompiler is now written from the start, see ADR-013).
 
