@@ -15,6 +15,7 @@ mod cmd {
     pub const ENTER_EXCLUSIVE_STATE: u16 = 0x0001;
     pub const LEAVE_EXCLUSIVE_STATE: u16 = 0x0002;
     pub const SUSPEND_DAEMONS: u16 = 0x0006;
+    pub const RESUME_DAEMONS: u16 = 0x0007;
     pub const OVERRIDE_DAEMONS: u16 = 0x0014;
 }
 
@@ -72,6 +73,13 @@ impl HleService for Ndm {
                 self.suspend_mask = Some(request.normal[0]);
                 IpcResponse::result(cmd::SUSPEND_DAEMONS, ResultCode::SUCCESS)
             }
+            // ResumeDaemons(mask): the daemons named by the mask are no longer suspended.
+            cmd::RESUME_DAEMONS if request.normal.len() == 1 => {
+                if let Some(mask) = self.suspend_mask.as_mut() {
+                    *mask &= !request.normal[0];
+                }
+                IpcResponse::result(cmd::RESUME_DAEMONS, ResultCode::SUCCESS)
+            }
             cmd::OVERRIDE_DAEMONS if request.normal.len() == 1 => {
                 self.override_mask = Some(request.normal[0]);
                 IpcResponse::result(cmd::OVERRIDE_DAEMONS, ResultCode::SUCCESS)
@@ -99,6 +107,12 @@ mod tests {
             &[0x0006_0040, 0]
         );
         assert_eq!((ndm.override_mask, ndm.suspend_mask), (Some(1), Some(1)));
+        // ResumeDaemons clears the suspended daemons it names.
+        assert_eq!(
+            bed.call(&mut ndm, 0x0007_0040, &[1]).words(),
+            &[0x0007_0040, 0]
+        );
+        assert_eq!(ndm.suspend_mask, Some(0));
         assert!(bed.events.is_empty());
     }
 

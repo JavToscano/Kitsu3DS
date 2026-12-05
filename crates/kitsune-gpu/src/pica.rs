@@ -490,7 +490,8 @@ pub struct Pica {
     pub reg_hits: HashMap<u32, u64>,
     /// Colour targets already reported by `KITSUNE_DRAW_TARGETS`.
     reported_targets: HashSet<u32>,
-    jump_depth: u32,
+    /// Command buffer (process address, byte size) a `CMDBUF_JUMP` write asked to continue in.
+    pending_jump: Option<(u32, u32)>,
     /// Active breakpoint (debugging aid).
     debug_break: Option<DebugBreak>,
     /// Command list address to trace verbosely (debugging aid).
@@ -517,6 +518,9 @@ fn dim(w: u32) -> (usize, usize) {
     ((w & 0xFFF) as usize, (((w >> 12) & 0xFFF) + 1) as usize)
 }
 
+/// Most command buffers one submitted list may jump through.
+const MAX_JUMPS: u32 = 65_536;
+
 impl Pica {
     /// Creates a GPU in its reset state.
     pub fn new() -> Self {
@@ -538,7 +542,7 @@ impl Pica {
             trace: false,
             reg_hits: HashMap::new(),
             reported_targets: HashSet::new(),
-            jump_depth: 0,
+            pending_jump: None,
             debug_break: std::env::var("KITSUNE_PICA_BREAK")
                 .ok()
                 .and_then(|s| parse_pica_break(&s)),
@@ -614,7 +618,29 @@ impl Pica {
         r
     }
 
+    /// Runs the command buffer at `addr` and every buffer it jumps on to.
     fn run_list_at(&mut self, mem: &mut AddressSpace, addr: u32, size: u32) -> Result<()> {
+        self.pending_jump = None;
+        let mut next = Some((addr, size));
+        let mut hops = 0;
+        while let Some((addr, size)) = next.take() {
+            self.run_buffer(mem, addr, size)?;
+            next = self.pending_jump.take();
+            hops += 1;
+            if hops > MAX_JUMPS {
+                // A chain that never ends would hang the emulator; real lists are far shorter.
+                self.stats.skipped += 1;
+                break;
+            }
+        }
+        // The render targets stay cached (and dirty) between lists; [`Pica::sync`] writes them
+        // back before anything else touches the memory.
+        Ok(())
+    }
+
+    /// Runs one command buffer until its end or until a command jumps to another buffer (left in
+    /// `pending_jump`).
+    fn run_buffer(&mut self, mem: &mut AddressSpace, addr: u32, size: u32) -> Result<()> {
         self.list_addr = addr;
         if self.trace && self.stats.lists.is_multiple_of(500) {
             self.note_hits();
@@ -642,6 +668,9 @@ impl Pica {
             // GPUREG_FINALIZE (0x10) is an action trigger (flush the pipeline), not a command
             // list terminator: the list continues after it.
             for k in 0..extra {
+                if self.pending_jump.is_some() {
+                    break 'list;
+                }
                 if consecutive {
                     reg += 1;
                 }
@@ -650,11 +679,12 @@ impl Pica {
                 }
                 self.write_register(mem, reg, word(i + 2 + k), mask)?;
             }
+            if self.pending_jump.is_some() {
+                break;
+            }
             // Commands are padded to a multiple of 8 bytes.
             i += (2 + extra).div_ceil(2) * 2;
         }
-        // The render targets stay cached (and dirty) between lists; [`Pica::sync`] writes them
-        // back before anything else touches the memory.
         Ok(())
     }
 
@@ -796,7 +826,7 @@ impl Pica {
         self.target = None;
         self.depth = None;
         self.textures.clear();
-        self.jump_depth = 0;
+        self.pending_jump = None;
         self.regs = r.get()?;
         self.vs = r.get()?;
         self.gs = r.get()?;
@@ -881,17 +911,16 @@ impl Pica {
                     self.fixed_index += 1;
                 }
             }
-            // CMDBUF_JUMP0/1: run the command buffer set up in the SIZE/ADDR registers of that
-            // channel (addresses and sizes in 8-byte units), then continue the current list.
-            0x23C | 0x23D if v & 1 != 0 && self.jump_depth < 8 => {
+            // CMDBUF_JUMP0/1: continue in the command buffer set up in the SIZE/ADDR registers of
+            // that channel (addresses and sizes in 8-byte units). This is a jump, not a call: the
+            // rest of the current buffer is not run. Titles chain buffers this way (each one ends
+            // by reprogramming a channel and jumping on), so the chain can be long.
+            0x23C | 0x23D if v & 1 != 0 => {
                 let ch = id - 0x23C;
                 let size = (self.regs[0x238 + ch] & 0x1F_FFFF) << 3;
                 let phys = self.regs[0x23A + ch] << 3;
                 if let Some(base) = phys_to_virt(phys) {
-                    self.jump_depth += 1;
-                    let r = self.run_list_at(mem, base, size);
-                    self.jump_depth -= 1;
-                    r?;
+                    self.pending_jump = Some((base, size));
                 } else {
                     self.stats.skipped += 1;
                 }
@@ -1203,8 +1232,8 @@ impl Pica {
                 r[0x100],
                 r[0x101],
                 r[0x85] << 3,
-                r[0x91] << 3,
-                r[0x99] << 3
+                r[0x95] << 3,
+                r[0x9D] << 3
             );
             self.note(msg);
         }
@@ -2358,6 +2387,66 @@ mod tests {
         assert_eq!((0x0800u16 as i16) as f32 / 2048.0, 1.0);
         assert_eq!((0xFC00u16 as i16) as f32 / 2048.0, -0.5);
         assert_eq!((0xF000u16 as i16) as f32 / 2048.0, -2.0);
+    }
+
+    /// Encodes single-parameter register writes as a command buffer.
+    fn commands(writes: &[(u32, u32)]) -> Vec<u8> {
+        writes
+            .iter()
+            .flat_map(|&(reg, value)| [value, reg | 0xF << 16])
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn command_buffer_jumps_chain_without_returning() {
+        // Twelve buffers in linear memory, each marking a register and jumping on to the next
+        // (alternating the two jump channels, as titles do); the commands after a jump must not
+        // run.
+        const BASE: u32 = 0x1400_0000;
+        const PHYS: u32 = 0x2000_0000;
+        const STEP: u32 = 0x100;
+        let mut mem = AddressSpace::new();
+        mem.map_zeroed(BASE, 0x1000, kitsune_memory::Perm::RW)
+            .unwrap();
+        let count = 12u32;
+        for k in 0..count {
+            let mut writes = vec![(0x50 + k, k + 1)];
+            if k + 1 < count {
+                let ch = k & 1;
+                writes.extend([
+                    (0x238 + ch, 5), // five commands = 40 bytes
+                    (0x23A + ch, (PHYS + (k + 1) * STEP) >> 3),
+                    (0x23C + ch, 1),
+                    (0x100, 0xBAD),
+                ]);
+            }
+            mem.write_bytes(BASE + k * STEP, &commands(&writes))
+                .unwrap();
+        }
+        let mut pica = Pica::new();
+        pica.run_list(&mut mem, BASE, 40).unwrap();
+        for k in 0..count {
+            assert_eq!(
+                pica.regs[(0x50 + k) as usize],
+                k + 1,
+                "buffer {k} did not run"
+            );
+        }
+        assert_eq!(pica.regs[0x100], 0, "commands after a jump ran");
+    }
+
+    #[test]
+    fn a_command_buffer_jumping_to_itself_ends() {
+        const BASE: u32 = 0x1400_0000;
+        let mut mem = AddressSpace::new();
+        mem.map_zeroed(BASE, 0x1000, kitsune_memory::Perm::RW)
+            .unwrap();
+        let list = commands(&[(0x238, 3), (0x23A, 0x2000_0000 >> 3), (0x23C, 1)]);
+        mem.write_bytes(BASE, &list).unwrap();
+        let mut pica = Pica::new();
+        pica.run_list(&mut mem, BASE, list.len() as u32).unwrap();
+        assert!(pica.stats.skipped > 0);
     }
 
     #[test]

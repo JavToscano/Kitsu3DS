@@ -101,6 +101,7 @@ pub fn register_all_with_io(
     kernel.register_service(Box::new(stub::Stub::new("frd:u")));
     kernel.register_service(Box::new(stub::Stub::new("boss:U")));
     kernel.register_service(Box::new(stub::Stub::new("nwm::UDS")));
+    kernel.register_service(Box::new(stub::Stub::new("cecd:u")));
 }
 
 /// Shared harness for service unit tests: a handle table, diagnostics, and an address space with

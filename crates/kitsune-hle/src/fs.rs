@@ -2,8 +2,9 @@
 //!
 //! Layouts follow the public 3dbrew pages for each command. Implemented: session set-up
 //! (`InitializeWithSdkVersion`, `SetPriority`), `OpenFileDirectly` for the process's own RomFS
-//! (archive `0x3`, "SelfNCCH") and the file commands `GetSize`, `Read`, `Close`, `SetPriority`.
-//! Other archives, `OpenArchive`/`OpenFile`, directories and writes are not implemented.
+//! (archive `0x3`, "SelfNCCH") and the file commands `GetSize`, `Read`, `Close`, `SetPriority`;
+//! `OpenArchive`/`OpenFile` on SelfNCCH for the RomFS and the ExeFS `icon`; and the save-data
+//! archives (see `save_command`).
 
 use crate::savedata::{self, FormatInfo, SharedSave};
 use kitsune_errors::Result;
@@ -122,15 +123,36 @@ pub struct RomImage {
     source: Arc<dyn ReadAt + Send + Sync>,
     offset: u64,
     size: u64,
+    /// Offset and size of the ExeFS `icon` file (the title's SMDH) inside `source`, when known.
+    icon: Option<(u64, u64)>,
 }
 
 impl RomImage {
+    /// Adds the location of the ExeFS `icon` file inside the source, so the title can read its
+    /// own SMDH through the SelfNCCH archive.
+    #[must_use]
+    pub fn with_icon(mut self, offset: u64, size: u64) -> Self {
+        self.icon = Some((offset, size));
+        self
+    }
+
+    /// The `icon` file as an image of its own.
+    fn icon_image(&self) -> Option<Self> {
+        self.icon.map(|(offset, size)| Self {
+            source: self.source.clone(),
+            offset,
+            size,
+            icon: None,
+        })
+    }
+
     /// Describes the level-3 image at `offset`, `size` bytes long, inside `source`.
     pub fn new(source: Arc<dyn ReadAt + Send + Sync>, offset: u64, size: u64) -> Self {
         Self {
             source,
             offset,
             size,
+            icon: None,
         }
     }
 }
@@ -278,7 +300,10 @@ impl Fs {
                 return Ok(ctx.unsupported_command(Self::NAME, request));
             }
         };
-        let handle = ctx.open_session(Box::new(RomFsFile { image }));
+        let handle = ctx.open_session(Box::new(RomFsFile {
+            image,
+            kind: ROMFS_FILE,
+        }));
         // Reply: result, "move one handle" descriptor, file session handle.
         Ok(IpcResponse::new(
             id,
@@ -328,6 +353,15 @@ fn read_path(
         1 => Some(String::new()),
         _ => None,
     }
+}
+
+/// The handle every open of the SelfNCCH archive gets (it has no state to tell opens apart). Save
+/// archive handles count up from 1 and never reach it.
+const SELF_NCCH_HANDLE: u64 = 0x5E1F_0000_0000_0003;
+
+/// The 64-bit archive handle at `normal[at..at + 2]`.
+fn raw_handle(normal: &[u32], at: usize) -> Option<u64> {
+    Some(u64::from(*normal.get(at)?) | (u64::from(*normal.get(at + 1)?) << 32))
 }
 
 impl Fs {
@@ -415,6 +449,71 @@ impl Fs {
                     duplicate: n[8] & 0xFF != 0,
                 });
                 result(ResultCode::SUCCESS)
+            }
+            // OpenArchive(SelfNCCH, empty path): the running title's own content. Every open gets
+            // the same handle, so nothing needs tracking.
+            cmd::OPEN_ARCHIVE
+                if n.len() == 3
+                    && t.len() == 2
+                    && n[0] == ARCHIVE_SELF_NCCH
+                    && n[1] == PATH_EMPTY
+                    && self.rom.is_some() =>
+            {
+                Some(IpcResponse::new(
+                    id,
+                    &[
+                        ResultCode::SUCCESS.0,
+                        SELF_NCCH_HANDLE as u32,
+                        (SELF_NCCH_HANDLE >> 32) as u32,
+                    ],
+                    &[],
+                ))
+            }
+            cmd::CLOSE_ARCHIVE
+                if n.len() == 2 && t.is_empty() && raw_handle(n, 0) == Some(SELF_NCCH_HANDLE) =>
+            {
+                result(ResultCode::SUCCESS)
+            }
+            // OpenFile on the SelfNCCH archive: the binary path's first word selects the content,
+            // as in `OpenFileDirectly`. Only the RomFS (0), read-only, is available.
+            cmd::OPEN_FILE
+                if n.len() == 7 && t.len() == 2 && raw_handle(n, 1) == Some(SELF_NCCH_HANDLE) =>
+            {
+                let (kind, size, flags) = (n[3], n[4], n[5]);
+                if kind != PATH_BINARY || size > 0x1000 || t[0] != (size << 14) | 2 {
+                    return Ok(None);
+                }
+                let path = ctx.mem.read_bytes(t[1], size as usize)?;
+                let selector = path
+                    .get(..4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                // Selector 2 is the ExeFS, with the file name in the following eight bytes.
+                let icon = self.rom.as_ref().and_then(RomImage::icon_image);
+                let file = match (selector, &self.rom) {
+                    _ if path.len() != 12 || flags != OPEN_READ => None,
+                    (Some(0), Some(rom)) => Some((rom.clone(), ROMFS_FILE)),
+                    (Some(2), _) if &path[4..] == b"icon\0\0\0\0" => icon.map(|i| (i, ICON_FILE)),
+                    _ => None,
+                };
+                match file {
+                    Some((image, kind)) => {
+                        let handle = ctx.open_session(Box::new(RomFsFile { image, kind }));
+                        Some(IpcResponse::new(
+                            id,
+                            &[ResultCode::SUCCESS.0],
+                            &[0x10, handle],
+                        ))
+                    }
+                    None => {
+                        ctx.log(
+                            Self::NAME,
+                            format!(
+                                "OpenFile on SelfNCCH {path:02x?} flags {flags:#x}: not available"
+                            ),
+                        );
+                        result(NOT_FOUND)
+                    }
+                }
             }
             // OpenArchive(archive id, path type, path size) -> archive handle (u64)
             cmd::OPEN_ARCHIVE if n.len() == 3 && t.len() == 2 && n[0] == ARCHIVE_SAVE_DATA => {
@@ -957,10 +1056,22 @@ impl HleService for Fs {
                     .clone();
                 Some(Box::new(SaveFile { storage, path }))
             }
-            "romfs-file" => self
+            ROMFS_FILE => self.rom.clone().map(|image| {
+                Box::new(RomFsFile {
+                    image,
+                    kind: ROMFS_FILE,
+                }) as Box<dyn HleService>
+            }),
+            ICON_FILE => self
                 .rom
-                .clone()
-                .map(|image| Box::new(RomFsFile { image }) as Box<dyn HleService>),
+                .as_ref()
+                .and_then(RomImage::icon_image)
+                .map(|image| {
+                    Box::new(RomFsFile {
+                        image,
+                        kind: ICON_FILE,
+                    }) as Box<dyn HleService>
+                }),
             _ => None,
         })
     }
@@ -1018,7 +1129,13 @@ impl HleService for Fs {
 /// An open read-only file backed by the title's RomFS level-3 image.
 struct RomFsFile {
     image: RomImage,
+    /// Which content this is ([`ROMFS_FILE`] or [`ICON_FILE`]), to reopen it from a snapshot.
+    kind: &'static str,
 }
+
+/// Session kinds of the read-only files of the title's own content.
+const ROMFS_FILE: &str = "romfs-file";
+const ICON_FILE: &str = "exefs-icon";
 
 impl HleService for RomFsFile {
     fn name(&self) -> &str {
@@ -1026,7 +1143,7 @@ impl HleService for RomFsFile {
     }
 
     fn session_owner(&self) -> Option<(&str, &str)> {
-        Some((Fs::NAME, "romfs-file"))
+        Some((Fs::NAME, self.kind))
     }
 
     fn dispatch(
@@ -1073,6 +1190,7 @@ impl HleService for RomFsFile {
             0x080C if request.normal.is_empty() => {
                 let handle = ctx.open_session(Box::new(RomFsFile {
                     image: self.image.clone(),
+                    kind: self.kind,
                 }));
                 IpcResponse::new(0x080C, &[ResultCode::SUCCESS.0], &[0x10, handle])
             }
@@ -1171,6 +1289,67 @@ mod tests {
             ResultCode::INVALID_COMMAND_HEADER.0,
             "needs the process id header"
         );
+    }
+
+    #[test]
+    fn the_own_content_archive_serves_the_romfs_and_the_icon() {
+        // The source holds an "icon" of 0x40 bytes of 0xEE at offset 0xC0 and the RomFS after it.
+        let (mut fs, mut bed) = (Fs::new(Some(image(5000).with_icon(0xC0, 0x40))), bed());
+        bed.mem.write_bytes(PATHS, &[0]).unwrap();
+        // OpenArchive(SelfNCCH, empty path) -> handle.
+        let r = bed.call_words(
+            &mut fs,
+            &[
+                0x080C_00C2,
+                ARCHIVE_SELF_NCCH,
+                PATH_EMPTY,
+                1,
+                (1 << 14) | 2,
+                PATHS,
+            ],
+        );
+        assert_eq!(&r.words()[..2], &[0x080C_00C0, 0]);
+        let (lo, hi) = (r.words()[2], r.words()[3]);
+        let open = |fs: &mut Fs, bed: &mut TestBed, path: &[u8; 12]| {
+            bed.mem.write_bytes(PATHS + 0x100, path).unwrap();
+            bed.call_words(
+                fs,
+                &[
+                    0x0802_01C2,
+                    0,
+                    lo,
+                    hi,
+                    PATH_BINARY,
+                    12,
+                    OPEN_READ,
+                    0,
+                    (12 << 14) | 2,
+                    PATHS + 0x100,
+                ],
+            )
+        };
+        // Selector 2 with the name "icon": the ExeFS icon.
+        let r = open(&mut fs, &mut bed, b"\x02\0\0\0icon\0\0\0\0");
+        assert_eq!(&r.words()[..3], &[0x0802_0042, 0, 0x10]);
+        let mut icon = bed.new_services.pop().expect("an icon session").1;
+        assert_eq!(icon.session_owner(), Some((Fs::NAME, ICON_FILE)));
+        let r = bed.call_words(&mut *icon, &[0x0804_0000]);
+        assert_eq!(r.words(), &[0x0804_00C0, 0, 0x40, 0], "the icon's size");
+        let r = bed.call_words(&mut *icon, &[0x0802_00C2, 0x3E, 0, 8, (8 << 4) | 0xC, OUT]);
+        assert_eq!(r.words()[2], 2, "reads stop at the icon's end");
+        assert_eq!(bed.mem.read_bytes(OUT, 2).unwrap(), [0xEE, 0xEE]);
+        // Selector 0: the RomFS.
+        let r = open(&mut fs, &mut bed, &[0; 12]);
+        assert_eq!(r.words()[1], 0);
+        let mut rom = bed.new_services.pop().expect("a RomFS session").1;
+        let r = bed.call_words(&mut *rom, &[0x0804_0000]);
+        assert_eq!(r.words(), &[0x0804_00C0, 0, 5000, 0]);
+        // Other ExeFS files are not served.
+        let r = open(&mut fs, &mut bed, b"\x02\0\0\0logo\0\0\0\0");
+        assert_eq!(r.words()[1], NOT_FOUND.0);
+        // CloseArchive.
+        let r = bed.call_words(&mut fs, &[0x080E_0080, lo, hi]);
+        assert_eq!(r.words(), &[0x080E_0040, 0]);
     }
 
     #[test]

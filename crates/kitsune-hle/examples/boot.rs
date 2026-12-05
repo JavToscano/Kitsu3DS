@@ -41,11 +41,12 @@ fn main() {
     let ncsd = Ncsd::parse(&*source).unwrap();
     let ncch = Ncch::parse(&*source, ncsd.partition(0).unwrap().offset).unwrap();
     let romfs = ncch.romfs(&*source).unwrap();
-    let rom = Some(RomImage::new(
-        source.clone(),
-        romfs.level3_offset,
-        romfs.level3_size,
-    ));
+    let mut rom = RomImage::new(source.clone(), romfs.level3_offset, romfs.level3_size);
+    // The ExeFS icon (SMDH), which titles read back for local wireless play.
+    if let Some((offset, size)) = ncch.exefs(&*source).ok().and_then(|e| e.file_range("icon")) {
+        rom = rom.with_icon(offset, size);
+    }
+    let rom = Some(rom);
     let mut kernel = Kernel::new(KernelConfig::old3ds(system_mode).expect("system mode"));
     // Virtual time limit in 60 Hz frames (default 120 = two seconds of game time).
     let frames: u64 = args

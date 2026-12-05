@@ -10,7 +10,7 @@
 
 use kitsune_errors::Result;
 use kitsune_gpu::PixelFormat;
-use kitsune_gpu::pica::{Pica, phys_to_virt};
+use kitsune_gpu::pica::Pica;
 use kitsune_gpu::screen::{BOTTOM_WIDTH, Image, TOP_WIDTH, decode_framebuffer};
 use kitsune_gpu::transfer::{self, DisplayTransfer};
 use kitsune_kernel::{HleService, IpcRequest, IpcResponse, Object, ResultCode, ServiceContext};
@@ -130,16 +130,6 @@ struct FbDescription {
     format: PixelFormat,
 }
 
-/// Splits a packed `in_dim`/`out_dim` word into `(width, height)`.
-fn split_dim(dim: u32) -> (usize, usize) {
-    ((dim & 0xFFFF) as usize, (dim >> 16) as usize)
-}
-
-/// Whether the byte ranges `[a, a + a_len)` and `[b, b + b_len)` overlap.
-fn regions_overlap(a: u32, a_len: u64, b: u32, b_len: u64) -> bool {
-    (a as u64) < (b as u64).saturating_add(b_len) && (b as u64) < (a as u64).saturating_add(a_len)
-}
-
 /// The graphics service.
 #[derive(Debug, Default)]
 pub struct Gsp {
@@ -239,68 +229,6 @@ impl Gsp {
         Ok(decode_framebuffer(ctx.mem, desc.left, width, desc.stride, desc.format).ok())
     }
 
-    /// Chooses the source of a top-screen display transfer, substituting the GPU's rendered 3D
-    /// image when the game is transferring some other buffer. The game renders the scene into a
-    /// colour buffer and then transfers its 2D UI to the LCD, so the 3D image would otherwise never
-    /// reach the screen. If a rendered colour image of the transfer's own input size exists and the
-    /// transfer does not already read it, that image is used. The transfer's tiling, colour
-    /// conversion and scaling are unchanged, so this matches the hardware path. **Not
-    /// hardware-verified**: an approximation of how a real GPU presents its output.
-    fn presentation_source(&self, t: &DisplayTransfer) -> Option<DisplayTransfer> {
-        let log = std::env::var_os("KITSUNE_PRESENT_DEBUG").is_some() && {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static N: AtomicU64 = AtomicU64::new(0);
-            N.fetch_add(1, Ordering::Relaxed).is_multiple_of(120)
-        };
-        if split_dim(t.out_dim).1 != TOP_WIDTH {
-            return None;
-        }
-        let (in_w, in_h) = split_dim(t.in_dim);
-        let in_bpp = PixelFormat::from_id((t.flags >> 8) & 7)?.bytes();
-        let in_len = (in_w * in_h * in_bpp) as u64;
-        let candidate = self
-            .pica
-            .rendered_colors()
-            .iter()
-            .copied()
-            .filter(|c| c.width == in_w && c.height == in_h)
-            .filter_map(|c| phys_to_virt(c.addr).map(|s| (c, s)))
-            .filter(|(c, s)| {
-                let len = (c.width * c.height * c.format.bytes()) as u64;
-                !regions_overlap(*s, len, t.src, in_len)
-            })
-            .max_by_key(|(c, _)| (c.fragments, c.order));
-        let (candidate, base) = candidate?;
-        // The rendered colour buffer is larger than the visible screen; the rows above what the
-        // GPU actually drew hold stale texture data. Start reading at the first drawn row (rounded
-        // down to a tile) so that stale border is cropped away; the transfer's own width crop
-        // handles the horizontal border. The offset is in whole tiles, so it is a plain tile-index
-        // shift and the tile width stays the buffer's `in_w`.
-        let (_, out_h) = split_dim(t.out_dim);
-        let max_off = in_h.saturating_sub(out_h);
-        // Round the first drawn row up to the next tile so no stale border row is included.
-        let off_y = ((candidate.top + 7).min(max_off) / 8) * 8;
-        let mut src = base;
-        if candidate.width == in_w && candidate.height == in_h {
-            let tile = (off_y / 8) * (in_w / 8);
-            src = base.wrapping_add((tile * 64 * candidate.format.bytes()) as u32);
-        }
-        if log {
-            eprintln!(
-                "present: substituting src {:#010x} -> {src:#010x} ({}x{} rows {}..{} {:?} frags={}) for dst {:#010x}",
-                t.src,
-                candidate.width,
-                candidate.height,
-                candidate.top,
-                candidate.bottom,
-                candidate.format,
-                candidate.fragments,
-                t.dst
-            );
-        }
-        Some(DisplayTransfer { src, ..*t })
-    }
-
     /// Executes the memory-side effects of a GX command, logging (not failing on) errors.
     fn execute(&mut self, ctx: &mut ServiceContext<'_>, w: &[u32; 8]) {
         if matches!(w[0] as u8, 0 | 2 | 3 | 4)
@@ -364,13 +292,7 @@ impl Gsp {
                         orig.src, orig.dst, orig.in_dim, orig.out_dim, orig.flags
                     );
                 }
-                match self.presentation_source(&orig) {
-                    // The GPU's 3D image first, then the game's own (2D UI) transfer keyed out on
-                    // black so the dialog is composited on top of it.
-                    Some(scene) => transfer::display_transfer(ctx.mem, scene)
-                        .and_then(|()| transfer::display_transfer_keyed(ctx.mem, orig)),
-                    None => transfer::display_transfer(ctx.mem, orig),
-                }
+                transfer::display_transfer(ctx.mem, orig)
             }
             4 => {
                 self.dirty = true;

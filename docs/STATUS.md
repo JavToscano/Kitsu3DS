@@ -19,6 +19,37 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (pantalla superior negra resuelta: saltos de búfer de comandos)
+
+- **Causa de la pantalla superior negra (y del "Birch no se dibuja").** El juego encadena los
+  búferes de comandos de su escena 3D con `GPUREG_CMDBUF_JUMP0/1` (`0x23C/0x23D`): la lista que
+  envía mide 0x20 bytes y solo programa `SIZE0/1` y `ADDR0/1` y salta; cada búfer (material, malla,
+  uniformes) termina reprogramando un canal y saltando al siguiente. Nuestro Pica trataba el salto
+  como **llamada anidada con retorno y límite de profundidad 8**, así que la cadena se cortaba tras
+  8 saltos y **ninguna malla 3D llegaba a dibujarse** (solo los quads 2D y de posproceso). Ahora es
+  un **salto real**: se abandona el resto del búfer actual y se sigue en el destino, de forma
+  iterativa (tope de 65 536 saltos por lista enviada para no colgarse con una cadena cíclica).
+  Tests: cadena de 12 búferes alternando canales y búfer que salta a sí mismo.
+- **Eliminada la heurística de presentación** (`Gsp::presentation_source` y
+  `display_transfer_keyed`): sustituía la fuente de la transferencia superior por el target 3D y
+  superponía la UI con clave de negro. Tapaba este mismo fallo; con los saltos correctos el juego
+  compone solo (la escena de Birch es una textura sobre la pantalla del PokéNav en una escena 3D) y
+  la heurística corrompía la imagen. La sección "Problema abierto principal: el profesor Birch no
+  se dibuja" de más abajo queda **obsoleta** (se conserva como historial; su hipótesis de que
+  faltaba un paso de composición era errónea).
+- **Resultado (capturas propias, sin verificar en hardware):** el camión se ve (interior, cajas,
+  personaje, puerta abierta con luz); el personaje se mueve con la cruceta y el menú responde. La
+  pantalla de confirmación del nombre muestra el PokéNav dentro del camión. No he comprobado aún la
+  salida del camión ni Villa Raíz.
+- **Servicios añadidos por el camino** (no eran la causa, pero fallaban al cargar `DllField`):
+  `fs:USER` `OpenArchive`/`OpenFile`/`CloseArchive` sobre SelfNCCH (RomFS con selector 0 y el
+  `icon` del ExeFS con selector 2; `RomImage::with_icon`), `ndm:u` `ResumeDaemons` (`0x0007`) y un
+  stub `cecd:u` (StreetPass; responde éxito sin datos a `0x0012`, **no** es el comportamiento real
+  de una consola sin buzón).
+- Sin cambios en el formato de snapshot. Snapshots locales nuevos: `tests/local/pre-field.state`
+  (fotograma 12500, último diálogo de Birch) y `tests/local/truck2.state` (17000, camión).
+- Pendiente conocido: iluminación por fragmento, `nwm::UDS` sin handle de evento, audio.
+
 ## Actualización 2026-12-04 (se llega al mundo; pantalla superior negra)
 
 - **Segundo y tercer error fatal tras el nombre, resueltos.** Con `err:f` visible, cada parada salió
@@ -150,7 +181,10 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
   congelada). Resolverlo requiere **RE comparativa contra Azahar** (localizar dónde diverge el estado
   de CPU y por qué) — trabajo grande y abierto, no un arreglo rápido.
 
-## Problema abierto principal: el profesor Birch no se dibuja
+## (Obsoleto, resuelto el 2026-12-04) Problema abierto principal: el profesor Birch no se dibuja
+
+> **Resuelto:** la causa eran los saltos de búfer de comandos (ver la actualización de arriba).
+> Lo que sigue es historial de la investigación.
 
 En la introducción (tras Start, texto "Hi! Sorry to keep you waiting!") la pantalla superior
 debería mostrar la escena con contenido (en la referencia que ejecuté con Azahar: un bosque verde
@@ -612,8 +646,6 @@ rango del bosque), `KITSUNE_FOREST_WRITE` (escrituras DMA/fill/transfer/flush en
 (trazar escrituras a un registro PICA), `KITSUNE_GSP_TRACE` (comandos IPC de gsp::Gpu), `KITSUNE_GX_ALL` (todos los comandos GX), `KITSUNE_FORCE_TRANSFER_SRC=<de>:<a>` (redirige la display-transfer), `KITSUNE_FORCE_COLORBUF=<de>:<a>`
 (redirige el color buffer PICA), `KITSUNE_PICA_LIST=<hex>` (traza una lista),
 `KITSUNE_PICA_BREAK=reg:<hex>|draw:<hex>` (punto de ruptura con volcado de estado),
-`KITSUNE_PRESENT_DEBUG` (traza la sustitución del origen de la transferencia superior por la imagen
-del Pica, `Gsp::presentation_source`),
 `KITSUNE_EVENT_TRACE` (eventos, semáforos y árbitros del kernel),
 `KITSUNE_RO_IMPORTS`.
 

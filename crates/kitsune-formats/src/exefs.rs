@@ -86,6 +86,12 @@ impl ExeFs {
         self.entries.iter().find(|e| e.name == name)
     }
 
+    /// The absolute offset and size of a file inside the source.
+    pub fn file_range(&self, name: &str) -> Option<(u64, u64)> {
+        self.entry(name)
+            .map(|e| (self.base + HEADER_SIZE + e.offset, e.size))
+    }
+
     /// Reads a file's raw bytes (`.code` may still be compressed).
     pub fn read_file(&self, src: &dyn ReadAt, name: &str) -> Result<Vec<u8>> {
         let e = self
