@@ -19,6 +19,28 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (camión bloqueado otra vez y música desordenada)
+
+Dos fallos del mezclador nuevo, ambos en cómo se encadenan los búferes de una fuente:
+
+- **Orden.** Se reproducían primero los búferes encolados y solo después el búfer embebido en la
+  configuración. Un sonido con bucle llega como "inicio embebido (id 1) + bucle encolado (id 2)":
+  se saltaba el inicio y el bucle no terminaba nunca, y el juego se quedaba esperando al salir del
+  camión. Ahora el embebido va primero.
+- **Reinicio.** Cuando el juego escribe un búfer embebido nuevo (o cambia el contador de
+  sincronía) sobre una fuente que está sonando, empieza un sonido nuevo: lo anterior y su cola se
+  descartan. Antes se conservaban, la cola de la música crecía con búferes repetidos (hasta 18) y
+  la música sonaba desordenada o se perdía.
+
+Además el DSP borra ahora las banderas de cambio de cada configuración tras leerla (el juego las
+acumula con OR y no las borra). Observado: desde `truck2.state`, manteniendo derecha, se llega a
+Villa Raíz con música continua; un arranque limpio mantiene la música del título más de 50 s.
+
+Un savestate guardado antes de este cambio puede cargar con la música en silencio hasta que
+empiece otra pista (su cola de búferes quedó vacía con el modelo antiguo). Con savestates nuevos
+la música vuelve en menos de medio segundo tras cargar. La mezcla satura en picos aislados (274
+muestras de 5,4 M en la escena del camión): falta el volumen maestro.
+
 ## Actualización 2026-12-04 (velocidad: el sonido se entrecortaba)
 
 El sonido se cortaba porque la emulación iba por debajo del tiempo real (medido en un Mac de

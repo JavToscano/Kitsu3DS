@@ -240,6 +240,19 @@ impl Dsp {
                 ctx.mem.kernel_write(st, &[0u8; 12])?;
                 continue;
             }
+            // The application bumps the sync count when it starts a new sound on an input, so a
+            // change ends whatever was playing (a looping buffer would otherwise never yield).
+            let sync = config.u16(CFG_SYNC);
+            // So does a new embedded buffer: the application writes one to start a sound or to
+            // restart a stream elsewhere, and queues what follows it in the same frame.
+            if voice.sync.is_some_and(|seen| seen != sync) || config.embedded().len > 0 {
+                s.playing = false;
+                s.pos = 0;
+                s.queue.clear();
+                voice.stop();
+                voice.pending.clear();
+            }
+            voice.sync = Some(sync);
             let dirty = config.u16(CFG_BUFFERS_DIRTY);
             for b in 0..4u32 {
                 if dirty & (1 << b) != 0 {
@@ -256,24 +269,24 @@ impl Dsp {
             }
             let format = Format::from_word(config.u16(CFG_FORMAT));
             if !s.playing {
-                if let Some((id, len, _)) = s.queue.pop_front() {
+                // The buffer embedded in the configuration is the first one of a sound; the
+                // queued ones follow it (a looping sound queues its loop behind its start).
+                let embedded = config.embedded();
+                if embedded.len > 0 {
+                    s.cur_id = embedded.id;
+                    s.cur_len = embedded.len;
+                    s.pos = config.u32_dsp(CFG_PLAY_POSITION).min(embedded.len - 1);
+                    s.playing = true;
+                    voice.pending.insert(embedded.id, embedded);
+                    voice.start(ctx.mem, &config, embedded.id, format, s.pos);
+                    ctx.mem
+                        .kernel_write(cfg + CFG_EMBED_LENGTH, &0u32.to_le_bytes())?;
+                } else if let Some((id, len, _)) = s.queue.pop_front() {
                     s.cur_id = id;
                     s.cur_len = len;
                     s.pos = 0;
                     s.playing = true;
                     voice.start(ctx.mem, &config, id, format, 0);
-                } else {
-                    let embedded = config.embedded();
-                    if embedded.len > 0 {
-                        s.cur_id = embedded.id;
-                        s.cur_len = embedded.len;
-                        s.pos = config.u32_dsp(CFG_PLAY_POSITION).min(embedded.len - 1);
-                        s.playing = true;
-                        voice.pending.insert(embedded.id, embedded);
-                        voice.start(ctx.mem, &config, embedded.id, format, s.pos);
-                        ctx.mem
-                            .kernel_write(cfg + CFG_EMBED_LENGTH, &0u32.to_le_bytes())?;
-                    }
                 }
             }
             if s.playing && s.cur_len > 0 {
@@ -316,6 +329,11 @@ impl Dsp {
                     mix[0][n] += l * left;
                     mix[1][n] += r * right;
                 }
+            }
+            // The application ORs the fields it changed into the dirty flags and leaves clearing
+            // them to the DSP. (What each bit means is not used: the whole configuration is read.)
+            if config.u32_dsp(0) != 0 {
+                ctx.mem.kernel_write(cfg, &0u32.to_le_bytes())?;
             }
             let dsp_pos = s.pos.rotate_right(16); // stored as two words, high first
             let mut buf = [0u8; 12];
@@ -448,6 +466,8 @@ struct Voice {
     next: [i16; 2],
     /// Fraction of an input sample elapsed since `previous`.
     phase: f32,
+    /// The configuration's sync count when last seen.
+    sync: Option<u16>,
 }
 
 impl Voice {
@@ -794,6 +814,53 @@ mod tests {
         let st = bed.mem.read_bytes(status, 12).unwrap();
         assert_eq!((st[1], &st[10..12]), (1, &[7, 0][..]), "buffer 7 finished");
         assert!(!dsp.sources[3].playing);
+    }
+
+    #[test]
+    fn a_new_embedded_buffer_replaces_a_looping_sound_and_its_queue() {
+        let (mut dsp, mut bed) = (Dsp::new(), TestBed::new());
+        bed.poll(&mut dsp, 0);
+        bed.mem
+            .write_bytes(REGION0 + FRAME_COUNTER_OFFSET, &[1, 0])
+            .unwrap();
+        let cfg = REGION0 + SRC_CONFIG_OFFSET;
+        let status = REGION0 + SRC_STATUS_OFFSET;
+        let current = |bed: &TestBed| bed.mem.read_u16(status + 8).unwrap();
+        bed.mem.write_bytes(cfg + CFG_ENABLE, &[1]).unwrap();
+        bed.mem
+            .write_bytes(cfg + CFG_RATE, &1.0f32.to_le_bytes())
+            .unwrap();
+        // A sound's start (embedded, id 1, 160 samples) with its loop queued behind it (id 2).
+        bed.mem
+            .write_bytes(cfg + CFG_EMBED_LENGTH, &[0, 0, 160, 0])
+            .unwrap();
+        bed.mem.write_bytes(cfg + CFG_EMBED_ID, &[1, 0]).unwrap();
+        let slot = cfg + CFG_BUFFERS;
+        bed.mem
+            .write_bytes(slot + BUF_LENGTH, &[0, 0, 160, 0])
+            .unwrap();
+        bed.mem.write_bytes(slot + BUF_LOOP, &[1]).unwrap();
+        bed.mem.write_bytes(slot + BUF_ID, &[2, 0]).unwrap();
+        bed.mem
+            .write_bytes(cfg + CFG_BUFFERS_DIRTY, &[1, 0])
+            .unwrap();
+        // The embedded buffer plays first; the loop then goes round for as long as it is left.
+        bed.poll(&mut dsp, 1);
+        assert_eq!(current(&bed), 2, "the start has ended and the loop follows");
+        for tick in 2..6 {
+            bed.poll(&mut dsp, tick);
+            assert_eq!(current(&bed), 2);
+            assert!(dsp.sources[0].playing);
+        }
+        // Starting another sound on the input ends the loop.
+        bed.mem
+            .write_bytes(cfg + CFG_EMBED_LENGTH, &[0, 0, 0x40, 0x01])
+            .unwrap();
+        bed.mem.write_bytes(cfg + CFG_EMBED_ID, &[9, 0]).unwrap();
+        bed.poll(&mut dsp, 6);
+        assert_eq!(current(&bed), 9);
+        bed.poll(&mut dsp, 7);
+        assert!(!dsp.sources[0].playing, "the new sound ran to its end");
     }
 
     #[test]
