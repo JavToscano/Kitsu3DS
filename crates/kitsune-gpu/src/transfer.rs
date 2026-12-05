@@ -37,13 +37,26 @@ pub fn memory_fill(
     if end <= start {
         return Ok(());
     }
-    forest_write("fill", start, &format!("end {end:#010x} value {value:#x}"));
+    if crate::debug_env!("KITSUNE_FOREST_WRITE").is_some() {
+        forest_write("fill", start, &format!("end {end:#010x} value {value:#x}"));
+    }
     let bytes = value.to_le_bytes();
     let len = (end - start) as usize;
     let mut data = vec![0u8; len];
-    for chunk in data.chunks_mut(width) {
-        let n = chunk.len();
-        chunk.copy_from_slice(&bytes[..n]);
+    // Whole units are stored as fixed-size arrays (a plain store each, not a call to copy two
+    // to four bytes); a trailing partial unit gets the first bytes of the value.
+    fn fill<const N: usize>(data: &mut [u8], bytes: [u8; 4]) {
+        let mut unit = [0u8; N];
+        unit.copy_from_slice(&bytes[..N]);
+        let (whole, rest) = data.as_chunks_mut::<N>();
+        whole.fill(unit);
+        let n = rest.len();
+        rest.copy_from_slice(&bytes[..n]);
+    }
+    match width {
+        2 => fill::<2>(&mut data, bytes),
+        3 => fill::<3>(&mut data, bytes),
+        _ => fill::<4>(&mut data, bytes),
     }
     mem.kernel_write(start, &data)
 }

@@ -19,6 +19,44 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (velocidad, tercera tanda: fragmentos por lotes)
+
+El bucle de fragmentos del rasterizador está reescrito. Antes cada píxel recorría entero el
+camino (muestreo, etapas del combinador, pruebas, mezcla, escritura) decidiendo en cada paso qué
+tocaba hacer; ahora los fragmentos de un triángulo que pasan la prueba de profundidad se reúnen
+en lotes de 64 (`FragBatch`) y cada paso se aplica al lote entero (`shade`, `texenv`, `combine`):
+la decisión se toma una vez por lote y los bucles interiores son aritmética fija de cuatro carriles.
+
+- **Combinador por lotes.** Las entradas de cada etapa se copian por ranura y la función se elige
+  fuera del bucle. Las ranuras constantes (búfer, constante, "anterior") solo se rellenan si
+  alguna etapa las lee.
+- **Interpolación de atributos con carriles fijos.** Se interpolan los once atributos siempre,
+  en vez de recorrer la lista de los necesarios con índices: nada lee los demás y sale más barato.
+- **Prueba de profundidad antes de interpolar**, así un fragmento tapado no paga la división de
+  la corrección de perspectiva.
+- **Mezclas que no mezclan.** "Sumar, origen x1, destino x0" se trata como mezcla desactivada.
+- **Texels guardados ya en coma flotante** (misma conversión, hecha una vez al decodificar).
+- **Destino y volcado por baldosas**, con camino directo para RGBA8, y `memory_fill` con relleno
+  de tamaño fijo.
+
+`bench_fragments`, ns por fragmento (un hilo, máquina con otras cargas): modulación con filtro
+lineal 16-18 -> 12; sin textura 14 -> 11; cuatro etapas con mezcla 32 -> 16.
+
+`boot`, ms por fotograma (mínimo de 4 medidas alternadas de 240 fotogramas, sin contar la carga;
+16,7 ms es tiempo real):
+
+| Escena | Tanda anterior | Ahora |
+|---|---|---|
+| Pantalla de título | 17,8 | 12,4 |
+| Villa Raíz | 13,8 | 10,1 |
+
+`play` ya no baja del 97 % en el título, en Villa Raíz ni en el camión (17 s cada uno). Las
+capturas y el WAV de cinco escenas (77 archivos) y la salida del camión son idénticos byte a byte
+a los del commit anterior. Mediciones locales en una sola máquina (Apple Silicon), no un benchmark
+formal; nada de esto está verificado en hardware. El camino con corrección de perspectiva y el
+muestreo de texturas siguen siendo por fragmento dentro del lote: ahí queda margen si alguna
+escena más pesada lo pide.
+
 ## Actualización 2026-12-04 (velocidad, segunda tanda)
 
 Medido con un perfil por etapas del hilo que procesa las listas (`kitsune_gpu::pica::profile()`,

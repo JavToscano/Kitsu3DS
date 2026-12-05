@@ -92,8 +92,9 @@ pub struct Texture {
     pub height: usize,
     /// Raw bytes, `format.byte_size(width, height)` long.
     pub data: Vec<u8>,
-    /// Every texel decoded to RGBA, row-major (filled by [`Texture::new`]).
-    decoded: Vec<[u8; 4]>,
+    /// Every texel decoded to RGBA in 0.0..=1.0, row-major (filled by [`Texture::new`]): what
+    /// sampling works with, converted once instead of on every sample.
+    decoded: Vec<[f32; 4]>,
 }
 
 /// ETC1 intensity modifier tables.
@@ -184,7 +185,7 @@ impl Texture {
         let mut decoded = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
-                decoded.push(t.texel(x, y));
+                decoded.push(t.texel(x, y).map(|c| f32::from(c) * (1.0 / 255.0)));
             }
         }
         t.decoded = decoded;
@@ -375,19 +376,17 @@ impl Texture {
         }
         let fetch = |xi: i64, yi: i64| -> [f32; 4] {
             let (x, y) = (s.wrap_s.apply(xi, w), s.wrap_t.apply(yi, h));
-            let c = match (x, y) {
+            match (x, y) {
                 (Some(x), Some(y)) => self.decoded[y * self.width + x],
-                _ => s.border,
-            };
-            c.map(|c| f32::from(c) * (1.0 / 255.0))
+                _ => s.border.map(|c| f32::from(c) * (1.0 / 255.0)),
+            }
         };
         // Texture memory starts at the bottom row (t = 0), while rows are stored top-first.
         let (fx, fy) = (u * w as f32, (1.0 - v) * h as f32);
         if !s.linear {
             let (xi, yi) = (fx.floor() as i64, fy.floor() as i64);
             if (0..w).contains(&xi) && (0..h).contains(&yi) {
-                return self.decoded[yi as usize * self.width + xi as usize]
-                    .map(|c| f32::from(c) * (1.0 / 255.0));
+                return self.decoded[yi as usize * self.width + xi as usize];
             }
             return fetch(xi, yi);
         }
@@ -399,11 +398,10 @@ impl Texture {
             ((fy - y0) * 256.0).round() / 256.0,
         );
         let (x0, y0) = (x0 as i64, y0 as i64);
-        let c255 = 1.0 / 255.0;
         if x0 >= 0 && y0 >= 0 && x0 + 1 < w && y0 + 1 < h {
             // Fully inside the texture: no wrapping needed.
             let (w, x0, y0) = (self.width, x0 as usize, y0 as usize);
-            let px = |x: usize, y: usize| self.decoded[y * w + x].map(|c| f32::from(c) * c255);
+            let px = |x: usize, y: usize| self.decoded[y * w + x];
             if tx == 0.0 && ty == 0.0 {
                 return px(x0, y0);
             }

@@ -11,7 +11,7 @@
 // Register and attribute handling indexes several parallel arrays by one component index.
 #![allow(clippy::needless_range_loop)]
 
-use crate::format::{PixelFormat, tiled_offset};
+use crate::format::PixelFormat;
 use crate::shader::{Registers, Shader, f24_to_f32};
 use crate::texture::{Sampler, Texture, TextureFormat, Wrap};
 use kitsune_errors::Result;
@@ -962,10 +962,18 @@ impl Pica {
             for ty in 0..t.height / 8 {
                 for tx in 0..tiles_per_row {
                     let base_off = (ty * tiles_per_row + tx) * 64 * bpp;
-                    for (k, &(mx, my)) in MORTON_XY.iter().enumerate() {
-                        let px = b.pixels[(ty * 8 + my) * t.width + tx * 8 + mx];
-                        let at = base_off + k * bpp;
-                        t.format.write(px, &mut out[at..at + bpp]);
+                    let tile = &mut out[base_off..base_off + 64 * bpp];
+                    let corner = ty * 8 * t.width + tx * 8;
+                    if t.format == PixelFormat::Rgba8 {
+                        for (d, &(mx, my)) in tile.as_chunks_mut::<4>().0.iter_mut().zip(&MORTON_XY)
+                        {
+                            let px = b.pixels[corner + my * t.width + mx];
+                            *d = [px[3], px[2], px[1], px[0]];
+                        }
+                    } else {
+                        for (d, &(mx, my)) in tile.chunks_exact_mut(bpp).zip(&MORTON_XY) {
+                            t.format.write(b.pixels[corner + my * t.width + mx], d);
+                        }
                     }
                 }
             }
@@ -988,16 +996,22 @@ impl Pica {
                 _ => 4,
             };
             let mut out = vec![0u8; d.width * d.height * bytes];
-            for y in 0..d.height {
-                for x in 0..d.width {
-                    let at = tiled_offset(x, y, d.width, bytes);
-                    let z = depth[y * d.width + x];
+            let tiles_per_row = d.width / 8;
+            for (t, tile) in out
+                .chunks_exact_mut(64 * bytes)
+                .take(tiles_per_row * (d.height / 8))
+                .enumerate()
+            {
+                let corner = (t / tiles_per_row) * 8 * d.width + (t % tiles_per_row) * 8;
+                for (o, &(mx, my)) in tile.chunks_exact_mut(bytes).zip(&MORTON_XY) {
+                    let i = corner + my * d.width + mx;
+                    let z = depth[i];
                     match bytes {
-                        2 => out[at..at + 2].copy_from_slice(&((z >> 8) as u16).to_le_bytes()),
-                        3 => out[at..at + 3].copy_from_slice(&z.to_le_bytes()[..3]),
+                        2 => o.copy_from_slice(&((z >> 8) as u16).to_le_bytes()),
+                        3 => o.copy_from_slice(&z.to_le_bytes()[..3]),
                         _ => {
-                            let v = z | (u32::from(d.stencil_data[y * d.width + x]) << 24);
-                            out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                            let v = z | (u32::from(d.stencil_data[i]) << 24);
+                            o.copy_from_slice(&v.to_le_bytes());
                         }
                     }
                 }
@@ -1222,9 +1236,17 @@ impl Pica {
         for ty in 0..height / 8 {
             for tx in 0..tiles_per_row {
                 let base_off = (ty * tiles_per_row + tx) * 64 * bpp;
-                for (k, &(mx, my)) in MORTON_XY.iter().enumerate() {
-                    let at = base_off + k * bpp;
-                    pixels[(ty * 8 + my) * width + tx * 8 + mx] = fmt.read(&raw[at..at + bpp]);
+                let tile = &raw[base_off..base_off + 64 * bpp];
+                let corner = ty * 8 * width + tx * 8;
+                if fmt == PixelFormat::Rgba8 {
+                    // The usual format, without going through the per-pixel format switch.
+                    for (s, &(mx, my)) in tile.as_chunks::<4>().0.iter().zip(&MORTON_XY) {
+                        pixels[corner + my * width + mx] = [s[3], s[2], s[1], s[0]];
+                    }
+                } else {
+                    for (s, &(mx, my)) in tile.chunks_exact(bpp).zip(&MORTON_XY) {
+                        pixels[corner + my * width + mx] = fmt.read(s);
+                    }
                 }
             }
         }
@@ -1258,16 +1280,21 @@ impl Pica {
         };
         let mut depth = vec![0u32; width * height];
         let mut st = vec![0u8; width * height];
-        for y in 0..height {
-            for x in 0..width {
-                let at = tiled_offset(x, y, width, bytes);
-                let i = y * width + x;
+        // Tile by tile (8x8 pixels in Morton order), which is how the buffer is laid out.
+        let tiles_per_row = width / 8;
+        for (t, tile) in raw
+            .chunks_exact(64 * bytes)
+            .take(tiles_per_row * (height / 8))
+            .enumerate()
+        {
+            let corner = (t / tiles_per_row) * 8 * width + (t % tiles_per_row) * 8;
+            for (r, &(mx, my)) in tile.chunks_exact(bytes).zip(&MORTON_XY) {
+                let i = corner + my * width + mx;
                 match bytes {
-                    2 => depth[i] = u32::from(u16::from_le_bytes([raw[at], raw[at + 1]])) << 8,
-                    3 => depth[i] = u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], 0]),
+                    2 => depth[i] = u32::from(u16::from_le_bytes([r[0], r[1]])) << 8,
+                    3 => depth[i] = u32::from_le_bytes([r[0], r[1], r[2], 0]),
                     _ => {
-                        let v =
-                            u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+                        let v = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
                         depth[i] = v & 0xFF_FFFF;
                         st[i] = (v >> 24) as u8;
                     }
@@ -1752,24 +1779,6 @@ impl Pica {
                 }
             }
         }
-        let mut need = [false; 11];
-        for st in stages.iter().filter(|s| !s.identity) {
-            for k in 0..6 {
-                let sh = if k < 3 { 4 * k } else { 16 + 4 * (k - 3) };
-                if matches!((st.source >> sh) & 0xF, 0 | 1) {
-                    need[..4].fill(true);
-                }
-            }
-        }
-        if uses_tex[0] {
-            need[4..7].fill(true);
-        }
-        if uses_tex[1] || (uses_tex[2] && r[0x80] & (1 << 13) != 0) {
-            need[7..9].fill(true);
-        }
-        if uses_tex[2] && r[0x80] & (1 << 13) == 0 {
-            need[9..11].fill(true);
-        }
         let mut scissor = (0, 0, tw as i32, th as i32);
         if r[0x65] & 3 == 3 {
             let (pos, end) = (r[0x66], r[0x67]);
@@ -1786,23 +1795,13 @@ impl Pica {
             buffer_color: unpack_color(r[0xFD]),
             tex2_uses_tc1: r[0x80] & (1 << 13) != 0,
             uses_tex,
-            need_idx: {
-                let mut idx = [0u8; 11];
-                let mut n = 0;
-                for (k, &needed) in need.iter().enumerate() {
-                    if needed {
-                        idx[n] = k as u8;
-                        n += 1;
-                    }
-                }
-                idx
-            },
-            n_need: need.iter().filter(|&&n| n).count(),
             alpha_test: r[0x104],
             depth_ctl: r[0x107],
             depth_write: r[0x115] != 0,
             color_write: r[0x113] & 0xF != 0,
-            blend: (r[0x100] >> 8) & 1 != 0,
+            // Adding the source times one to the destination times zero is the source itself:
+            // such a "blend" needs neither the destination pixel nor the arithmetic.
+            blend: (r[0x100] >> 8) & 1 != 0 && r[0x101] & 0xFFFF_0707 != 0x0101_0000,
             blend_func: r[0x101],
             blend_color: unpack_color(r[0x103]),
             half_w: f24_to_f32(r[0x41] & 0xFF_FFFF),
@@ -2264,8 +2263,54 @@ fn prepare(st: &DrawState, tri: &[Vertex; 3]) -> Option<Prepared> {
     })
 }
 
+/// Fragments gathered before the pipeline runs on them.
+const BATCH: usize = 64;
+
+/// A batch of fragments of one triangle, and the working storage of the pipeline that shades
+/// them. Running each step over the whole batch (sample, then each combiner stage, then the
+/// tests and the write) decides what the step does once per batch instead of once per pixel.
+struct FragBatch {
+    n: usize,
+    /// Pixel index inside the band, 24-bit depth and interpolated depth of each fragment.
+    index: [u32; BATCH],
+    d24: [u32; BATCH],
+    depth: [f32; BATCH],
+    /// Texture coordinates of each fragment for the three units.
+    uv: [[[f32; 2]; BATCH]; 3],
+    /// Combiner inputs by slot (see [`CStage`]): 0 primary colour, 1-3 textures, 4 zero,
+    /// 5 buffer, 6 stage constant, 7 previous stage (the pipeline's result at the end).
+    slots: [[[f32; 4]; BATCH]; 8],
+    /// The three inputs of the stage being evaluated, and scratch for a separate alpha function.
+    inp: [[[f32; 4]; BATCH]; 3],
+    tmp: [[f32; 4]; BATCH],
+}
+
+impl FragBatch {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            n: 0,
+            index: [0; BATCH],
+            d24: [0; BATCH],
+            depth: [0.0; BATCH],
+            uv: [[[0.0; 2]; BATCH]; 3],
+            slots: [[[0.0; 4]; BATCH]; 8],
+            inp: [[[0.0; 4]; BATCH]; 3],
+            tmp: [[0.0; 4]; BATCH],
+        })
+    }
+}
+
+thread_local! {
+    /// Each rendering thread keeps one batch, so bands do not pay for setting one up.
+    static FRAGMENTS: std::cell::RefCell<Box<FragBatch>> = std::cell::RefCell::new(FragBatch::new());
+}
+
 /// Rasterises every prepared triangle into the rows of one band.
 fn render_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>) {
+    FRAGMENTS.with_borrow_mut(|fb| raster_band(st, prepared, band, fb));
+}
+
+fn raster_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>, fb: &mut FragBatch) {
     let rows = band.pixels.len() / band.width;
     let (first, last) = (band.first_row as i32, (band.first_row + rows) as i32 - 1);
     for p in prepared {
@@ -2312,14 +2357,17 @@ fn render_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>) {
             // Affine triangles step their attributes with one addition per pixel.
             let mut cur = [0.0f32; 11];
             let mut gx = [0.0f32; 11];
+            // All attributes are interpolated, needed or not: nothing reads the others, and
+            // fixed lanes compute the lot in less time than picking the needed ones takes.
             if p.affine {
-                for &k in &st.need_idx[..st.n_need] {
-                    let k = k as usize;
+                for k in 0..11 {
                     cur[k] = p.attr[2][k] + p.da[0][k] * w0 + p.da[1][k] * w1;
                     gx[k] = p.da[0][k] * d0 + p.da[1][k] * d1;
                 }
             }
-            let depth_enabled = st.depth_ctl & 1 != 0;
+            let dm = st.depth_ctl;
+            let depth_enabled = dm & 1 != 0;
+            let row_base = (row as usize - band.first_row) * band.width;
             for x in first_x..=last_x {
                 let w2 = 1.0 - w0 - w1;
                 if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
@@ -2328,35 +2376,61 @@ fn render_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>) {
                     } else {
                         0.0
                     };
-                    let mut attr = cur;
-                    if !p.affine {
-                        // Perspective-correct attributes.
-                        let den = w0 * p.inv_w[0] + w1 * p.inv_w[1] + w2 * p.inv_w[2];
-                        let inv = 1.0 / den;
-                        for &k in &st.need_idx[..st.n_need] {
-                            let k = k as usize;
-                            attr[k] =
-                                (w0 * p.aow[0][k] + w1 * p.aow[1][k] + w2 * p.aow[2][k]) * inv;
+                    // A fragment the depth test rejects is discarded whatever its colour, so
+                    // test before anything else: hidden surfaces then cost one comparison.
+                    let index = row_base + x as usize;
+                    let d24 = (clamp01(depth) * 16_777_215.0) as u32;
+                    let hidden = depth_enabled
+                        && band
+                            .depth
+                            .as_deref()
+                            .is_some_and(|d| !compare((dm >> 4) & 7, d24, d[index]));
+                    if !hidden {
+                        let mut attr = cur;
+                        if !p.affine {
+                            // Perspective-correct attributes.
+                            let den = w0 * p.inv_w[0] + w1 * p.inv_w[1] + w2 * p.inv_w[2];
+                            let inv = 1.0 / den;
+                            for k in 0..11 {
+                                attr[k] =
+                                    (w0 * p.aow[0][k] + w1 * p.aow[1][k] + w2 * p.aow[2][k]) * inv;
+                            }
+                        }
+                        let j = fb.n;
+                        fb.index[j] = index as u32;
+                        fb.d24[j] = d24;
+                        fb.depth[j] = depth;
+                        fb.slots[0][j] = [
+                            clamp01(attr[0]),
+                            clamp01(attr[1]),
+                            clamp01(attr[2]),
+                            clamp01(attr[3]),
+                        ];
+                        fb.uv[0][j] = [attr[4], attr[5]];
+                        fb.uv[1][j] = [attr[7], attr[8]];
+                        fb.uv[2][j] = if st.tex2_uses_tc1 {
+                            [attr[7], attr[8]]
+                        } else {
+                            [attr[9], attr[10]]
+                        };
+                        fb.n = j + 1;
+                        if fb.n == BATCH {
+                            shade(st, band, fb);
                         }
                     }
-                    fragment(
-                        st,
-                        band,
-                        x as usize,
-                        row as usize - band.first_row,
-                        depth,
-                        &attr,
-                    );
                 }
                 if p.affine {
-                    for &k in &st.need_idx[..st.n_need] {
-                        cur[k as usize] += gx[k as usize];
+                    for k in 0..11 {
+                        cur[k] += gx[k];
                     }
                 }
                 w0 += d0;
                 w1 += d1;
             }
         }
+        // No pixel is covered twice by one triangle, so its fragments can wait for each other;
+        // the next triangle may cover the same pixels and must see these written.
+        shade(st, band, fb);
     }
 }
 
@@ -2459,9 +2533,6 @@ struct DrawState {
     buffer_color: [f32; 4],
     tex2_uses_tc1: bool,
     uses_tex: [bool; 3],
-    /// Indices of the attributes in `need`, and how many there are.
-    need_idx: [u8; 11],
-    n_need: usize,
     alpha_test: u32,
     depth_ctl: u32,
     depth_write: bool,
@@ -2501,93 +2572,76 @@ fn fog_factor(slope: f32, offset: f32, depth: f32, zflip: bool) -> f32 {
     (slope * d + offset).clamp(0.0, 1.0)
 }
 
-/// Runs the fragment pipeline for pixel `(x, row)` of a band, with interpolated `attr`.
-fn fragment(
-    st: &DrawState,
-    band: &mut Band<'_>,
-    x: usize,
-    row: usize,
-    depth: f32,
-    attr: &[f32; 11],
-) {
-    // A fragment the depth test rejects is discarded whatever its colour, so test before
-    // texturing: hidden surfaces then cost one comparison.
-    let index = row * band.width + x;
-    let dm = st.depth_ctl;
-    let d24 = (clamp01(depth) * 16_777_215.0) as u32;
-    if dm & 1 != 0
-        && let Some(d) = band.depth.as_deref()
-        && !compare((dm >> 4) & 7, d24, d[index])
-    {
+/// Runs the fragment pipeline on the gathered batch (whose depth test already passed) and
+/// empties it.
+fn shade(st: &DrawState, band: &mut Band<'_>, fb: &mut FragBatch) {
+    const ZERO: [f32; 4] = [0.0; 4];
+    let n = fb.n;
+    if n == 0 {
         return;
     }
-    let primary = [
-        clamp01(attr[0]),
-        clamp01(attr[1]),
-        clamp01(attr[2]),
-        clamp01(attr[3]),
-    ];
-    let coords = [
-        (attr[4], attr[5]),
-        (attr[7], attr[8]),
-        if st.tex2_uses_tc1 {
-            (attr[7], attr[8])
-        } else {
-            (attr[9], attr[10])
-        },
-    ];
-    const ZERO: [f32; 4] = [0.0; 4];
-    let sample = |i: usize| -> [f32; 4] {
-        match &st.units[i] {
-            Some((t, s)) if st.uses_tex[i] => t.sample(s, coords[i].0, coords[i].1),
-            _ => ZERO,
+    fb.n = 0;
+    for u in 0..3 {
+        let out = &mut fb.slots[u + 1][..n];
+        match &st.units[u] {
+            Some((t, s)) if st.uses_tex[u] => {
+                for (o, uv) in out.iter_mut().zip(&fb.uv[u][..n]) {
+                    *o = t.sample(s, uv[0], uv[1]);
+                }
+            }
+            // No stage reads a unit that is not in use.
+            _ if !st.uses_tex[u] => {}
+            _ => out.fill(ZERO),
         }
-    };
-    let tex = [sample(0), sample(1), sample(2), ZERO];
-    let mut color = texenv(st, primary, &tex);
+    }
+    texenv(st, fb, n);
+    let colors = &mut fb.slots[7][..n];
     // Linear fog: RGB = f*color + (1-f)*fog_color, alpha unchanged (1 = clear, 0 = full fog).
     if st.fog_mode == 1 {
-        let f = fog_factor(st.fog_slope, st.fog_offset, depth, st.fog_zflip);
-        for i in 0..3 {
-            color[i] = f * color[i] + (1.0 - f) * st.fog_color[i];
+        for (color, &depth) in colors.iter_mut().zip(&fb.depth[..n]) {
+            let f = fog_factor(st.fog_slope, st.fog_offset, depth, st.fog_zflip);
+            for i in 0..3 {
+                color[i] = f * color[i] + (1.0 - f) * st.fog_color[i];
+            }
         }
     }
-
-    // Alpha test.
-    let a8 = (clamp01(color[3]) * 255.0 + 0.5) as u32;
-    let at = st.alpha_test;
-    if at & 1 != 0 && !compare((at >> 4) & 7, a8, (at >> 8) & 0xFF) {
-        return;
-    }
-    // Depth write (the test passed above).
-    if let Some(d) = band.depth.as_deref_mut()
-        && dm & 1 != 0
-        && dm & (1 << 12) != 0
-        && st.depth_write
-    {
-        d[index] = d24;
-        band.depth_dirty = true;
-    }
-    // Colour write with blending.
-    if !st.color_write {
-        return;
-    }
+    let (at, dm) = (st.alpha_test, st.depth_ctl);
+    let depth_write = dm & 1 != 0 && dm & (1 << 12) != 0 && st.depth_write;
     let mask = (dm >> 8) & 0xF;
-    let src = color.map(clamp01);
-    let out = if st.blend {
-        let dst = band.pixels[index].map(|c| f32::from(c) / 255.0);
-        blend(st, src, dst)
-    } else {
-        src
-    };
-    let px = &mut band.pixels[index];
-    for c in 0..4 {
-        if mask & (1 << c) != 0 {
-            px[c] = (clamp01(out[c]) * 255.0 + 0.5) as u8;
+    for j in 0..n {
+        let color = colors[j];
+        let index = fb.index[j] as usize;
+        // Alpha test.
+        let a8 = (clamp01(color[3]) * 255.0 + 0.5) as u32;
+        if at & 1 != 0 && !compare((at >> 4) & 7, a8, (at >> 8) & 0xFF) {
+            continue;
         }
+        if depth_write && let Some(d) = band.depth.as_deref_mut() {
+            d[index] = fb.d24[j];
+            band.depth_dirty = true;
+        }
+        // Colour write with blending.
+        if !st.color_write {
+            continue;
+        }
+        let src = color.map(clamp01);
+        // The pixel is read and written back whole: one store per pixel beats four byte stores.
+        let old = band.pixels[index];
+        let out = if st.blend {
+            blend(st, src, old.map(|c| f32::from(c) / 255.0))
+        } else {
+            src
+        };
+        let mut px = old;
+        for c in 0..4 {
+            if mask & (1 << c) != 0 {
+                px[c] = (clamp01(out[c]) * 255.0 + 0.5) as u8;
+            }
+        }
+        band.pixels[index] = px;
+        band.color_dirty = true;
+        band.fragments += 1;
     }
-    band.color_dirty = true;
-    band.fragments += 1;
 }
 
 fn blend(st: &DrawState, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
@@ -2667,6 +2721,13 @@ struct CStage {
     /// After this stage, the colour / alpha is copied to the buffer used by later stages.
     buffer_rgb: bool,
     buffer_alpha: bool,
+}
+
+impl CStage {
+    /// Whether any input the stage's functions read comes from `slot`.
+    fn reads(&self, slot: u8) -> bool {
+        self.rgb_slot[..self.n_in].contains(&slot) || self.a_slot[..self.n_in].contains(&slot)
+    }
 }
 
 fn slot_of(id: u32, stage: usize) -> u8 {
@@ -2763,86 +2824,122 @@ fn compile_stages(stages: &[Stage; 6], update: u32) -> Vec<CStage> {
     out
 }
 
-/// The texture combiner stages.
-fn texenv(st: &DrawState, primary: [f32; 4], tex: &[[f32; 4]; 4]) -> [f32; 4] {
+/// The texture combiner stages, over the first `n` fragments of the batch: reads slots 0-3 and
+/// leaves the result in slot 7.
+fn texenv(st: &DrawState, fb: &mut FragBatch, n: usize) {
     const ZERO: [f32; 4] = [0.0; 4];
-    let mut slots = [
-        primary,
-        tex[0],
-        tex[1],
-        tex[2],
-        ZERO,
-        st.buffer_color,
-        ZERO,
-        ZERO,
-    ];
-    let mut previous = ZERO;
+    let FragBatch {
+        slots, inp, tmp, ..
+    } = fb;
+    // The buffer and "previous" slots start out constant; filling them is skipped when the
+    // first stage to read them comes after one that wrote them.
+    let mut buffer_written = false;
+    if st.program.first().is_none_or(|first| first.reads(7)) {
+        slots[7][..n].fill(ZERO);
+    }
     for cfg in &st.program {
-        slots[6] = cfg.constant;
-        slots[7] = previous;
-        let mut inp = [ZERO; 3];
-        for (i, v) in inp.iter_mut().enumerate().take(cfg.n_in) {
-            let c = &slots[cfg.rgb_slot[i] as usize];
-            let sel = &cfg.rgb_sel[i];
-            let a = slots[cfg.a_slot[i] as usize][cfg.a_sel[i] as usize];
-            let (sg, of) = (&cfg.sign[i], &cfg.offset[i]);
-            *v = [
-                c[sel[0] as usize] * sg[0] + of[0],
-                c[sel[1] as usize] * sg[1] + of[1],
-                c[sel[2] as usize] * sg[2] + of[2],
-                a * sg[3] + of[3],
-            ];
+        let n_in = cfg.n_in;
+        if cfg.reads(6) {
+            slots[6][..n].fill(cfg.constant);
         }
-        let mut out = if cfg.f_rgb == cfg.f_alpha && cfg.f_rgb < 6 {
-            combine4(cfg.f_rgb, inp[0], inp[1], inp[2])
-        } else {
-            let rgb = if (6..=7).contains(&cfg.f_rgb) {
-                let d = clamp01(
-                    4.0 * ((inp[0][0] - 0.5) * (inp[1][0] - 0.5)
-                        + (inp[0][1] - 0.5) * (inp[1][1] - 0.5)
-                        + (inp[0][2] - 0.5) * (inp[1][2] - 0.5)),
-                );
-                [d, d, d, d]
+        if !buffer_written && cfg.reads(5) {
+            slots[5][..n].fill(st.buffer_color);
+            buffer_written = true;
+        }
+        for i in 0..n_in {
+            let c = &slots[cfg.rgb_slot[i] as usize][..n];
+            let a = &slots[cfg.a_slot[i] as usize][..n];
+            let (sel, asel) = (cfg.rgb_sel[i].map(usize::from), cfg.a_sel[i] as usize);
+            let (sg, of) = (cfg.sign[i], cfg.offset[i]);
+            let dst = &mut inp[i][..n];
+            if sel == [0, 1, 2] {
+                // The usual operand: the colour as it is. Fixed lanes let this run four wide.
+                for ((v, c), a) in dst.iter_mut().zip(c).zip(a) {
+                    *v = [
+                        c[0] * sg[0] + of[0],
+                        c[1] * sg[1] + of[1],
+                        c[2] * sg[2] + of[2],
+                        a[asel] * sg[3] + of[3],
+                    ];
+                }
             } else {
-                combine4(cfg.f_rgb, inp[0], inp[1], inp[2])
-            };
-            let alpha = if cfg.f_rgb == 7 {
-                rgb[3]
-            } else {
-                combine4(cfg.f_alpha, inp[0], inp[1], inp[2])[3]
-            };
-            [rgb[0], rgb[1], rgb[2], alpha]
-        };
-        if cfg.clamp {
-            for lane in 0..4 {
-                out[lane] = clamp01(clamp01(out[lane]) * cfg.scale[lane]);
+                for ((v, c), a) in dst.iter_mut().zip(c).zip(a) {
+                    *v = [
+                        c[sel[0]] * sg[0] + of[0],
+                        c[sel[1]] * sg[1] + of[1],
+                        c[sel[2]] * sg[2] + of[2],
+                        a[asel] * sg[3] + of[3],
+                    ];
+                }
             }
         }
-        if cfg.buffer_rgb {
-            slots[5][..3].copy_from_slice(&out[..3]);
+        // The inputs are copies, so the result can go straight into the "previous" slot.
+        let [a, b, c] = &*inp;
+        let (a, b, c) = (&a[..n], &b[..n], &c[..n]);
+        let out = &mut slots[7][..n];
+        if cfg.f_rgb == cfg.f_alpha && cfg.f_rgb < 6 {
+            combine(cfg.f_rgb, a, b, c, out);
+        } else {
+            if (6..=7).contains(&cfg.f_rgb) {
+                for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
+                    let d = clamp01(
+                        4.0 * ((a[0] - 0.5) * (b[0] - 0.5)
+                            + (a[1] - 0.5) * (b[1] - 0.5)
+                            + (a[2] - 0.5) * (b[2] - 0.5)),
+                    );
+                    *o = [d, d, d, d];
+                }
+            } else {
+                combine(cfg.f_rgb, a, b, c, out);
+            }
+            // Function 7 (dot3 RGBA) already put the dot product in the alpha lane.
+            if cfg.f_rgb != 7 {
+                let alpha = &mut tmp[..n];
+                combine(cfg.f_alpha, a, b, c, alpha);
+                for (o, alpha) in out.iter_mut().zip(alpha.iter()) {
+                    o[3] = alpha[3];
+                }
+            }
         }
-        if cfg.buffer_alpha {
-            slots[5][3] = out[3];
+        if cfg.clamp {
+            for o in out.iter_mut() {
+                for lane in 0..4 {
+                    o[lane] = clamp01(clamp01(o[lane]) * cfg.scale[lane]);
+                }
+            }
         }
-        previous = out;
+        if cfg.buffer_rgb || cfg.buffer_alpha {
+            let [.., buffer, _, previous] = slots;
+            if !buffer_written && !(cfg.buffer_rgb && cfg.buffer_alpha) {
+                buffer[..n].fill(st.buffer_color);
+            }
+            buffer_written = true;
+            for (buf, o) in buffer[..n].iter_mut().zip(&previous[..n]) {
+                if cfg.buffer_rgb {
+                    buf[..3].copy_from_slice(&o[..3]);
+                }
+                if cfg.buffer_alpha {
+                    buf[3] = o[3];
+                }
+            }
+        }
     }
-    previous
 }
 
-/// One combiner function applied to all four lanes at once.
-#[inline(always)]
-fn combine4(func: u8, a: [f32; 4], b: [f32; 4], c: [f32; 4]) -> [f32; 4] {
-    let lanes = |f: &dyn Fn(usize) -> f32| [f(0), f(1), f(2), f(3)];
+/// One combiner function applied to every fragment of a batch, all four lanes at once.
+fn combine(func: u8, a: &[[f32; 4]], b: &[[f32; 4]], c: &[[f32; 4]], out: &mut [[f32; 4]]) {
+    let abc = out.iter_mut().zip(a).zip(b).zip(c);
     match func {
-        0 => a,
-        1 => [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]],
-        2 => [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]],
-        3 => lanes(&|i| a[i] + b[i] - 0.5),
-        4 => lanes(&|i| a[i] * c[i] + b[i] * (1.0 - c[i])),
-        5 => lanes(&|i| a[i] - b[i]),
-        8 => lanes(&|i| a[i] * b[i] + c[i]),
-        9 => lanes(&|i| (a[i] + b[i]) * c[i]),
-        _ => a,
+        1 => abc.for_each(|(((o, a), b), _)| *o = std::array::from_fn(|i| a[i] * b[i])),
+        2 => abc.for_each(|(((o, a), b), _)| *o = std::array::from_fn(|i| a[i] + b[i])),
+        3 => abc.for_each(|(((o, a), b), _)| *o = std::array::from_fn(|i| a[i] + b[i] - 0.5)),
+        4 => abc.for_each(|(((o, a), b), c)| {
+            *o = std::array::from_fn(|i| a[i] * c[i] + b[i] * (1.0 - c[i]));
+        }),
+        5 => abc.for_each(|(((o, a), b), _)| *o = std::array::from_fn(|i| a[i] - b[i])),
+        8 => abc.for_each(|(((o, a), b), c)| *o = std::array::from_fn(|i| a[i] * b[i] + c[i])),
+        9 => abc.for_each(|(((o, a), b), c)| *o = std::array::from_fn(|i| (a[i] + b[i]) * c[i])),
+        _ => out.copy_from_slice(a),
     }
 }
 
@@ -2934,7 +3031,12 @@ mod bench {
             let mut pixels = vec![[0u8; 4]; w * h];
             let mut frags = 0u64;
             let t0 = std::time::Instant::now();
-            for _ in 0..60 {
+            // BENCH_ITERS lengthens the run enough for a sampling profiler.
+            let iterations = std::env::var("BENCH_ITERS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60);
+            for _ in 0..iterations {
                 let mut band = Band {
                     first_row: 0,
                     width: w,
