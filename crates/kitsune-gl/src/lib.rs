@@ -19,11 +19,47 @@ mod egl;
 use glow::HasContext;
 use kitsune_gpu::lighting::Luts;
 use kitsune_gpu::pica::hw::{
-    Backend, Draw, FRAGMENT_DEPTH_DEFINE, TextureSource, VERTEX_FLOATS, VERTEX_SHADER,
+    Backend, Draw, FRAGMENT_DEPTH_DEFINE, ScreenSource, TextureSource, VERTEX_FLOATS, VERTEX_SHADER,
 };
+use kitsune_gpu::screen::Image;
 use kitsune_gpu::texture::{Sampler, Texture, Wrap};
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
+
+/// A window of the host that a screen can be shown on. Only Android has them so far.
+#[cfg(target_os = "android")]
+pub use egl::Window;
+
+/// A window of the host that a screen can be shown on. Only Android has them so far: here
+/// there is no way to make one.
+#[cfg(not(target_os = "android"))]
+#[derive(Debug)]
+pub enum Window {}
+
+/// The windows the two screens are shown on, shared between the renderer and whoever owns the
+/// windows. Either side may be on any thread: a change waits here until the renderer next
+/// shows a screen.
+#[derive(Debug, Clone, Default)]
+pub struct Outputs(Arc<Mutex<[Option<Option<Window>>; 2]>>);
+
+impl Outputs {
+    /// Gives the renderer the window for the upper or the `bottom` screen, or with `None`
+    /// takes away the one it had.
+    pub fn set(&self, bottom: bool, window: Option<Window>) {
+        if let Ok(mut slots) = self.0.lock() {
+            slots[usize::from(bottom)] = Some(window);
+        }
+    }
+
+    /// The changes made since the last call.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn take(&self) -> [Option<Option<Window>>; 2] {
+        self.0
+            .lock()
+            .map(|mut s| std::mem::take(&mut *s))
+            .unwrap_or_default()
+    }
+}
 
 /// Comparison functions, indexed by the console's encoding.
 const COMPARE: [u32; 8] = [
@@ -169,6 +205,56 @@ void main() {
 }
 ";
 
+/// Writes a screen upright from the part of a colour surface a display transfer shows (see
+/// [`ScreenSource`]). The target's row y is the image's row y. `map` holds the image's height,
+/// the first surface row, and the image's last column when the transfer flips (else -1);
+/// `block` is how many surface pixels are averaged along each axis, rounding down as the
+/// console does.
+const SCREEN_FRAGMENT: &str = "\
+uniform sampler2D surface;
+uniform ivec3 map;
+uniform ivec2 block;
+out vec4 color;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    int across = map.x - 1 - p.y;
+    int along = map.z >= 0 ? map.z - p.x : p.x;
+    ivec2 at = ivec2(across * block.x, map.y + along * block.y);
+    vec3 sum = vec3(0.0);
+    for (int dy = 0; dy < block.y; dy++) {
+        for (int dx = 0; dx < block.x; dx++) {
+            sum += texelFetch(surface, at + ivec2(dx, dy), 0).rgb;
+        }
+    }
+    color = vec4(floor(sum * 255.0 / float(block.x * block.y) + 0.01) / 255.0, 1.0);
+}
+";
+
+/// The program that makes upright screens.
+#[derive(Clone, Copy)]
+struct Present {
+    program: glow::Program,
+    vertex_array: glow::VertexArray,
+}
+
+/// An upright screen kept as a texture, with a framebuffer to draw into it and read from it.
+#[derive(Clone, Copy)]
+struct Kept {
+    texture: glow::Texture,
+    fbo: glow::Framebuffer,
+    width: usize,
+    height: usize,
+}
+
+/// What a screen's window shows.
+#[derive(Clone, Copy)]
+enum Shown {
+    /// The screen kept under this key.
+    Kept(u32),
+    /// The image last uploaded for it.
+    Image,
+}
+
 /// The programs and objects that turn depth and stencil into colour.
 #[derive(Clone, Copy)]
 struct Convert {
@@ -220,6 +306,19 @@ pub struct Renderer {
     header: String,
     scale: usize,
     convert: Option<Convert>,
+    present: Option<Present>,
+    /// Upright screens by the key they were kept under.
+    kept: HashMap<u32, Kept>,
+    /// Per screen, the image from memory last shown on its window.
+    images: [Option<Kept>; 2],
+    /// Per screen, what its window shows.
+    shown: [Option<Shown>; 2],
+    /// The context, to reach the windows attached to it.
+    #[cfg(target_os = "android")]
+    egl: Option<Arc<Mutex<egl::Context>>>,
+    /// Where the windows to show the screens on arrive.
+    #[cfg(target_os = "android")]
+    outputs: Option<Outputs>,
     /// Where to write every shader compiled (`KITSUNE_GL_DUMP_SHADERS`).
     dump: Option<std::path::PathBuf>,
     vertex_shader: Option<glow::Shader>,
@@ -297,6 +396,16 @@ impl Renderer {
     /// caller: `portable` restricts a desktop context to what OpenGL ES 3.0 also has. It makes
     /// no difference where the context is OpenGL ES already.
     pub fn headless_with(scale: usize, portable: bool) -> Result<Self, String> {
+        Self::headless_with_outputs(scale, portable, None)
+    }
+
+    /// Like [`Renderer::headless_with`], showing the screens on the windows that arrive through
+    /// `outputs` instead of leaving them to be read back. Windows only exist on Android.
+    pub fn headless_with_outputs(
+        scale: usize,
+        portable: bool,
+        outputs: Option<Outputs>,
+    ) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         {
             let context = cgl::Context::new()?;
@@ -309,6 +418,7 @@ impl Renderer {
             } else {
                 Profile::Desktop
             };
+            let _ = outputs;
             let renderer = Self::new(gl, Box::new(move || context.make_current()), profile, scale);
             // Whichever thread draws first takes the context.
             cgl::Context::release();
@@ -322,19 +432,27 @@ impl Renderer {
             // SAFETY: the context was made current on this thread just above, and the loader
             // returns addresses of the OpenGL ES library's functions (or null).
             let gl = unsafe { glow::Context::from_loader_function_cstr(egl::Context::function) };
-            let renderer = Self::new(
+            let context = Arc::new(Mutex::new(context));
+            let current = context.clone();
+            let mut renderer = Self::new(
                 gl,
-                Box::new(move || context.make_current()),
+                Box::new(move || {
+                    if let Ok(context) = current.lock() {
+                        context.make_current();
+                    }
+                }),
                 Profile::Es3,
                 scale,
             );
+            renderer.egl = Some(context);
+            renderer.outputs = outputs;
             // Whichever thread draws first takes the context.
             egl::Context::release();
             Ok(renderer)
         }
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
         {
-            let _ = (scale, portable);
+            let _ = (scale, portable, outputs);
             Err("a headless OpenGL context is only implemented on macOS and Android".to_string())
         }
     }
@@ -355,6 +473,14 @@ impl Renderer {
             header: profile.header(),
             scale: scale.clamp(1, 8),
             convert: None,
+            present: None,
+            kept: HashMap::new(),
+            images: [None, None],
+            shown: [None, None],
+            #[cfg(target_os = "android")]
+            egl: None,
+            #[cfg(target_os = "android")]
+            outputs: None,
             dump: std::env::var_os("KITSUNE_GL_DUMP_SHADERS").map(Into::into),
             vertex_shader: None,
             vertex_array: None,
@@ -445,6 +571,10 @@ impl Renderer {
         }
         self.vertex_shader = self.compile(glow::VERTEX_SHADER, VERTEX_SHADER, "draw.vert");
         self.convert = self.setup_convert();
+        self.present = self.setup_present();
+        if self.present.is_none() {
+            eprintln!("kitsune-gl: screens are read back instead of being kept upright");
+        }
         if self.convert.is_none() {
             eprintln!("kitsune-gl: depth and stencil cannot be read back or sampled");
         } else if !self.calibrate_depth() {
@@ -466,6 +596,22 @@ impl Renderer {
                 depth,
                 stencil,
                 fbo: gl.create_framebuffer().ok()?,
+                vertex_array: gl.create_vertex_array().ok()?,
+            })
+        }
+    }
+
+    /// Builds the program that makes upright screens.
+    fn setup_present(&self) -> Option<Present> {
+        let cover = self.compile(glow::VERTEX_SHADER, COVER_VERTEX, "cover.vert")?;
+        let program = self.link_with(cover, SCREEN_FRAGMENT, "screen.frag")?;
+        let gl = &self.gl;
+        // SAFETY: the context is current; the program is live and the object is created here.
+        unsafe {
+            gl.use_program(Some(program));
+            gl.uniform_1_i32(gl.get_uniform_location(program, "surface").as_ref(), 0);
+            Some(Present {
+                program,
                 vertex_array: gl.create_vertex_array().ok()?,
             })
         }
@@ -1421,6 +1567,354 @@ impl Renderer {
     }
 }
 
+impl Renderer {
+    /// A colour texture of the given size with a framebuffer on it: `old` if it is that size,
+    /// otherwise a new one in its place.
+    fn kept_target(&self, old: Option<Kept>, width: usize, height: usize) -> Option<Kept> {
+        if let Some(kept) = old.filter(|k| (k.width, k.height) == (width, height)) {
+            return Some(kept);
+        }
+        let texture = self.new_texture(width, height, false)?;
+        let gl = &self.gl;
+        // SAFETY: the context is current; the old objects, when there are any, belong to this
+        // renderer and nothing else names them; the new texture is live and of colour format.
+        unsafe {
+            if let Some(old) = old {
+                gl.delete_framebuffer(old.fbo);
+                gl.delete_texture(old.texture);
+            }
+            let fbo = gl.create_framebuffer().ok()?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(texture),
+                0,
+            );
+            Some(Kept {
+                texture,
+                fbo,
+                width,
+                height,
+            })
+        }
+    }
+
+    fn do_keep_screen(&mut self, key: u32, source: &ScreenSource) -> Option<()> {
+        (self.make_current)();
+        let present = self.present?;
+        let surface = self.color.get(&source.addr)?;
+        let (sx, sy) = source.shrink;
+        if (surface.width, surface.height) != (source.target_width, source.target_height)
+            || sx == 0
+            || sy == 0
+            || source.width * sx > surface.width
+            || source.first_row + source.rows * sy > surface.height
+        {
+            return None;
+        }
+        let texture = surface.texture;
+        let (width, height) = (source.rows * self.scale, source.width * self.scale);
+        let kept = self.kept_target(self.kept.get(&key).copied(), width, height)?;
+        self.kept.insert(key, kept);
+        let gl = &self.gl;
+        // SAFETY: the context is current; the program, the vertex array, the framebuffer and
+        // the textures are live objects of this renderer. The surface sampled is not attached
+        // to the framebuffer drawn into, and the program reads only texels inside it (the
+        // checks above). Draws and copies set the rest of the state themselves.
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(kept.fbo));
+            gl.viewport(0, 0, width as i32, height as i32);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::STENCIL_TEST);
+            gl.disable(glow::BLEND);
+            gl.color_mask(true, true, true, true);
+            gl.bind_vertex_array(Some(present.vertex_array));
+            gl.use_program(Some(present.program));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.bind_sampler(0, None);
+            let last = if source.flip { width as i32 - 1 } else { -1 };
+            gl.uniform_3_i32(
+                gl.get_uniform_location(present.program, "map").as_ref(),
+                height as i32,
+                (source.first_row * self.scale) as i32,
+                last,
+            );
+            gl.uniform_2_i32(
+                gl.get_uniform_location(present.program, "block").as_ref(),
+                sx as i32,
+                sy as i32,
+            );
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        self.check("keeping a screen");
+        Some(())
+    }
+
+    fn do_read_screen(&mut self, key: u32) -> Option<Image> {
+        (self.make_current)();
+        let kept = *self.kept.get(&key)?;
+        let mut rgba = vec![0u8; kept.width * kept.height * 4];
+        // SAFETY: the context is current; the framebuffer is live with a texture of the size
+        // recorded, and `rgba` holds that many RGBA pixels.
+        unsafe {
+            self.gl
+                .bind_framebuffer(glow::READ_FRAMEBUFFER, Some(kept.fbo));
+            self.gl.read_pixels(
+                0,
+                0,
+                kept.width as i32,
+                kept.height as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut rgba)),
+            );
+        }
+        Some(Image {
+            width: kept.width,
+            height: kept.height,
+            rgba,
+        })
+    }
+
+    /// Takes the windows that arrived since the last call; returns which screens got one.
+    fn take_outputs(&mut self) -> [bool; 2] {
+        #[cfg(target_os = "android")]
+        if let (Some(outputs), Some(egl)) = (&self.outputs, &self.egl)
+            && let Ok(mut egl) = egl.lock()
+        {
+            let mut fresh = [false; 2];
+            for (slot, change) in outputs.take().into_iter().enumerate() {
+                if let Some(window) = change {
+                    fresh[slot] = egl.attach(slot, window);
+                }
+            }
+            return fresh;
+        }
+        [false; 2]
+    }
+
+    /// Makes the window of a screen the default framebuffer and returns its size, if the screen
+    /// has a window.
+    fn window(&mut self, slot: usize) -> Option<(i32, i32)> {
+        #[cfg(target_os = "android")]
+        {
+            self.egl.as_ref()?.lock().ok()?.begin(slot)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = slot;
+            None
+        }
+    }
+
+    /// Draws what a screen shows into its window, as large as fits with the screen's
+    /// proportions, and puts it on display. Returns whether there was a window to do it on.
+    fn put(&mut self, slot: usize) -> bool {
+        let source = match self.shown[slot] {
+            Some(Shown::Kept(key)) => self.kept.get(&key).copied(),
+            Some(Shown::Image) => self.images[slot],
+            None => None,
+        };
+        let Some(source) = source else {
+            return false;
+        };
+        let Some((width, height)) = self.window(slot) else {
+            return false;
+        };
+        let (sw, sh) = (source.width as i32, source.height as i32);
+        // The largest rectangle of the image's proportions, centred.
+        let (w, h) = if i64::from(width) * i64::from(sh) <= i64::from(height) * i64::from(sw) {
+            (
+                width,
+                (i64::from(width) * i64::from(sh) / i64::from(sw)) as i32,
+            )
+        } else {
+            (
+                (i64::from(height) * i64::from(sw) / i64::from(sh)) as i32,
+                height,
+            )
+        };
+        let (x, y) = ((width - w) / 2, (height - h) / 2);
+        let gl = &self.gl;
+        // SAFETY: the context is current with the window's surface as its default framebuffer;
+        // the source framebuffer is live and of the size recorded, and the destination
+        // rectangle lies inside the window. The image's first row is its top one, the window's
+        // first row its bottom one: the copy turns it over.
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source.fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.color_mask(true, true, true, true);
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.blit_framebuffer(
+                0,
+                0,
+                sw,
+                sh,
+                x,
+                y + h,
+                x + w,
+                y,
+                glow::COLOR_BUFFER_BIT,
+                glow::LINEAR,
+            );
+        }
+        self.check("showing a screen");
+        #[cfg(target_os = "android")]
+        if let Some(Ok(mut egl)) = self.egl.as_ref().map(|e| e.lock()) {
+            egl.finish(slot);
+        }
+        true
+    }
+
+    /// Shows `what` on a screen's window; windows that have just arrived get what their screen
+    /// showed last.
+    fn show(&mut self, slot: usize, what: Shown) -> bool {
+        self.shown[slot] = Some(what);
+        let fresh = self.take_outputs();
+        if fresh[1 - slot] {
+            self.put(1 - slot);
+        }
+        self.put(slot)
+    }
+
+    fn do_show_image(&mut self, slot: usize, image: &Image) -> bool {
+        (self.make_current)();
+        if image.rgba.len() != image.width * image.height * 4 || image.rgba.is_empty() {
+            return false;
+        }
+        // Nothing to upload for when no window is there to show it on.
+        let fresh = self.take_outputs();
+        if fresh[1 - slot] {
+            self.put(1 - slot);
+        }
+        if self.window(slot).is_none() {
+            return false;
+        }
+        let Some(kept) = self.kept_target(self.images[slot], image.width, image.height) else {
+            return false;
+        };
+        self.images[slot] = Some(kept);
+        // SAFETY: the context is current; the texture is live and `image.rgba` holds exactly
+        // its width * height RGBA pixels (checked above).
+        unsafe {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(kept.texture));
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                image.width as i32,
+                image.height as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&image.rgba)),
+            );
+            self.gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        self.show(slot, Shown::Image)
+    }
+
+    /// Gives windows that arrived since a screen was last shown what their screen showed last.
+    /// For when nothing is being drawn (a paused game) and a window comes back.
+    pub fn refresh(&mut self) {
+        (self.make_current)();
+        let fresh = self.take_outputs();
+        for (slot, fresh) in fresh.into_iter().enumerate() {
+            if fresh {
+                self.put(slot);
+            }
+        }
+    }
+}
+
+/// A renderer that is also reachable from outside the pipeline it draws for, to call
+/// [`Renderer::refresh`] on.
+#[derive(Debug, Clone)]
+pub struct Shared(Arc<Mutex<Renderer>>);
+
+impl Shared {
+    /// Wraps a renderer.
+    pub fn new(renderer: Renderer) -> Self {
+        Self(Arc::new(Mutex::new(renderer)))
+    }
+
+    /// See [`Renderer::refresh`].
+    pub fn refresh(&self) {
+        if let Ok(mut renderer) = self.0.lock() {
+            renderer.refresh();
+        }
+    }
+
+    fn with<T>(&self, otherwise: T, f: impl FnOnce(&mut Renderer) -> T) -> T {
+        match self.0.lock() {
+            Ok(mut renderer) => f(&mut renderer),
+            Err(_) => otherwise,
+        }
+    }
+}
+
+impl Backend for Shared {
+    fn scale(&self) -> usize {
+        self.0.lock().map_or(1, |r| r.scale)
+    }
+
+    fn bind_color(&mut self, addr: u32, width: usize, height: usize, upload: Option<&[[u8; 4]]>) {
+        self.with((), |r| r.bind_color(addr, width, height, upload));
+    }
+
+    fn bind_depth(&mut self, target: Option<(u32, usize, usize)>, upload: Option<&[u32]>) {
+        self.with((), |r| r.bind_depth(target, upload));
+    }
+
+    fn draw(&mut self, draw: &Draw<'_>) {
+        self.with((), |r| r.draw(draw));
+    }
+
+    fn read_color(&mut self) -> Vec<[u8; 4]> {
+        self.with(Vec::new(), |r| r.read_color())
+    }
+
+    fn read_depth(&mut self) -> Vec<u32> {
+        self.with(Vec::new(), |r| r.read_depth())
+    }
+
+    fn read_color_scaled(
+        &mut self,
+        addr: u32,
+        width: usize,
+        height: usize,
+        first_row: usize,
+        rows: usize,
+    ) -> Option<Vec<u8>> {
+        self.with(None, |r| {
+            r.read_color_scaled(addr, width, height, first_row, rows)
+        })
+    }
+
+    fn keep_screen(&mut self, key: u32, source: &ScreenSource) -> bool {
+        self.with(false, |r| r.keep_screen(key, source))
+    }
+
+    fn read_screen(&mut self, key: u32) -> Option<Image> {
+        self.with(None, |r| r.read_screen(key))
+    }
+
+    fn show_screen(&mut self, bottom: bool, key: u32) -> bool {
+        self.with(false, |r| r.show_screen(bottom, key))
+    }
+
+    fn show_image(&mut self, bottom: bool, image: &Image) -> bool {
+        self.with(false, |r| r.show_image(bottom, image))
+    }
+}
+
 impl Backend for Renderer {
     fn scale(&self) -> usize {
         self.scale
@@ -1470,5 +1964,25 @@ impl Backend for Renderer {
         let pixels = self.do_read_color_scaled(addr, width, height, first_row, rows);
         self.spend(T_READ_SCALED, start);
         pixels
+    }
+
+    fn keep_screen(&mut self, key: u32, source: &ScreenSource) -> bool {
+        self.do_keep_screen(key, source).is_some()
+    }
+
+    fn read_screen(&mut self, key: u32) -> Option<Image> {
+        let start = std::time::Instant::now();
+        let image = self.do_read_screen(key);
+        self.spend(T_READ_SCALED, start);
+        image
+    }
+
+    fn show_screen(&mut self, bottom: bool, key: u32) -> bool {
+        (self.make_current)();
+        self.kept.contains_key(&key) && self.show(usize::from(bottom), Shown::Kept(key))
+    }
+
+    fn show_image(&mut self, bottom: bool, image: &Image) -> bool {
+        self.do_show_image(usize::from(bottom), image)
     }
 }

@@ -20,6 +20,47 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (Thor: las pantallas se pintan desde la GPU)
+
+Segunda sesión en la AYN Thor, mismo método (app de depuración, `adb`). Mediciones locales.
+
+- **Qué cambió.**
+  - Una transferencia de pantalla desde una superficie del renderizador ya no trae la imagen a
+    memoria ni la gira en la CPU: la tarjeta gráfica la deja derecha en una textura
+    (`Backend::keep_screen`). En Android cada pantalla del juego es una superficie de la app
+    (`SurfaceView`) y el renderizador la pinta ahí directamente (`show_screen`, EGL con una
+    superficie de ventana por pantalla, sin esperar al refresco). Sin ventana (el Mac, las
+    pruebas) esa textura se lee una vez, ya derecha.
+  - La app recibe una imagen por memoria solo una de cada 30 veces (miniaturas de los estados).
+  - El hilo que lleva el renderizador ya no duerme esperando a los hilos de geometría: mientras
+    haya dibujos sin sombrear los sombrea él mismo.
+- **Comprobado.** En el Mac, tres escenas a 2x (mundo, combate, bolsa) salen idénticas byte a
+  byte a como salían; prueba nueva en `kitsune-gl` (la pantalla guardada es la transferencia
+  de la superficie: giro, volteo, promedio de bloques, a 1x–3x, en los dos perfiles). En la
+  Thor: las dos pantallas se ven, el táctil responde, el menú de pausa se dibuja encima,
+  guardar estado escribe su miniatura, los nombres del combate se leen bien a 2x.
+- **Velocidad en la Thor** (lo que marca la app; misma ranura cargada y leída a los 5, 10 y
+  22 s, que acaba en el combate contra Poochyena; una pasada por versión, y dentro del combate
+  la cifra oscila unos 10 puntos):
+
+  | Versión | 5 s | 10 s | 22 s |
+  |---|---|---|---|
+  | Antes (por memoria) | 32 % | 26 % | 31 % |
+  | Pantallas desde la GPU | 46 % | 34 % | 41 % |
+  | + el hilo principal sombrea | 40 % | 40 % | 51 % |
+
+  **Sigue sin ir a velocidad completa.** El mapa del CartoNav sí (ya no muestra el aviso de
+  velocidad).
+- **Lo que queda, según el perfil del combate** (`simpleperf`, reloj de pared): ~39 % en
+  entregar dibujos al renderizador, casi todo sombreado de vértices (el intérprete de shaders
+  de la consola, aquí o esperando a los hilos auxiliares); ~20 % el intérprete de ARM; ~9 %
+  leer color y profundidad de vuelta a la memoria del juego más ~8 % esperando a la GPU por
+  ello; ~4 % ordenar hilos en espera en el planificador. Fijar los hilos a los núcleos rápidos
+  no cambió la cifra (prueba de una vez con `taskset`).
+- **Pendiente (no probado):** sonido, botones físicos, volver a la app en pausa tras salir de
+  ella (el código repinta la ventana nueva; no se ejercitó), el emulador de Android con este
+  camino, teléfonos de una pantalla.
+
 ## Actualización 2026-12-05 (primera prueba en la AYN Thor)
 
 Probado en una AYN Thor (Android 13, arm64, Qualcomm QCS8550, GPU Adreno) por USB, con la app

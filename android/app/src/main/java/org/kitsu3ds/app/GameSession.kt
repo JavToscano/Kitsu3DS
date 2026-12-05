@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.view.KeyEvent
+import android.view.Surface
 import org.json.JSONObject
 import java.io.File
 import java.nio.ByteBuffer
@@ -58,12 +59,14 @@ data class SessionStatus(
 
 /**
  * A running port: owns the core's session, the bitmaps its screens are copied into and the
- * thread that plays its sound.
+ * thread that plays its sound. With [direct] the graphics card draws the screens straight on
+ * the surfaces given with [attach]; the bitmaps then only get a picture now and then.
  */
-class GameSession private constructor(val port: Port, private val id: Long, scale: Int) {
+class GameSession private constructor(val port: Port, private val id: Long, scale: Int, val direct: Boolean) {
     private val factor = scale.coerceAtLeast(1)
     private val buffers = arrayOf(direct(400 * 240 * 4 * factor * factor), direct(320 * 240 * 4 * factor * factor))
     private val bitmaps = arrayOfNulls<Bitmap>(2)
+    private val owners = arrayOfNulls<Any>(2)
 
     // Buttons held on the touch controls and on a controller, kept apart so that releasing one
     // does not release the other.
@@ -94,6 +97,22 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
         bitmap.copyPixelsFromBuffer(buffer)
         buffer.clear()
         return bitmap
+    }
+
+    /** Gives the core the surface of `owner` to draw a screen on (0 top, 1 bottom). */
+    @Synchronized
+    fun attach(screen: Int, owner: Any, surface: Surface) {
+        if (!alive || !surface.isValid) return
+        owners[screen] = owner
+        Native.sessionSurface(id, screen, surface)
+    }
+
+    /** Takes a screen's surface away from the core, unless another owner has attached since. */
+    @Synchronized
+    fun detach(screen: Int, owner: Any) {
+        if (owners[screen] !== owner) return
+        owners[screen] = null
+        if (alive) Native.sessionSurface(id, screen, null)
     }
 
     fun setTouchPad(bits: Int) { touchPad = bits; push() }
@@ -214,7 +233,7 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
                 )
             )
             if (!answer.optBoolean("ok")) error(answer.optString("error", "no se pudo iniciar el juego"))
-            GameSession(port, answer.getLong("id"), scale)
+            GameSession(port, answer.getLong("id"), scale, answer.optBoolean("direct"))
         }
     }
 }

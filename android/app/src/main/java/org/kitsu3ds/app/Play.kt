@@ -6,6 +6,8 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -99,11 +101,50 @@ class ScreenView(context: Context, private val session: GameSession, private val
     }
 }
 
+/**
+ * One screen of the running game drawn by the graphics card straight on this view's surface
+ * (the core keeps the screen's proportions), with the same touch handling as [ScreenView].
+ */
+@SuppressLint("ViewConstructor")
+class DirectScreenView(context: Context, private val session: GameSession, private val screen: Int) :
+    SurfaceView(context), SurfaceHolder.Callback {
+    init {
+        holder.addCallback(this)
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {}
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        session.attach(screen, this, holder.surface)
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        session.detach(screen, this)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (screen != 1) return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                if (width <= 0 || height <= 0) return true
+                // The largest 4:3 rectangle, centred: where the core draws the touch screen.
+                val scale = minOf(width / 320f, height / 240f)
+                val x = ((event.x - (width - 320 * scale) / 2) / scale).toInt()
+                val y = ((event.y - (height - 240 * scale) / 2) / scale).toInt()
+                session.setTouch(if (x in 0..319 && y in 0..239) x to y else null)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> session.setTouch(null)
+        }
+        return true
+    }
+}
+
 /** A screen of the game in a layout; `screen` is 0 for the top one and 1 for the touch one. */
 @Composable
 fun GameScreen(session: GameSession, screen: Int, modifier: Modifier = Modifier) {
     AndroidView(
-        factory = { ScreenView(it, session, screen) },
+        factory = { if (session.direct) DirectScreenView(it, session, screen) else ScreenView(it, session, screen) },
         modifier = modifier.semantics {
             contentDescription = if (screen == 0) "Pantalla superior del juego" else "Pantalla táctil del juego"
         },

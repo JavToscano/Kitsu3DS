@@ -136,6 +136,8 @@ pub struct Gsp {
     pica: Pica,
     sink: Option<SharedFrames>,
     dirty: bool,
+    /// How many times the screens were shown.
+    presented: u64,
     shared: Option<u32>,
     clients: Vec<Client>,
     /// Whether rendering rights are held (acquired before or after registering a client).
@@ -149,6 +151,9 @@ pub struct Gsp {
 }
 
 const MAX_RECORDED: usize = 200_000;
+/// Out of this many frames, one reaches the sink as an image even though the renderer shows
+/// the screens on displays of its own (about twice a second).
+const SINK_PERIOD: u64 = 30;
 
 impl Gsp {
     /// Service name.
@@ -220,25 +225,48 @@ impl Gsp {
         }))
     }
 
-    /// Reads the newest framebuffer description of a screen from shared memory and decodes it.
+    /// Reads the newest framebuffer description of a screen from shared memory and shows it:
+    /// on the renderer's own display of that screen when it has one, and as an image for the
+    /// sink otherwise. With `image` set the image is made even when the screen is on display.
     fn capture_screen(
-        &self,
+        &mut self,
         ctx: &mut ServiceContext<'_>,
         client: usize,
         bottom: bool,
+        image: bool,
     ) -> Result<Option<Image>> {
         let Some(desc) = self.framebuffer_description(ctx, client, bottom)? else {
             return Ok(None);
         };
         let width = if bottom { BOTTOM_WIDTH } else { TOP_WIDTH };
         // A hardware renderer may hold this screen larger than the console shows it.
+        let shown = self.pica.show_scaled_screen(
+            ctx.mem,
+            desc.left,
+            width,
+            desc.stride,
+            desc.format,
+            bottom,
+        );
+        if shown && !image {
+            return Ok(None);
+        }
         if let Some(image) =
             self.pica
                 .scaled_screen(ctx.mem, desc.left, width, desc.stride, desc.format)
         {
+            if !shown {
+                self.pica.show_image(bottom, &image);
+            }
             return Ok(Some(image));
         }
-        Ok(decode_framebuffer(ctx.mem, desc.left, width, desc.stride, desc.format).ok())
+        let decoded = decode_framebuffer(ctx.mem, desc.left, width, desc.stride, desc.format).ok();
+        if let Some(image) = &decoded
+            && !shown
+        {
+            self.pica.show_image(bottom, image);
+        }
+        Ok(decoded)
     }
 
     /// Executes the memory-side effects of a GX command, logging (not failing on) errors.
@@ -522,8 +550,12 @@ impl HleService for Gsp {
             if self.dirty
                 && let (Some(sink), Some(client)) = (self.sink.clone(), self.rights_holder())
             {
-                let top = self.capture_screen(ctx, client, false)?;
-                let bottom = self.capture_screen(ctx, client, true)?;
+                // A screen the renderer puts on a display itself still reaches the sink now
+                // and then, for whoever wants a picture of it (a saved state's thumbnail).
+                let image = self.presented.is_multiple_of(SINK_PERIOD);
+                self.presented += 1;
+                let top = self.capture_screen(ctx, client, false, image)?;
+                let bottom = self.capture_screen(ctx, client, true, image)?;
                 if let Ok(mut s) = sink.lock() {
                     s.top = top.or(s.top.take());
                     s.bottom = bottom.or(s.bottom.take());

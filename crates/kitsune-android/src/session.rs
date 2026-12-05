@@ -75,6 +75,7 @@ struct Control {
 pub struct Session {
     control: Arc<Mutex<Control>>,
     frames: SharedFrames,
+    outputs: kitsune_gl::Outputs,
     audio: SharedAudio,
     playback: Mutex<(Playback, Vec<f32>)>,
     status: Arc<Mutex<Status>>,
@@ -90,13 +91,15 @@ impl Session {
             ..Control::default()
         }));
         let frames = SharedFrames::default();
+        let outputs = kitsune_gl::Outputs::default();
         let audio = SharedAudio::default();
         let status = Arc::new(Mutex::new(Status::default()));
         let (loaded, wait) = mpsc::channel();
         let thread = {
-            let (control, frames, audio, status) = (
+            let (control, frames, outputs, audio, status) = (
                 control.clone(),
                 frames.clone(),
+                outputs.clone(),
                 audio.clone(),
                 status.clone(),
             );
@@ -107,7 +110,7 @@ impl Session {
                 .spawn(move || {
                     // Everything is built here: the kernel and the OpenGL context stay on the
                     // thread that uses them.
-                    let machine = match Machine::load(&config, &frames, audio) {
+                    let machine = match Machine::load(&config, &frames, outputs, audio) {
                         Ok(machine) => {
                             if let Ok(mut s) = status.lock() {
                                 s.renderer = machine.renderer.clone();
@@ -131,6 +134,7 @@ impl Session {
             Ok(Ok(())) => Ok(Self {
                 control,
                 frames,
+                outputs,
                 audio,
                 playback: Mutex::new((Playback::new(audio_rate), Vec::new())),
                 status,
@@ -139,6 +143,13 @@ impl Session {
             Ok(Err(e)) => Err(e),
             Err(_) => Err("the emulation thread ended while loading the game".to_string()),
         }
+    }
+
+    /// Where the app's windows for the two screens are handed to the renderer. A screen with
+    /// a window is drawn on it by the graphics card; [`Session::copy_frame`] then only gets a
+    /// picture of it about twice a second.
+    pub fn outputs(&self) -> &kitsune_gl::Outputs {
+        &self.outputs
     }
 
     /// Sets the buttons held (bits of [`kitsune_hle::hid::button`]) and the touch on the bottom
@@ -244,10 +255,17 @@ struct Machine {
     input: Arc<Mutex<InputScript>>,
     frame: u64,
     renderer: String,
+    /// The hardware renderer, to give windows that come back while paused their screen.
+    shown: Option<kitsune_gl::Shared>,
 }
 
 impl Machine {
-    fn load(config: &Config, frames: &SharedFrames, audio: SharedAudio) -> Result<Self, String> {
+    fn load(
+        config: &Config,
+        frames: &SharedFrames,
+        outputs: kitsune_gl::Outputs,
+        audio: SharedAudio,
+    ) -> Result<Self, String> {
         let open = || {
             std::fs::File::open(&config.rom)
                 .map_err(|e| format!("cannot open the game data: {e}"))
@@ -270,13 +288,17 @@ impl Machine {
         let mut kernel =
             Kernel::new(KernelConfig::old3ds(process.system_mode).map_err(|e| e.to_string())?);
         let input = Arc::new(Mutex::new(InputScript::default()));
+        let mut shown = None;
         let (backend, renderer) = match config.scale {
             0 => (None, "software".to_string()),
-            scale => match kitsune_gl::Renderer::headless(scale) {
+            scale => match kitsune_gl::Renderer::headless_with_outputs(scale, false, Some(outputs))
+            {
                 Ok(r) => {
                     let name = format!("OpenGL {scale}x · {}", r.description());
+                    let shared = kitsune_gl::Shared::new(r);
+                    shown = Some(shared.clone());
                     (
-                        Some(Box::new(r) as Box<dyn kitsune_gpu::pica::hw::Backend>),
+                        Some(Box::new(shared) as Box<dyn kitsune_gpu::pica::hw::Backend>),
                         name,
                     )
                 }
@@ -309,6 +331,7 @@ impl Machine {
             input,
             frame: 0,
             renderer,
+            shown,
         };
         if let Some(state) = &config.state {
             machine.load_state(state)?;
@@ -382,6 +405,9 @@ impl Machine {
                 s.notice = Some(notice);
             }
             if paused {
+                if let Some(shown) = &self.shown {
+                    shown.refresh();
+                }
                 std::thread::sleep(Duration::from_millis(20));
                 (deadline, counted, since) = (Instant::now(), 0, Instant::now());
                 continue;

@@ -66,6 +66,12 @@ Two workspace rules get in the way of a hardware renderer:
   would smear each one over its neighbours (text one pixel thick turns grey). `kitsune-gpu`
   decides it from the draw's vertices; the backend only sees a sampler that does not filter.
 
+- A screen a display transfer takes from a surface stays on the graphics card: a pass writes
+  it upright into a texture of its own. Where the host gives the renderer a window per screen
+  (Android: `kitsune_gl::Outputs`, EGL window surfaces with a swap interval of zero) the
+  texture is copied to the window; elsewhere it is read back once, already upright. Guest
+  memory still receives the transfer at the console's size.
+
 ## Alternatives
 - Renderer inside `kitsune-gpu` behind a feature: would relax `unsafe_code` for the whole GPU
   crate, including the command interpreter that parses guest data.
@@ -102,3 +108,6 @@ Two workspace rules get in the way of a hardware renderer:
   the read-backs, the wait for the GPU they cause and the rotation of the full-size image in
   the CPU, not the interpreter, taking most of the frame (see `docs/STATUS.md`). The
   `kitsune-gl` tests were not run on the device: Pending.
+- Screens shown straight from the card on the Thor: same sequence 32/26/31 % before, 46/34/41 %
+  after (one run each, see `docs/STATUS.md`); on the Mac three scenes at 2x are byte-identical
+  to the read-back path.

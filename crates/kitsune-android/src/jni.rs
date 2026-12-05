@@ -5,8 +5,9 @@
 //!   [`std::panic::catch_unwind`] and a panic becomes the function's failure value.
 //! - Sessions are named by numbers handed to Kotlin, looked up in a table; no pointer to Rust
 //!   data ever leaves this module.
-//! - `unsafe` appears in three places only: the exported names, taking ownership of a file
-//!   descriptor, and viewing a direct byte buffer as a slice.
+//! - `unsafe` appears in four places only: the exported names, taking ownership of a file
+//!   descriptor, viewing a direct byte buffer as a slice, and asking for the window behind an
+//!   `android.view.Surface`.
 
 use std::collections::HashMap;
 use std::os::fd::FromRawFd;
@@ -116,8 +117,9 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_generatePort<'local>(
 
 /// `sessionStart(rom, sharedFont, saveFile, state: String, scale: Int, audioRate: Int): String`
 ///
-/// Starts running a port. Empty strings mean "none". Returns JSON: `{"ok":true,"id":N}` or
-/// `{"ok":false,"error":...}`.
+/// Starts running a port. Empty strings mean "none". Returns JSON:
+/// `{"ok":true,"id":N,"direct":bool}` or `{"ok":false,"error":...}`. With `direct` the screens
+/// are drawn by the graphics card on the surfaces given with `sessionSurface`.
 // SAFETY: the exported name is the one the Java virtual machine looks up for
 // `org.kitsu3ds.app.Native.sessionStart`; nothing else in the process defines it.
 #[unsafe(no_mangle)]
@@ -143,10 +145,11 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionStart<'local>(
     let result = catch_unwind(|| match Session::start(config, rate) {
         Ok(session) => {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let direct = session.status().renderer.starts_with("OpenGL");
             match sessions().lock() {
                 Ok(mut table) => {
                     table.insert(id, Arc::new(Mutex::new(session)));
-                    format!("{{\"ok\":true,\"id\":{id}}}")
+                    format!("{{\"ok\":true,\"id\":{id},\"direct\":{direct}}}")
                 }
                 Err(_) => failure("the session table is unusable"),
             }
@@ -179,6 +182,44 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionInput<'local>(
             session.set_input(pad as u32, touch);
         }
     });
+}
+
+/// `sessionSurface(id: Long, screen: Int, surface: Surface?)`
+///
+/// Gives the session the surface to draw a screen on (0 top, 1 bottom), or with null takes it
+/// away. The session keeps its own reference to the surface's window, so the app may destroy
+/// the surface at any time: drawing on it then fails and stops.
+// SAFETY: the exported name is the one the Java virtual machine looks up for
+// `org.kitsu3ds.app.Native.sessionSurface`; nothing else in the process defines it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionSurface<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    id: jlong,
+    screen: jint,
+    surface: JObject<'local>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let window = if surface.is_null() {
+            None
+        } else {
+            // SAFETY: `env` is this thread's JNI environment and `surface` a live local
+            // reference, both handed to this function by the virtual machine for the duration
+            // of the call; Kotlin declares the parameter as `android.view.Surface`.
+            let window = unsafe {
+                kitsune_gl::Window::from_surface(env.get_raw().cast(), surface.as_raw().cast())
+            };
+            if window.is_none() {
+                return;
+            }
+            window
+        };
+        if let Some(session) = session(id)
+            && let Ok(session) = session.lock()
+        {
+            session.outputs().set(screen != 0, window);
+        }
+    }));
 }
 
 /// `sessionFrame(id: Long, screen: Int, pixels: ByteBuffer): Int`

@@ -21,7 +21,7 @@ use crate::{PixelFormat, format};
 use kitsune_memory::AddressSpace;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 /// Floats per vertex handed to a backend: clip-space position (4), colour (4), texture
 /// coordinate 0 with its `w` (3), texture coordinates 1 and 2 (4), normal quaternion (4) and view
@@ -201,6 +201,60 @@ pub trait Backend: Send {
         first_row: usize,
         rows: usize,
     ) -> Option<Vec<u8>>;
+
+    /// Keeps, under `key`, the upright screen a display transfer makes of a colour surface (see
+    /// [`ScreenSource`]), without bringing it to memory. Returns whether it did; a backend that
+    /// cannot leaves the work to [`Backend::read_color_scaled`].
+    fn keep_screen(&mut self, key: u32, source: &ScreenSource) -> bool {
+        let _ = (key, source);
+        false
+    }
+
+    /// The screen kept under `key`, read back.
+    fn read_screen(&mut self, key: u32) -> Option<Image> {
+        let _ = key;
+        None
+    }
+
+    /// Shows the screen kept under `key` on the display of the upper or the `bottom` screen,
+    /// if the backend has one to show it on. Returns whether it is on display.
+    fn show_screen(&mut self, bottom: bool, key: u32) -> bool {
+        let _ = (bottom, key);
+        false
+    }
+
+    /// Shows an image that comes from memory, as [`Backend::show_screen`] does a kept one.
+    fn show_image(&mut self, bottom: bool, image: &Image) -> bool {
+        let _ = (bottom, image);
+        false
+    }
+}
+
+/// The part of a colour surface a display transfer shows, and how it becomes an upright screen.
+///
+/// Framebuffer memory is column-major with the bottom pixel of each column first, so each row
+/// the transfer writes is one screen column. The upright image is `rows * scale` pixels wide
+/// and `width * scale` high; its pixel (x, y) is the average of a block of `shrink` surface
+/// pixels: the block `width * scale - 1 - y` along the surface's rows, and along its columns
+/// the block `x`, counted from the end when `flip` is set, starting at target row `first_row`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenSource {
+    /// Address and size of the target the surface stands for.
+    pub addr: u32,
+    /// The target's width in pixels.
+    pub target_width: usize,
+    /// The target's height in pixels.
+    pub target_height: usize,
+    /// First target row the transfer reads.
+    pub first_row: usize,
+    /// Pixels per row the transfer writes, at the console's size.
+    pub width: usize,
+    /// Rows the transfer writes, at the console's size.
+    pub rows: usize,
+    /// Surface pixels averaged into one along a row and along a column (1 or 2 each).
+    pub shrink: (usize, usize),
+    /// Whether the transfer takes its rows from the last to the first.
+    pub flip: bool,
 }
 
 /// What is known about a surface the backend holds: its size, how many bytes a pixel takes in
@@ -212,8 +266,10 @@ struct ScaledScreen {
     /// Hash of the framebuffer bytes the display transfer wrote (`len` of them).
     hash: u64,
     len: usize,
-    /// The screen, upright.
-    image: Image,
+    /// The screen, upright; `None` when the backend keeps it under the framebuffer's address.
+    image: Option<Image>,
+    /// The image's size.
+    size: (usize, usize),
 }
 
 /// Where a queued draw takes each texture unit from, decided when the draw was issued.
@@ -244,16 +300,20 @@ struct Pending {
 
 type Task = Box<dyn FnOnce() + Send>;
 
+/// The tasks waiting for a thread, and what wakes the workers when one arrives. `None` once
+/// the owner is gone and the workers should end.
+type TaskQueue = (Mutex<Option<VecDeque<Task>>>, Condvar);
+
 /// Threads that shade vertices and assemble triangles while the command list goes on. The
-/// backend still receives the draws in order, from the thread that owns [`Pica`].
+/// backend still receives the draws in order, from the thread that owns [`Pica`]; when that
+/// thread has to wait for a draw it takes tasks itself (see [`Workers::help`]).
 struct Workers {
-    tasks: mpsc::Sender<Task>,
+    queue: Arc<TaskQueue>,
 }
 
 impl Workers {
     fn spawn() -> Self {
-        let (tasks, queue) = mpsc::channel::<Task>();
-        let queue = Arc::new(Mutex::new(queue));
+        let queue: Arc<TaskQueue> = Arc::new((Mutex::new(Some(VecDeque::new())), Condvar::new()));
         let count = std::thread::available_parallelism()
             .map_or(2, |n| n.get().saturating_sub(1))
             .clamp(1, 6);
@@ -262,17 +322,66 @@ impl Workers {
             let _ = std::thread::Builder::new()
                 .name(format!("hw-geometry-{i}"))
                 .spawn(move || {
+                    let (tasks, arrived) = &*queue;
                     loop {
                         // The lock is held only to take a task, not while running it.
-                        let task = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                        match task {
-                            Ok(task) => task(),
-                            Err(_) => break,
-                        }
+                        let task = {
+                            let mut tasks = tasks.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                match tasks.as_mut() {
+                                    None => return,
+                                    Some(list) => {
+                                        if let Some(task) = list.pop_front() {
+                                            break task;
+                                        }
+                                    }
+                                }
+                                tasks = arrived.wait(tasks).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        task();
                     }
                 });
         }
-        Self { tasks }
+        Self { queue }
+    }
+
+    /// Queues a task for whichever thread is free first.
+    fn send(&self, task: Task) {
+        let (tasks, arrived) = &*self.queue;
+        if let Some(list) = tasks.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            list.push_back(task);
+        }
+        arrived.notify_one();
+    }
+
+    /// Runs the oldest waiting task on the calling thread. Returns whether there was one.
+    ///
+    /// The thread that owns the pipeline calls this instead of sleeping until a worker is done:
+    /// waking a sleeping thread is slow next to the work of a small draw, and on phones the
+    /// workers tend to be given the slow cores.
+    fn help(&self) -> bool {
+        let task = self
+            .queue
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(VecDeque::pop_front);
+        match task {
+            Some(task) => {
+                task();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        *self.queue.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.queue.1.notify_all();
     }
 }
 
@@ -488,11 +597,10 @@ impl Pica {
                 uniforms,
             });
         });
-        let workers = self.hw.workers.get_or_insert_with(Workers::spawn);
-        if let Err(mpsc::SendError(task)) = workers.tasks.send(task) {
-            // No worker is left to take it: do the work here.
-            task();
-        }
+        self.hw
+            .workers
+            .get_or_insert_with(Workers::spawn)
+            .send(task);
         self.hw.pending.push_back(Pending { result, sources });
         // Hand over what is ready, and do not let the queue grow without bound.
         let wait = self.hw.pending.len() > 512;
@@ -503,13 +611,18 @@ impl Pica {
     /// otherwise those whose vertices are ready.
     pub(super) fn hw_drain(&mut self, wait: bool) {
         while let Some(front) = self.hw.pending.front() {
-            let shaded = if wait {
-                front.result.recv().ok()
-            } else {
-                match front.result.try_recv() {
-                    Ok(shaded) => Some(shaded),
-                    Err(mpsc::TryRecvError::Empty) => return,
-                    Err(mpsc::TryRecvError::Disconnected) => None,
+            let shaded = match front.result.try_recv() {
+                Ok(shaded) => Some(shaded),
+                Err(mpsc::TryRecvError::Disconnected) => None,
+                Err(mpsc::TryRecvError::Empty) if !wait => return,
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Not shaded yet. Shade whatever still waits for a thread (this draw or a
+                    // later one) here; only when every task is taken, sleep until this draw's
+                    // worker is done.
+                    if self.hw.workers.as_ref().is_some_and(Workers::help) {
+                        continue;
+                    }
+                    front.result.recv().ok()
                 }
             };
             let Some(pending) = self.hw.pending.pop_front() else {
@@ -677,11 +790,33 @@ impl Pica {
         let Ok(written) = mem.read_bytes(t.dst, len) else {
             return;
         };
+        let (big_w, big_h) = (out_w * scale, out_h * scale);
+        let source = ScreenSource {
+            addr: base,
+            target_width: width,
+            target_height: height,
+            first_row,
+            width: out_w,
+            rows: out_h,
+            shrink: (sx, sy),
+            flip: f & 1 != 0,
+        };
+        if backend.keep_screen(t.dst, &source) {
+            self.hw.screens.insert(
+                t.dst,
+                ScaledScreen {
+                    hash: hash_bytes(&written),
+                    len,
+                    image: None,
+                    size: (big_h, big_w),
+                },
+            );
+            return;
+        }
         let Some(src) = backend.read_color_scaled(base, width, height, first_row, out_h * sy)
         else {
             return;
         };
-        let (big_w, big_h) = (out_w * scale, out_h * scale);
         let src_w = width * scale;
         let image = if sx == 1 && sy == 1 {
             upright(&src, src_w, big_w, big_h, f & 1 != 0)
@@ -709,34 +844,86 @@ impl Pica {
             ScaledScreen {
                 hash: hash_bytes(&written),
                 len,
-                image,
+                size: (image.width, image.height),
+                image: Some(image),
             },
         );
     }
 
-    /// The screen whose framebuffer is at `address` (`width` by 240 pixels at the console's
-    /// size), larger than the console shows it, when a display transfer took it from a backend
-    /// surface and the framebuffer still holds what that transfer wrote.
-    pub fn scaled_screen(
+    /// Whether the screen whose framebuffer is at `address` is held larger than the console
+    /// shows it and the framebuffer still holds what the transfer that made it wrote.
+    fn holds_screen(
         &self,
         mem: &AddressSpace,
         address: u32,
         width: usize,
         stride: u32,
         format: PixelFormat,
-    ) -> Option<Image> {
-        let scale = self.backend.as_ref()?.scale();
-        let screen = self.hw.screens.get(&address)?;
+    ) -> bool {
+        let (Some(backend), Some(screen)) = (self.backend.as_ref(), self.hw.screens.get(&address))
+        else {
+            return false;
+        };
+        let scale = backend.scale();
         let bpp = format.bytes();
-        if stride as usize != SCREEN_HEIGHT * bpp
-            || screen.len != width * SCREEN_HEIGHT * bpp
-            || screen.image.width != width * scale
-            || screen.image.height != SCREEN_HEIGHT * scale
-        {
+        stride as usize == SCREEN_HEIGHT * bpp
+            && screen.len == width * SCREEN_HEIGHT * bpp
+            && screen.size == (width * scale, SCREEN_HEIGHT * scale)
+            && mem
+                .read_bytes(address, screen.len)
+                .is_ok_and(|bytes| hash_bytes(&bytes) == screen.hash)
+    }
+
+    /// The screen whose framebuffer is at `address` (`width` by 240 pixels at the console's
+    /// size), larger than the console shows it, when a display transfer took it from a backend
+    /// surface and the framebuffer still holds what that transfer wrote.
+    pub fn scaled_screen(
+        &mut self,
+        mem: &AddressSpace,
+        address: u32,
+        width: usize,
+        stride: u32,
+        format: PixelFormat,
+    ) -> Option<Image> {
+        if !self.holds_screen(mem, address, width, stride, format) {
             return None;
         }
-        let bytes = mem.read_bytes(address, screen.len).ok()?;
-        (hash_bytes(&bytes) == screen.hash).then(|| screen.image.clone())
+        match &self.hw.screens.get(&address)?.image {
+            Some(image) => Some(image.clone()),
+            None => self.backend.as_mut()?.read_screen(address),
+        }
+    }
+
+    /// Puts that same screen (see [`Pica::scaled_screen`]) on the backend's display of the
+    /// upper or the `bottom` screen, without bringing it to memory. Returns whether it is on
+    /// display.
+    pub fn show_scaled_screen(
+        &mut self,
+        mem: &AddressSpace,
+        address: u32,
+        width: usize,
+        stride: u32,
+        format: PixelFormat,
+        bottom: bool,
+    ) -> bool {
+        if !self.holds_screen(mem, address, width, stride, format) {
+            return false;
+        }
+        let (Some(backend), Some(screen)) = (self.backend.as_mut(), self.hw.screens.get(&address))
+        else {
+            return false;
+        };
+        match &screen.image {
+            Some(image) => backend.show_image(bottom, image),
+            None => backend.show_screen(bottom, address),
+        }
+    }
+
+    /// Puts an image decoded from memory on the backend's display of a screen, if it has one.
+    pub fn show_image(&mut self, bottom: bool, image: &Image) -> bool {
+        self.backend
+            .as_mut()
+            .is_some_and(|backend| backend.show_image(bottom, image))
     }
 }
 
@@ -1278,8 +1465,9 @@ mod tests {
         crate::transfer::display_transfer(&mut mem, transfer).unwrap();
         pica.transfer_scaled(&mem, &transfer);
         let screen = pica.hw.screens.get(&0x1F00_0800).expect("kept");
-        assert_eq!((screen.image.width, screen.image.height), (16, 16));
-        assert_eq!(screen.image.rgba[..4], [10, 20, 30, 255]);
+        let image = screen.image.as_ref().expect("read back by this backend");
+        assert_eq!((image.width, image.height), (16, 16));
+        assert_eq!(image.rgba[..4], [10, 20, 30, 255]);
         // A transfer from memory the backend has no surface for forgets it.
         let other = DisplayTransfer {
             src: 0x1F00_0400,

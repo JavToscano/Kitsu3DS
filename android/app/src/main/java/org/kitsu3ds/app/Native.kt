@@ -29,6 +29,8 @@ object Native {
 
     external fun sessionInput(id: Long, pad: Int, touchX: Int, touchY: Int)
 
+    external fun sessionSurface(id: Long, screen: Int, surface: android.view.Surface?)
+
     external fun sessionFrame(id: Long, screen: Int, pixels: ByteBuffer): Int
 
     external fun sessionAudio(id: Long, samples: ShortArray, count: Int): Boolean

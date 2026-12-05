@@ -23,8 +23,8 @@ device. That compiler does not exist; today the game's code runs in the interpre
 - A new crate, `kitsune-android`, is what the app calls. It is the second crate that overrides
   the workspace lint (after `kitsune-gl`, ADR-014): `unsafe_code = "allow"`, with
   `unsafe_op_in_unsafe_fn` and Clippy's `undocumented_unsafe_blocks` denied. The `unsafe` is
-  confined to `src/jni.rs` (the exported functions and the direct byte buffers the app hands
-  over for frames and sound); the rest of the crate is safe Rust and builds and is tested on
+  confined to `src/jni.rs` (the exported functions, the direct byte buffers the app hands
+  over for frames and sound, and asking for the window behind a surface); the rest of the crate is safe Rust and builds and is tested on
   the host.
 - Every exported function runs inside `catch_unwind`: a panic becomes an error value (or a
   stopped session with a message), never an unwind into the virtual machine.
@@ -38,7 +38,10 @@ device. That compiler does not exist; today the game's code runs in the interpre
 - A game runs in a **session**: one thread owns the kernel, the interpreter and the renderer
   (OpenGL ES through `kitsune-gl`, or the software rasteriser); the app sends input and
   commands (pause, speed, save and load state) and copies out finished frames and sound.
-  Frames go through memory (RGBA into a bitmap the app draws); see Consequences.
+  With OpenGL ES each screen of the game is a `SurfaceView` whose surface the app hands to
+  the session (`sessionSurface`); the renderer draws the finished screens on them. Frames go
+  through memory (RGBA into a bitmap the app draws) only in software, and now and then for
+  the pictures of saved states.
 - The app (`android/`, package `org.kitsu3ds.app`) is one activity drawn with Compose
   (foundation only, no Material). On a device with a second display it opens a second window
   on it (`android.app.Presentation`) and splits itself: upper screen and lower, touch screen.
@@ -63,8 +66,9 @@ device. That compiler does not exist; today the game's code runs in the interpre
 ## Consequences
 - A second crate needs review for memory safety; its unsafe surface is one file.
 - A port takes as much storage as the dump's used part (about 1.8 GB for the test game).
-- Frames are read back from the graphics card and copied twice (core to app, app to screen).
-  Fine on the emulator; on a device it may cost frames, and it is the first thing to change.
+- Frames were first read back from the graphics card and copied twice (core to app, app to
+  screen); on the Thor that cost about a third of the speed, and it was replaced by drawing on
+  the app's surfaces.
 - The analog stick is sent as the directional pad: the HID service does not model the circle
   pad yet.
 
