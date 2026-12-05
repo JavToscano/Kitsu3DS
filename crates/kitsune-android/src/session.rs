@@ -255,8 +255,6 @@ struct Machine {
     input: Arc<Mutex<InputScript>>,
     frame: u64,
     renderer: String,
-    /// The hardware renderer, to give windows that come back while paused their screen.
-    shown: Option<kitsune_gl::Shared>,
 }
 
 impl Machine {
@@ -288,7 +286,6 @@ impl Machine {
         let mut kernel =
             Kernel::new(KernelConfig::old3ds(process.system_mode).map_err(|e| e.to_string())?);
         let input = Arc::new(Mutex::new(InputScript::default()));
-        let mut shown = None;
         let (backend, renderer) = match config.scale {
             0 => (None, "software".to_string()),
             scale => match kitsune_gl::Renderer::headless_with_outputs(scale, false, Some(outputs))
@@ -296,7 +293,6 @@ impl Machine {
                 Ok(r) => {
                     let name = format!("OpenGL {scale}x · {}", r.description());
                     let shared = kitsune_gl::Shared::new(r);
-                    shown = Some(shared.clone());
                     (
                         Some(Box::new(shared) as Box<dyn kitsune_gpu::pica::hw::Backend>),
                         name,
@@ -331,7 +327,6 @@ impl Machine {
             input,
             frame: 0,
             renderer,
-            shown,
         };
         if let Some(state) = &config.state {
             machine.load_state(state)?;
@@ -367,6 +362,8 @@ impl Machine {
         let frame_time = Duration::from_secs_f64(TICKS_PER_FRAME as f64 / TICKS_PER_SECOND);
         let mut deadline = Instant::now();
         let (mut counted, mut since) = (0u32, Instant::now());
+        // `KITSUNE_SPEED_LOG`: the measured speed goes to standard error every two seconds.
+        let speed_log = std::env::var_os("KITSUNE_SPEED_LOG").is_some();
         loop {
             let (pad, touch, paused, speed, save, load) = {
                 let Ok(mut c) = control.lock() else {
@@ -405,9 +402,6 @@ impl Machine {
                 s.notice = Some(notice);
             }
             if paused {
-                if let Some(shown) = &self.shown {
-                    shown.refresh();
-                }
                 std::thread::sleep(Duration::from_millis(20));
                 (deadline, counted, since) = (Instant::now(), 0, Instant::now());
                 continue;
@@ -438,12 +432,19 @@ impl Machine {
                     s.speed = (f64::from(counted) * frame_time.as_secs_f64()
                         / elapsed.as_secs_f64()) as f32;
                     s.frame = self.frame;
+                    if speed_log {
+                        eprintln!("kitsune speed {:.3} at frame {}", s.speed, self.frame);
+                    }
                 }
                 (counted, since) = (0, Instant::now());
             }
 
             // Keep the console's pace; after falling far behind, do not try to catch up.
             deadline += frame_time / speed;
+            if deadline > Instant::now() {
+                // Time to spare: what the renderer still has queued goes out before the wait.
+                self.kernel.idle();
+            }
             let now = Instant::now();
             if deadline > now {
                 std::thread::sleep(deadline - now);

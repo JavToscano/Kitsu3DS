@@ -39,7 +39,8 @@ device. That compiler does not exist; today the game's code runs in the interpre
   (OpenGL ES through `kitsune-gl`, or the software rasteriser); the app sends input and
   commands (pause, speed, save and load state) and copies out finished frames and sound.
   With OpenGL ES each screen of the game is a `SurfaceView` whose surface the app hands to
-  the session (`sessionSurface`); the renderer draws the finished screens on them. Frames go
+  the session (`sessionSurface`); the renderer's presenting thread draws the finished
+  screens on them. Frames go
   through memory (RGBA into a bitmap the app draws) only in software, and now and then for
   the pictures of saved states.
 - The app (`android/`, package `org.kitsu3ds.app`) is one activity drawn with Compose

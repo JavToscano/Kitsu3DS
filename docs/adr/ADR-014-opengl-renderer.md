@@ -73,9 +73,18 @@ Two workspace rules get in the way of a hardware renderer:
 
 - A screen a display transfer takes from a surface stays on the graphics card: a pass writes
   it upright into a texture of its own. Where the host gives the renderer a window per screen
-  (Android: `kitsune_gl::Outputs`, EGL window surfaces with a swap interval of zero) the
-  texture is copied to the window; elsewhere it is read back once, already upright. Guest
-  memory still receives the transfer at the console's size.
+  (Android: `kitsune_gl::Outputs`) the texture is copied to the window; elsewhere it is read
+  back once, already upright.
+- Such a transfer does not run in memory at once. The backend also keeps the source surface
+  as it was, at the console's size; when something needs the transfer's output in memory, the
+  software transfer runs on those pixels. Binding surfaces, keeping a screen and showing it
+  are entries in the same queue as the draws, so the emulation thread does not wait for
+  vertex shading at any of them.
+- Windows belong to a thread of their own (`kitsune-gl/src/presenter.rs`), with a second EGL
+  context in the renderer's share group. Handing a frame to a window can block (the AYN
+  Thor's system sleeps in `queueBuffer` to pace applications), and that must not stop
+  emulation. The renderer alternates between two textures per screen and passes a sync
+  object with each, so the other thread copies a finished image.
 
 ## Alternatives
 - Renderer inside `kitsune-gpu` behind a feature: would relax `unsafe_code` for the whole GPU
@@ -121,3 +130,6 @@ Two workspace rules get in the way of a hardware renderer:
 - Binding a surface queued behind the draws instead of waiting for them: same 14 scenes
   unchanged on the Mac; on the Thor the battle went from about 80 % to 91-96 %, at times
   full speed (see `docs/STATUS.md`).
+- Display transfers left for later and windows on their own thread: same 14 scenes unchanged
+  on the Mac; on the Thor full speed (1.00) in the overworld and battle scenes measured, and
+  1.22-1.47 with fast forward asking for 2x (see `docs/STATUS.md`).

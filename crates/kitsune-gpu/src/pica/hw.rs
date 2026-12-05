@@ -230,6 +230,33 @@ pub trait Backend: Send {
         let _ = (bottom, image);
         false
     }
+
+    /// Whether the upper or the `bottom` screen has a display for [`Backend::show_screen`].
+    fn has_display(&mut self, bottom: bool) -> bool {
+        let _ = bottom;
+        false
+    }
+
+    /// Keeps, under `key`, what [`Backend::read_color`] would return now for the colour surface
+    /// at `addr` (`width` by `height` pixels at the console's size), for
+    /// [`Backend::read_snapshot`] to return later whatever is drawn in between. Returns
+    /// whether it did.
+    fn snapshot_color(&mut self, key: u32, addr: u32, width: usize, height: usize) -> bool {
+        let _ = (key, addr, width, height);
+        false
+    }
+
+    /// The pixels kept under `key` by [`Backend::snapshot_color`], or none.
+    fn read_snapshot(&mut self, key: u32) -> Vec<[u8; 4]> {
+        let _ = key;
+        Vec::new()
+    }
+
+    /// Whether [`Backend::keep_screen`] and [`Backend::snapshot_color`] work, so that a display
+    /// transfer can be left for later.
+    fn defers_transfers(&self) -> bool {
+        false
+    }
 }
 
 /// The part of a colour surface a display transfer shows, and how it becomes an upright screen.
@@ -313,6 +340,36 @@ enum Pending {
         target: Option<(u32, usize, usize)>,
         upload: Option<Vec<u32>>,
     },
+    /// A display transfer left for later: the backend keeps the screen it makes under `key`
+    /// and, as a snapshot, the source surface (address, width, height) as it is now.
+    Keep {
+        key: u32,
+        source: ScreenSource,
+        surface: (u32, usize, usize),
+    },
+    /// The screen kept under `key` goes on the display of the upper or the `bottom` screen.
+    Show { bottom: bool, key: u32 },
+}
+
+/// A display transfer whose output memory has not received yet: the backend holds a snapshot
+/// of its source under the destination's address.
+struct LateScreen {
+    transfer: DisplayTransfer,
+    /// Bytes the transfer writes.
+    len: usize,
+    /// The source surface as it was.
+    source: Target,
+}
+
+/// What a display transfer of the usual shape does, in the backend's terms.
+struct Shape {
+    source: ScreenSource,
+    /// The colour target the transfer reads.
+    target: Target,
+    /// Bytes the transfer writes.
+    len: usize,
+    /// Output size after the downscale, at the console's size.
+    out: (usize, usize),
 }
 
 type Task = Box<dyn FnOnce() + Send>;
@@ -445,6 +502,8 @@ pub(super) struct Tracking {
     /// Surfaces drawn to whose contents memory has not received yet.
     pub(super) late_color: HashMap<u32, Target>,
     pub(super) late_depth: HashMap<u32, DepthTarget>,
+    /// Display transfers memory has not received, by the physical address they write to.
+    late_screens: HashMap<u32, LateScreen>,
     programs: HashMap<String, Arc<Program>>,
     screens: HashMap<u32, ScaledScreen>,
     workers: Option<Workers>,
@@ -461,6 +520,7 @@ impl Tracking {
         self.pending.clear();
         self.late_color.clear();
         self.late_depth.clear();
+        self.late_screens.clear();
         self.color_dirty = false;
         self.depth_dirty = false;
         self.depth_bound = false;
@@ -620,6 +680,11 @@ impl Pica {
                 .late_depth
                 .values()
                 .any(|d| over(d.addr, d.len()) && depth != Some(d))
+            || self
+                .hw
+                .late_screens
+                .iter()
+                .any(|(&addr, screen)| over(addr, screen.len))
     }
 
     /// Reads the surfaces memory is behind (those overlapping `range`, a physical address and
@@ -645,7 +710,14 @@ impl Pica {
             .filter(|d| hit(d.addr, d.len()))
             .cloned()
             .collect();
-        if colors.is_empty() && depths.is_empty() {
+        let screens: Vec<u32> = self
+            .hw
+            .late_screens
+            .iter()
+            .filter(|&(&addr, screen)| hit(addr, screen.len))
+            .map(|(&addr, _)| addr)
+            .collect();
+        if colors.is_empty() && depths.is_empty() && screens.is_empty() {
             return Ok(());
         }
         self.hw_drain(true);
@@ -683,6 +755,35 @@ impl Pica {
             if let Some(base) = phys_to_virt(d.addr) {
                 mem.kernel_write(base, &out)?;
                 self.hw_wrote_depth(d.addr, d.width, d.height, &out);
+            }
+        }
+        for addr in screens {
+            let Some(screen) = self.hw.late_screens.remove(&addr) else {
+                continue;
+            };
+            let Some(backend) = self.backend.as_mut() else {
+                continue;
+            };
+            let t = screen.transfer;
+            let pixels = super::timed(7, || backend.read_snapshot(t.dst));
+            let Some(base) = phys_to_virt(screen.source.addr) else {
+                continue;
+            };
+            if pixels.len() != screen.source.width * screen.source.height {
+                continue;
+            }
+            // The transfer runs as it would have then: from the bytes its source would have
+            // had in memory, which go there for as long as it takes and no longer.
+            let then = super::tile_color(&screen.source, &pixels);
+            let now = mem.read_bytes(base, then.len())?;
+            mem.kernel_write(base, &then)?;
+            let done = crate::transfer::display_transfer(mem, t);
+            mem.kernel_write(base, &now)?;
+            done?;
+            if let Some(kept) = self.hw.screens.get_mut(&t.dst)
+                && let Ok(written) = mem.read_bytes(t.dst, screen.len)
+            {
+                kept.hash = hash_bytes(&written);
             }
         }
         Ok(())
@@ -728,6 +829,18 @@ impl Pica {
         for addr in whole_depth {
             self.hw.late_depth.remove(&addr);
             self.hw.depth.remove(&addr);
+        }
+        let whole_screens: Vec<u32> = self
+            .hw
+            .late_screens
+            .iter()
+            .filter(|&(&addr, screen)| covered(addr, screen.len))
+            .map(|(&addr, _)| addr)
+            .collect();
+        for addr in whole_screens {
+            if let Some(screen) = self.hw.late_screens.remove(&addr) {
+                self.hw.screens.remove(&screen.transfer.dst);
+            }
         }
         for range in fills {
             self.hw_settle(mem, Some(range))?;
@@ -896,6 +1009,21 @@ impl Pica {
                         backend.bind_depth(target, upload.as_deref());
                     }
                 }
+                Some(Pending::Keep {
+                    key,
+                    source,
+                    surface: (addr, width, height),
+                }) => {
+                    if let Some(backend) = self.backend.as_mut() {
+                        backend.keep_screen(key, &source);
+                        backend.snapshot_color(key, addr, width, height);
+                    }
+                }
+                Some(Pending::Show { bottom, key }) => {
+                    if let Some(backend) = self.backend.as_mut() {
+                        backend.show_screen(bottom, key);
+                    }
+                }
                 None => return,
             }
         }
@@ -994,15 +1122,9 @@ impl Pica {
         }
     }
 
-    /// After a display transfer has run in memory: if its source is a backend surface that is in
-    /// step with memory, keeps the surface's full-size image for the screen the transfer wrote.
-    pub fn transfer_scaled(&mut self, mem: &AddressSpace, t: &DisplayTransfer) {
-        self.hw_drain(true);
-        let Some(backend) = self.backend.as_mut() else {
-            return;
-        };
-        self.hw.screens.remove(&t.dst);
-        let scale = backend.scale();
+    /// What the display transfer `t` does in the backend's terms, when it has the usual shape
+    /// and its source is a backend surface that is in step with memory.
+    fn transfer_shape(&self, mem: &AddressSpace, t: &DisplayTransfer) -> Option<Shape> {
         let f = t.flags;
         let (in_w, in_h) = ((t.in_dim & 0xFFFF) as usize, (t.in_dim >> 16) as usize);
         let (out_w, out_h) = ((t.out_dim & 0xFFFF) as usize, (t.out_dim >> 16) as usize);
@@ -1010,65 +1132,168 @@ impl Pica {
             0 => (1, 1),
             1 => (2, 1),
             2 => (2, 2),
-            _ => return,
+            _ => return None,
         };
         let (out_w, out_h) = (out_w / sx, out_h / sy);
-        let (Some(in_fmt), Some(out_fmt)) = (
-            format::PixelFormat::from_id((f >> 8) & 7),
-            format::PixelFormat::from_id((f >> 12) & 7),
-        ) else {
-            return;
-        };
+        let in_fmt = format::PixelFormat::from_id((f >> 8) & 7)?;
+        let out_fmt = format::PixelFormat::from_id((f >> 12) & 7)?;
         // Only the usual shape: a tiled source read from its first row into a linear screen.
         if f & ((1 << 1) | (1 << 5) | (1 << 16)) != 0 || out_w == 0 || out_h == 0 {
-            return;
+            return None;
         }
-        let Some(phys) = virt_to_phys(t.src) else {
-            return;
-        };
+        let phys = virt_to_phys(t.src)?;
         // The source may start some rows into a target (a screen drawn at the end of a taller
         // buffer), whole tiles down.
-        let Some((base, (width, height, bpp, hash))) = self
+        let (base, (width, height, bpp, hash)) = self
             .hw
             .color
             .iter()
             .map(|(&addr, &known)| (addr, known))
-            .find(|&(addr, (w, h, bpp, _))| phys >= addr && ((phys - addr) as usize) < w * h * bpp)
-        else {
-            return;
-        };
+            .find(|&(addr, (w, h, bpp, _))| {
+                phys >= addr && ((phys - addr) as usize) < w * h * bpp
+            })?;
         let offset = (phys - base) as usize;
         let first_row = offset / (width * bpp);
         if !offset.is_multiple_of(width * bpp * 8) || width != in_w || bpp != in_fmt.bytes() {
-            return;
+            return None;
         }
         if out_w * sx > in_w || out_h * sy > in_h || first_row + out_h * sy > height {
-            return;
+            return None;
         }
-        let Some(virt) = super::phys_to_virt(base) else {
-            return;
-        };
+        let virt = super::phys_to_virt(base)?;
         let in_step = mem
             .read_bytes(virt, width * height * bpp)
             .is_ok_and(|bytes| hash_bytes(&bytes) == hash);
         if !in_step {
-            return;
+            return None;
         }
-        let len = out_w * out_h * out_fmt.bytes();
+        Some(Shape {
+            source: ScreenSource {
+                addr: base,
+                target_width: width,
+                target_height: height,
+                first_row,
+                width: out_w,
+                rows: out_h,
+                shrink: (sx, sy),
+                flip: f & 1 != 0,
+            },
+            target: Target {
+                addr: base,
+                width,
+                height,
+                format: in_fmt,
+            },
+            len: out_w * out_h * out_fmt.bytes(),
+            out: (out_w, out_h),
+        })
+    }
+
+    /// Leaves the display transfer `t` for later, if it can be: the backend keeps the screen
+    /// and a snapshot of the source, in the transfer's turn among the queued draws, and memory
+    /// gets the output when something needs it. Returns whether it did; if not, nothing
+    /// changed and the transfer has to run now.
+    pub fn transfer_late(&mut self, mem: &mut AddressSpace, t: &DisplayTransfer) -> bool {
+        if !self.backend.as_ref().is_some_and(|b| b.defers_transfers())
+            || crate::debug_env!("KITSUNE_FORCE_TRANSFER_SRC").is_some()
+            || self.flush(mem).is_err()
+        {
+            return false;
+        }
+        let Some(shape) = self.transfer_shape(mem, t) else {
+            return false;
+        };
+        let Some(dst) = virt_to_phys(t.dst) else {
+            return false;
+        };
+        let target = &shape.target;
+        // The source as memory would have it is what was drawn, only if something was drawn;
+        // and the software transfer must be able to run later on what the snapshot gives.
+        if self.hw.late_color.get(&target.addr) != Some(target)
+            || !target.width.is_multiple_of(8)
+            || !target.height.is_multiple_of(8)
+            || !(t.in_dim >> 16).is_multiple_of(8)
+            || overlap((dst, shape.len), (target.addr, target.len()))
+        {
+            return false;
+        }
+        // An earlier transfer to the same place is written over whole: it need never run.
+        let earlier = self
+            .hw
+            .late_screens
+            .remove(&dst)
+            .filter(|earlier| earlier.len > shape.len);
+        if let Some(earlier) = earlier {
+            self.hw.late_screens.insert(dst, earlier);
+            return false;
+        }
+        if self.hw_late_elsewhere(dst, shape.len, None, None) {
+            return false;
+        }
+        let Ok(held) = mem.read_bytes(t.dst, shape.len) else {
+            return false;
+        };
+        let scale = self.backend.as_ref().map_or(1, |b| b.scale());
+        self.hw.pending.push_back(Pending::Keep {
+            key: t.dst,
+            source: shape.source,
+            surface: (target.addr, target.width, target.height),
+        });
+        self.hw.screens.insert(
+            t.dst,
+            ScaledScreen {
+                // Memory keeps what it holds until the transfer runs.
+                hash: hash_bytes(&held),
+                len: shape.len,
+                image: None,
+                size: (shape.out.1 * scale, shape.out.0 * scale),
+            },
+        );
+        self.hw.late_screens.insert(
+            dst,
+            LateScreen {
+                transfer: *t,
+                len: shape.len,
+                source: shape.target,
+            },
+        );
+        self.hw_drain(false);
+        true
+    }
+
+    /// Hands the backend whatever queued work is ready, without waiting.
+    pub fn pump(&mut self) {
+        self.hw_drain(false);
+    }
+
+    /// Hands the backend all queued work, waiting for it. For when there is time to spare.
+    pub fn finish(&mut self) {
+        self.hw_drain(true);
+    }
+
+    /// After a display transfer has run in memory: if its source is a backend surface that is in
+    /// step with memory, keeps the surface's full-size image for the screen the transfer wrote.
+    pub fn transfer_scaled(&mut self, mem: &AddressSpace, t: &DisplayTransfer) {
+        self.hw_drain(true);
+        self.hw.screens.remove(&t.dst);
+        let Some(shape) = self.transfer_shape(mem, t) else {
+            return;
+        };
+        let Some(backend) = self.backend.as_mut() else {
+            return;
+        };
+        let scale = backend.scale();
+        let f = t.flags;
+        let (out_w, out_h) = shape.out;
+        let (sx, sy) = shape.source.shrink;
+        let (base, width, height) = (shape.target.addr, shape.target.width, shape.target.height);
+        let first_row = shape.source.first_row;
+        let source = shape.source;
+        let len = shape.len;
         let Ok(written) = mem.read_bytes(t.dst, len) else {
             return;
         };
         let (big_w, big_h) = (out_w * scale, out_h * scale);
-        let source = ScreenSource {
-            addr: base,
-            target_width: width,
-            target_height: height,
-            first_row,
-            width: out_w,
-            rows: out_h,
-            shrink: (sx, sy),
-            flip: f & 1 != 0,
-        };
         if backend.keep_screen(t.dst, &source) {
             self.hw.screens.insert(
                 t.dst,
@@ -1156,10 +1381,11 @@ impl Pica {
         if !self.holds_screen(mem, address, width, stride, format) {
             return None;
         }
-        match &self.hw.screens.get(&address)?.image {
-            Some(image) => Some(image.clone()),
-            None => self.backend.as_mut()?.read_screen(address),
+        if let Some(image) = &self.hw.screens.get(&address)?.image {
+            return Some(image.clone());
         }
+        self.hw_drain(true);
+        self.backend.as_mut()?.read_screen(address)
     }
 
     /// Puts that same screen (see [`Pica::scaled_screen`]) on the backend's display of the
@@ -1181,10 +1407,26 @@ impl Pica {
         else {
             return false;
         };
-        match &screen.image {
-            Some(image) => backend.show_image(bottom, image),
-            None => backend.show_screen(bottom, address),
+        if let Some(image) = &screen.image {
+            return backend.show_image(bottom, image);
         }
+        if !backend.has_display(bottom) {
+            return false;
+        }
+        // In its turn: the transfer that makes this screen may still be queued. Two screens
+        // waiting to be shown is as far behind as the display is allowed to fall.
+        let waiting = self
+            .hw
+            .pending
+            .iter()
+            .filter(|p| matches!(p, Pending::Show { .. }))
+            .count();
+        self.hw.pending.push_back(Pending::Show {
+            bottom,
+            key: address,
+        });
+        self.hw_drain(waiting >= 2);
+        true
     }
 
     /// Puts an image decoded from memory on the backend's display of a screen, if it has one.
@@ -1630,6 +1872,8 @@ mod tests {
     struct Recorder {
         log: Arc<Mutex<Vec<String>>>,
         pixel: [u8; 4],
+        /// Whether display transfers can be left for later.
+        defers: bool,
     }
 
     impl Backend for Recorder {
@@ -1673,10 +1917,35 @@ mod tests {
         ) -> Option<Vec<u8>> {
             Some(self.pixel.repeat(width * rows * 4))
         }
+        fn keep_screen(&mut self, key: u32, _source: &ScreenSource) -> bool {
+            self.log.lock().unwrap().push(format!("keep {key:#x}"));
+            self.defers
+        }
+        fn snapshot_color(&mut self, key: u32, addr: u32, _w: usize, _h: usize) -> bool {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("snapshot {key:#x} of {addr:#x}"));
+            self.defers
+        }
+        fn read_snapshot(&mut self, key: u32) -> Vec<[u8; 4]> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("read snapshot {key:#x}"));
+            vec![self.pixel; 64]
+        }
+        fn defers_transfers(&self) -> bool {
+            self.defers
+        }
     }
 
     /// A GPU with a recording backend and an 8x8 RGBA8 colour buffer at the start of VRAM.
     fn recorded() -> (Pica, AddressSpace, Arc<Mutex<Vec<String>>>) {
+        recorded_with(false)
+    }
+
+    fn recorded_with(defers: bool) -> (Pica, AddressSpace, Arc<Mutex<Vec<String>>>) {
         let mut mem = AddressSpace::new();
         mem.map_zeroed(0x1F00_0000, 0x1000, kitsune_memory::Perm::RW)
             .unwrap();
@@ -1685,6 +1954,7 @@ mod tests {
         pica.set_backend(Box::new(Recorder {
             log: log.clone(),
             pixel: [10, 20, 30, 40],
+            defers,
         }));
         pica.regs[0x11D] = 0x1800_0000 >> 3;
         pica.regs[0x11E] = 8 | (7 << 12);
@@ -1761,6 +2031,63 @@ mod tests {
                 "color 0x18000000 8x8 Some([25, 197, 165, 0])"
             ]
         );
+    }
+
+    #[test]
+    fn a_display_transfer_left_for_later_writes_what_it_would_have_written() {
+        // An 8x8 RGBA8 target into a linear RGBA8 buffer further up in memory.
+        let transfer = DisplayTransfer {
+            src: 0x1F00_0000,
+            dst: 0x1F00_0800,
+            in_dim: 8 | (8 << 16),
+            out_dim: 8 | (8 << 16),
+            flags: 0,
+        };
+        // Run at once, as a backend that cannot wait makes it.
+        let (mut pica, mut mem, _) = recorded();
+        assert!(pica.load_target(&mut mem));
+        pica.hw.color_dirty = true;
+        assert!(!pica.transfer_late(&mut mem, &transfer));
+        pica.sync(&mut mem).unwrap();
+        crate::transfer::display_transfer(&mut mem, transfer).unwrap();
+        let expected = mem.read_bytes(0x1F00_0800, 256).unwrap();
+        assert_ne!(expected, [0; 256]);
+
+        // Left for later: nothing is read, memory keeps what it had.
+        let (mut pica, mut mem, log) = recorded_with(true);
+        let take = || std::mem::take(&mut *log.lock().unwrap());
+        assert!(pica.load_target(&mut mem));
+        take();
+        pica.hw.color_dirty = true;
+        assert!(pica.transfer_late(&mut mem, &transfer));
+        assert_eq!(
+            take(),
+            ["keep 0x1f000800", "snapshot 0x1f000800 of 0x18000000"]
+        );
+        assert_eq!(mem.read_bytes(0x1F00_0800, 256).unwrap(), [0; 256]);
+        // The source is cleared and drawn to again; the transfer still gives what it saw.
+        pica.sync_fills(&mut mem, &[(0x1F00_0000, 0x1F00_0100)])
+            .unwrap();
+        assert_eq!(take(), [""; 0]);
+        // Something reads the output: now it is written, and the source's memory is as the
+        // fill left it.
+        pica.sync_ranges(&mut mem, &[(0x1F00_0800, 256)]).unwrap();
+        assert_eq!(take(), ["read snapshot 0x1f000800"]);
+        assert_eq!(mem.read_bytes(0x1F00_0800, 256).unwrap(), expected);
+        assert_eq!(mem.read_bytes(0x1F00_0000, 256).unwrap(), [0; 256]);
+
+        // A second transfer to the same place replaces the first, which never runs; a fill
+        // over the output forgets it.
+        assert!(pica.load_target(&mut mem));
+        pica.hw.color_dirty = true;
+        assert!(pica.transfer_late(&mut mem, &transfer));
+        pica.hw.color_dirty = true;
+        assert!(pica.transfer_late(&mut mem, &transfer));
+        take();
+        pica.sync_fills(&mut mem, &[(0x1F00_0800, 0x1F00_0900)])
+            .unwrap();
+        pica.sync_ranges(&mut mem, &[(0x1F00_0800, 256)]).unwrap();
+        assert_eq!(take(), [""; 0]);
     }
 
     #[test]

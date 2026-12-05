@@ -260,6 +260,11 @@ impl Gsp {
             }
             return Ok(Some(image));
         }
+        // Memory may still be waiting for the transfer that wrote this framebuffer.
+        if self.pica.has_backend() {
+            let len = width * desc.stride as usize;
+            self.pica.sync_ranges(ctx.mem, &[(desc.left, len)])?;
+        }
         let decoded = decode_framebuffer(ctx.mem, desc.left, width, desc.stride, desc.format).ok();
         if let Some(image) = &decoded
             && !shown
@@ -271,6 +276,21 @@ impl Gsp {
 
     /// Executes the memory-side effects of a GX command, logging (not failing on) errors.
     fn execute(&mut self, ctx: &mut ServiceContext<'_>, w: &[u32; 8]) {
+        // A display transfer from what the hardware renderer drew can wait: the renderer
+        // keeps the screen, and memory gets it if something asks.
+        if w[0] as u8 == 3 {
+            let transfer = DisplayTransfer {
+                src: w[1],
+                dst: w[2],
+                in_dim: w[3],
+                out_dim: w[4],
+                flags: w[5],
+            };
+            if self.pica.transfer_late(ctx.mem, &transfer) {
+                self.dirty = true;
+                return;
+            }
+        }
         let synced = match w[0] as u8 {
             0 | 4 => self.pica.sync(ctx.mem),
             // A display transfer reads its input and writes its output, at most four bytes
@@ -575,6 +595,7 @@ impl HleService for Gsp {
                 }
                 self.dirty = false;
             }
+            self.pica.pump();
             self.pica.begin_frame();
             for client in 0..self.clients.len() {
                 self.deliver(ctx, client, Interrupt::Pdc0)?;
@@ -585,6 +606,10 @@ impl HleService for Gsp {
             self.next_vblank = self.next_vblank.min(now + TICKS_PER_FRAME);
         }
         Ok(())
+    }
+
+    fn idle(&mut self) {
+        self.pica.finish();
     }
 
     fn dispatch(

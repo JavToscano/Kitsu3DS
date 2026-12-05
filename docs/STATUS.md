@@ -20,6 +20,46 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (Thor: velocidad completa; presentar ya no frena la emulación)
+
+Mediciones locales en la AYN Thor. La velocidad sale ahora del propio núcleo
+(`KITSUNE_SPEED_LOG`, una línea cada 2 s en el registro), no de capturas de pantalla.
+
+- **Qué se vio.**
+  - El hilo de emulación pasaba un tercio del tiempo en las dos transferencias a pantalla de
+    cada fotograma: esperaba a toda la cola de dibujos y leía el color de vuelta.
+  - Con avance rápido la velocidad quedaba clavada en 1,00. `simpleperf`: el sistema de la
+    Thor duerme dentro de `queueBuffer` (`penguinQueueBuffer`) para espaciar los fotogramas
+    que una app entrega; medido, una de cada dos entregas tardaba 7-14 ms, y se hacían en el
+    hilo de emulación (~20 % de su tiempo).
+- **Qué cambió.**
+  - Una transferencia a pantalla desde lo que dibujó el renderizador se deja para después:
+    la tarjeta guarda la pantalla y una copia de la superficie tal como estaba, en su turno
+    dentro de la cola de dibujos, y la memoria recibe la salida si algo la pide (igual que
+    las superficies). Mostrar una pantalla también es una orden de la cola. Si la pantalla
+    va dos fotogramas por detrás, se espera a la cola.
+  - Las ventanas son de un hilo propio (`present`) con un contexto EGL que comparte
+    texturas con el del renderizador. El renderizador le pasa la textura terminada y un
+    objeto de sincronización; alterna entre dos texturas por pantalla para no dibujar sobre
+    la que acaba de entregar.
+  - Antes de dormir hasta el siguiente fotograma, la sesión deja que el renderizador vacíe
+    su cola (`HleService::idle`).
+  - La app muestra la velocidad también cuando pasa de 103 % (avance rápido).
+- **Comprobado.** En el Mac, a 2x, las mismas 14 escenas: mismo hash del estado de la
+  máquina y mismas imágenes. 267 pruebas (una nueva: una transferencia aplazada escribe lo
+  mismo que habría escrito). En la Thor las dos pantallas se ven bien en mundo y combate.
+- **Velocidad en la Thor** (ranura cargada: ~14 s de mundo y después combate):
+
+  | Modo | Mundo | Combate |
+  |---|---|---|
+  | Normal | 1,00 (0,997-1,005) | 1,00 (0,997-1,005) |
+  | Avance rápido 2x (sin llegar a 2x: es el techo real) | 1,22-1,47 | 1,24-1,47 |
+
+  **Va a velocidad completa en las dos escenas medidas, con un margen del 22-47 %.** Otras
+  escenas (ciudades, vídeo, menús) no se han medido en la consola.
+- **Sin probar:** volver a la app en pausa con el hilo nuevo, girar o cambiar de pantalla
+  durante el juego, el emulador de Android y un teléfono de una pantalla.
+
 ## Actualización 2026-12-05 (Thor: los cambios de búfer ya no esperan a la cola de dibujos)
 
 Mediciones locales en la AYN Thor, dos pasadas más seis lecturas sueltas.

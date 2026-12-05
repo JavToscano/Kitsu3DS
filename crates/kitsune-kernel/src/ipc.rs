@@ -226,6 +226,11 @@ pub trait HleService {
         Ok(())
     }
 
+    /// Called when the host has time to spare before the next stretch of emulation: the place
+    /// to finish work that was left running on other threads. It must not change what the
+    /// guest can observe.
+    fn idle(&mut self) {}
+
     /// Writes the service's state to a snapshot. `mem` is there for services that must first
     /// settle work held outside guest memory. Stateless services write nothing.
     fn save_state(

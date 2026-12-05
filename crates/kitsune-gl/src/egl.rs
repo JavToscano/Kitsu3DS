@@ -176,6 +176,17 @@ unsafe impl Send for Context {}
 impl Context {
     /// Creates an OpenGL ES 3 context on the default display.
     pub fn new() -> Result<Self, String> {
+        Self::create(NONE_HANDLE)
+    }
+
+    /// Creates another context that shares this one's objects (textures, sync objects), for
+    /// another thread to use.
+    pub fn shared(&self) -> Result<Self, String> {
+        Self::create(self.context)
+    }
+
+    /// Creates a context; `share` is a live context whose objects it shares, or no context.
+    fn create(share: *mut c_void) -> Result<Self, String> {
         // SAFETY: the calls follow the order the EGL specification requires (display,
         // initialize, config, surface, context). Every attribute list ends with EGL_NONE, every
         // out pointer points at a live local, and each handle is checked before it is used.
@@ -219,7 +230,7 @@ impl Context {
                 ));
             }
             let version = [CONTEXT_CLIENT_VERSION, 3, NONE];
-            let context = eglCreateContext(display, config, NONE_HANDLE, version.as_ptr());
+            let context = eglCreateContext(display, config, share, version.as_ptr());
             if context.is_null() {
                 let error = eglGetError();
                 eglDestroySurface(display, surface);

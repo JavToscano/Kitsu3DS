@@ -173,12 +173,12 @@ fun rememberStatus(state: AppState, session: GameSession): SessionStatus {
     return status
 }
 
-/** The line under the toolbar: speed when the device cannot keep up, and save/load results. */
+/** The line under the toolbar: speed when it is not the console's (the device cannot keep up, or fast forward is on), and save/load results. */
 fun statusLine(status: SessionStatus): String? = when {
     status.notice == "saved" -> "Estado guardado"
     status.notice == "loaded" -> "Estado cargado"
     status.notice?.startsWith("error") == true -> "No se pudo: ${status.notice.removePrefix("error: ")}"
-    status.speed in 0.01f..0.97f -> "Velocidad ${(status.speed * 100).toInt()} %"
+    status.speed in 0.01f..0.97f || status.speed > 1.03f -> "Velocidad ${(status.speed * 100).toInt()} %"
     else -> null
 }
 

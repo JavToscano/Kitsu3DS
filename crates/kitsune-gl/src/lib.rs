@@ -15,6 +15,8 @@
 mod cgl;
 #[cfg(target_os = "android")]
 mod egl;
+#[cfg(target_os = "android")]
+mod presenter;
 
 use glow::HasContext;
 use kitsune_gpu::lighting::Luts;
@@ -37,17 +39,26 @@ pub use egl::Window;
 pub enum Window {}
 
 /// The windows the two screens are shown on, shared between the renderer and whoever owns the
-/// windows. Either side may be on any thread: a change waits here until the renderer next
-/// shows a screen.
+/// windows. Either side may be on any thread: a change waits here until the thread that shows
+/// the screens takes it.
 #[derive(Debug, Clone, Default)]
-pub struct Outputs(Arc<Mutex<[Option<Option<Window>>; 2]>>);
+pub struct Outputs(Arc<Mutex<OutputState>>);
+
+#[derive(Debug, Default)]
+struct OutputState {
+    /// Per screen, a window given (or taken away) and not picked up yet.
+    changes: [Option<Option<Window>>; 2],
+    /// Per screen, whether its owner last gave a window.
+    has: [bool; 2],
+}
 
 impl Outputs {
     /// Gives the renderer the window for the upper or the `bottom` screen, or with `None`
     /// takes away the one it had.
     pub fn set(&self, bottom: bool, window: Option<Window>) {
-        if let Ok(mut slots) = self.0.lock() {
-            slots[usize::from(bottom)] = Some(window);
+        if let Ok(mut state) = self.0.lock() {
+            state.has[usize::from(bottom)] = window.is_some();
+            state.changes[usize::from(bottom)] = Some(window);
         }
     }
 
@@ -56,8 +67,14 @@ impl Outputs {
     fn take(&self) -> [Option<Option<Window>>; 2] {
         self.0
             .lock()
-            .map(|mut s| std::mem::take(&mut *s))
+            .map(|mut s| std::mem::take(&mut s.changes))
             .unwrap_or_default()
+    }
+
+    /// Whether a screen has been given a window.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn has(&self, slot: usize) -> bool {
+        self.0.lock().is_ok_and(|s| s.has[slot])
     }
 }
 
@@ -309,13 +326,20 @@ pub struct Renderer {
     present: Option<Present>,
     /// Upright screens by the key they were kept under.
     kept: HashMap<u32, Kept>,
+    /// Colour surfaces as they were, at the console's size, by the key they were kept under.
+    snapshots: HashMap<u32, Kept>,
+    /// Per key, the texture the next screen kept under it is drawn into: never the one that
+    /// was handed out last, which may still be on its way to a window.
+    spare: HashMap<u32, Kept>,
     /// Per screen, the image from memory last shown on its window.
     images: [Option<Kept>; 2],
+    /// The same alternation for the images from memory.
+    spare_images: [Option<Kept>; 2],
     /// Per screen, what its window shows.
     shown: [Option<Shown>; 2],
-    /// The context, to reach the windows attached to it.
+    /// The thread that puts screens on the windows.
     #[cfg(target_os = "android")]
-    egl: Option<Arc<Mutex<egl::Context>>>,
+    presenter: Option<presenter::Presenter>,
     /// Where the windows to show the screens on arrive.
     #[cfg(target_os = "android")]
     outputs: Option<Outputs>,
@@ -432,19 +456,22 @@ impl Renderer {
             // SAFETY: the context was made current on this thread just above, and the loader
             // returns addresses of the OpenGL ES library's functions (or null).
             let gl = unsafe { glow::Context::from_loader_function_cstr(egl::Context::function) };
-            let context = Arc::new(Mutex::new(context));
-            let current = context.clone();
+            // The windows belong to a thread of their own, with a context that shares this
+            // one's textures.
+            let presenter = match &outputs {
+                Some(outputs) => Some(presenter::Presenter::spawn(
+                    context.shared()?,
+                    outputs.clone(),
+                )),
+                None => None,
+            };
             let mut renderer = Self::new(
                 gl,
-                Box::new(move || {
-                    if let Ok(context) = current.lock() {
-                        context.make_current();
-                    }
-                }),
+                Box::new(move || context.make_current()),
                 Profile::Es3,
                 scale,
             );
-            renderer.egl = Some(context);
+            renderer.presenter = presenter;
             renderer.outputs = outputs;
             // Whichever thread draws first takes the context.
             egl::Context::release();
@@ -475,10 +502,13 @@ impl Renderer {
             convert: None,
             present: None,
             kept: HashMap::new(),
+            snapshots: HashMap::new(),
+            spare: HashMap::new(),
             images: [None, None],
+            spare_images: [None, None],
             shown: [None, None],
             #[cfg(target_os = "android")]
-            egl: None,
+            presenter: None,
             #[cfg(target_os = "android")]
             outputs: None,
             dump: std::env::var_os("KITSUNE_GL_DUMP_SHADERS").map(Into::into),
@@ -1616,8 +1646,12 @@ impl Renderer {
         }
         let texture = surface.texture;
         let (width, height) = (source.rows * self.scale, source.width * self.scale);
-        let kept = self.kept_target(self.kept.get(&key).copied(), width, height)?;
-        self.kept.insert(key, kept);
+        // Into the texture that was not handed out last.
+        let spare = self.spare.remove(&key);
+        let kept = self.kept_target(spare, width, height)?;
+        if let Some(last) = self.kept.insert(key, kept) {
+            self.spare.insert(key, last);
+        }
         let gl = &self.gl;
         // SAFETY: the context is current; the program, the vertex array, the framebuffer and
         // the textures are live objects of this renderer. The surface sampled is not attached
@@ -1655,6 +1689,40 @@ impl Renderer {
         Some(())
     }
 
+    /// Copies a colour surface, shrunk to the console's size as a read-back shrinks it, into a
+    /// texture of its own.
+    fn do_snapshot_color(
+        &mut self,
+        key: u32,
+        addr: u32,
+        width: usize,
+        height: usize,
+    ) -> Option<()> {
+        (self.make_current)();
+        let texture = self
+            .color
+            .get(&addr)
+            .filter(|s| (s.width, s.height) == (width, height))?
+            .texture;
+        let kept = self.kept_target(self.snapshots.get(&key).copied(), width, height)?;
+        self.snapshots.insert(key, kept);
+        self.copy((kept.fbo, width, height), texture, false, false);
+        Some(())
+    }
+
+    /// Whether a screen has a window to be shown on.
+    fn do_has_display(&self, slot: usize) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.presenter.is_some() && self.outputs.as_ref().is_some_and(|o| o.has(slot))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = slot;
+            false
+        }
+    }
+
     fn do_read_screen(&mut self, key: u32) -> Option<Image> {
         (self.make_current)();
         let kept = *self.kept.get(&key)?;
@@ -1681,39 +1749,8 @@ impl Renderer {
         })
     }
 
-    /// Takes the windows that arrived since the last call; returns which screens got one.
-    fn take_outputs(&mut self) -> [bool; 2] {
-        #[cfg(target_os = "android")]
-        if let (Some(outputs), Some(egl)) = (&self.outputs, &self.egl)
-            && let Ok(mut egl) = egl.lock()
-        {
-            let mut fresh = [false; 2];
-            for (slot, change) in outputs.take().into_iter().enumerate() {
-                if let Some(window) = change {
-                    fresh[slot] = egl.attach(slot, window);
-                }
-            }
-            return fresh;
-        }
-        [false; 2]
-    }
-
-    /// Makes the window of a screen the default framebuffer and returns its size, if the screen
-    /// has a window.
-    fn window(&mut self, slot: usize) -> Option<(i32, i32)> {
-        #[cfg(target_os = "android")]
-        {
-            self.egl.as_ref()?.lock().ok()?.begin(slot)
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = slot;
-            None
-        }
-    }
-
-    /// Draws what a screen shows into its window, as large as fits with the screen's
-    /// proportions, and puts it on display. Returns whether there was a window to do it on.
+    /// Hands what a screen shows to the thread that puts it on the screen's window. Returns
+    /// whether there is a window for it. The context must be current.
     fn put(&mut self, slot: usize) -> bool {
         let source = match self.shown[slot] {
             Some(Shown::Kept(key)) => self.kept.get(&key).copied(),
@@ -1723,64 +1760,39 @@ impl Renderer {
         let Some(source) = source else {
             return false;
         };
-        let Some((width, height)) = self.window(slot) else {
+        if !self.do_has_display(slot) {
             return false;
-        };
-        let (sw, sh) = (source.width as i32, source.height as i32);
-        // The largest rectangle of the image's proportions, centred.
-        let (w, h) = if i64::from(width) * i64::from(sh) <= i64::from(height) * i64::from(sw) {
-            (
-                width,
-                (i64::from(width) * i64::from(sh) / i64::from(sw)) as i32,
-            )
-        } else {
-            (
-                (i64::from(height) * i64::from(sw) / i64::from(sh)) as i32,
-                height,
-            )
-        };
-        let (x, y) = ((width - w) / 2, (height - h) / 2);
-        let gl = &self.gl;
-        // SAFETY: the context is current with the window's surface as its default framebuffer;
-        // the source framebuffer is live and of the size recorded, and the destination
-        // rectangle lies inside the window. The image's first row is its top one, the window's
-        // first row its bottom one: the copy turns it over.
-        unsafe {
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source.fbo));
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.color_mask(true, true, true, true);
-            gl.clear_color(0.0, 0.0, 0.0, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-            gl.blit_framebuffer(
-                0,
-                0,
-                sw,
-                sh,
-                x,
-                y + h,
-                x + w,
-                y,
-                glow::COLOR_BUFFER_BIT,
-                glow::LINEAR,
-            );
         }
-        self.check("showing a screen");
         #[cfg(target_os = "android")]
-        if let Some(Ok(mut egl)) = self.egl.as_ref().map(|e| e.lock()) {
-            egl.finish(slot);
+        if let Some(presenter) = &self.presenter {
+            // SAFETY: the context is current. The sync object follows everything drawn into
+            // the texture so far, and the flush sends it all on its way, so that the other
+            // thread's wait ends.
+            let done = unsafe {
+                let done = self.gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok();
+                self.gl.flush();
+                done
+            };
+            let frame = presenter::Frame {
+                texture: source.texture,
+                width: source.width,
+                height: source.height,
+                done: done.map(presenter::Fence),
+            };
+            if let Some(presenter::Fence(unused)) = presenter.show(slot, frame) {
+                // SAFETY: the context is current; the sync object was made in it and its
+                // only holder was the frame just replaced.
+                unsafe { self.gl.delete_sync(unused) };
+            }
+            return true;
         }
-        true
+        let _ = source;
+        false
     }
 
-    /// Shows `what` on a screen's window; windows that have just arrived get what their screen
-    /// showed last.
+    /// Shows `what` on a screen's window.
     fn show(&mut self, slot: usize, what: Shown) -> bool {
         self.shown[slot] = Some(what);
-        let fresh = self.take_outputs();
-        if fresh[1 - slot] {
-            self.put(1 - slot);
-        }
         self.put(slot)
     }
 
@@ -1790,17 +1802,14 @@ impl Renderer {
             return false;
         }
         // Nothing to upload for when no window is there to show it on.
-        let fresh = self.take_outputs();
-        if fresh[1 - slot] {
-            self.put(1 - slot);
-        }
-        if self.window(slot).is_none() {
+        if !self.do_has_display(slot) {
             return false;
         }
-        let Some(kept) = self.kept_target(self.images[slot], image.width, image.height) else {
+        let spare = self.spare_images[slot].take();
+        let Some(kept) = self.kept_target(spare, image.width, image.height) else {
             return false;
         };
-        self.images[slot] = Some(kept);
+        self.spare_images[slot] = self.images[slot].replace(kept);
         // SAFETY: the context is current; the texture is live and `image.rgba` holds exactly
         // its width * height RGBA pixels (checked above).
         unsafe {
@@ -1820,18 +1829,6 @@ impl Renderer {
         }
         self.show(slot, Shown::Image)
     }
-
-    /// Gives windows that arrived since a screen was last shown what their screen showed last.
-    /// For when nothing is being drawn (a paused game) and a window comes back.
-    pub fn refresh(&mut self) {
-        (self.make_current)();
-        let fresh = self.take_outputs();
-        for (slot, fresh) in fresh.into_iter().enumerate() {
-            if fresh {
-                self.put(slot);
-            }
-        }
-    }
 }
 
 /// A renderer that is also reachable from outside the pipeline it draws for, to call
@@ -1843,13 +1840,6 @@ impl Shared {
     /// Wraps a renderer.
     pub fn new(renderer: Renderer) -> Self {
         Self(Arc::new(Mutex::new(renderer)))
-    }
-
-    /// See [`Renderer::refresh`].
-    pub fn refresh(&self) {
-        if let Ok(mut renderer) = self.0.lock() {
-            renderer.refresh();
-        }
     }
 
     fn with<T>(&self, otherwise: T, f: impl FnOnce(&mut Renderer) -> T) -> T {
@@ -1912,6 +1902,22 @@ impl Backend for Shared {
 
     fn show_image(&mut self, bottom: bool, image: &Image) -> bool {
         self.with(false, |r| r.show_image(bottom, image))
+    }
+
+    fn has_display(&mut self, bottom: bool) -> bool {
+        self.with(false, |r| r.has_display(bottom))
+    }
+
+    fn snapshot_color(&mut self, key: u32, addr: u32, width: usize, height: usize) -> bool {
+        self.with(false, |r| r.snapshot_color(key, addr, width, height))
+    }
+
+    fn read_snapshot(&mut self, key: u32) -> Vec<[u8; 4]> {
+        self.with(Vec::new(), |r| r.read_snapshot(key))
+    }
+
+    fn defers_transfers(&self) -> bool {
+        self.0.lock().is_ok_and(|r| r.defers_transfers())
     }
 }
 
@@ -1984,5 +1990,28 @@ impl Backend for Renderer {
 
     fn show_image(&mut self, bottom: bool, image: &Image) -> bool {
         self.do_show_image(usize::from(bottom), image)
+    }
+
+    fn has_display(&mut self, bottom: bool) -> bool {
+        self.do_has_display(usize::from(bottom))
+    }
+
+    fn snapshot_color(&mut self, key: u32, addr: u32, width: usize, height: usize) -> bool {
+        self.do_snapshot_color(key, addr, width, height).is_some()
+    }
+
+    fn read_snapshot(&mut self, key: u32) -> Vec<[u8; 4]> {
+        (self.make_current)();
+        let Some(kept) = self.snapshots.get(&key).copied() else {
+            return Vec::new();
+        };
+        let start = std::time::Instant::now();
+        let pixels = self.read_staging_color(kept.fbo, kept.width, kept.height);
+        self.spend(T_READ_COLOR, start);
+        pixels
+    }
+
+    fn defers_transfers(&self) -> bool {
+        self.present.is_some()
     }
 }
