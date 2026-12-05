@@ -19,6 +19,19 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (pantalla de título comparada con una referencia)
+
+- El usuario aportó una captura de referencia de la pantalla de título. Comparada con la nuestra
+  (`tests/local/title.state`, fotograma 3000; captura a 2x en el 3100): logos, fondo y barra
+  coinciden. Dos falsas alarmas: a tamaño nativo el contorno blanco de "OMEGA RUBY" hace que las
+  letras parezcan blanquecinas (a 2x se ven rojas, igual que la referencia), y "PRESS START"
+  **parpadea** con periodo de 200 fotogramas, así que las capturas en múltiplos de 200 lo pillan
+  apagado. No se encontró ningún defecto de render en el título ni en la demo de apertura (3600 a
+  4800) con la compilación actual; lo que se veía mal antes era probablemente la heurística de
+  presentación ya eliminada.
+- La traza de la GPU (`KITSUNE_GPU_TRACE`) ahora anota por dibujo los registros de las seis etapas
+  del combinador y el color y UV del primer vértice.
+
 ## Actualización 2026-12-04 (salida del camión: modelo de fuentes del DSP)
 
 - **Síntoma:** al llegar a la puerta del camión el evento de salida arrancaba (pantalla inferior

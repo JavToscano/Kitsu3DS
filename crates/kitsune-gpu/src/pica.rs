@@ -1253,6 +1253,36 @@ impl Pica {
         if self.trace {
             let active = state.program.len();
             self.note(format!("  {active} active combiner stages"));
+            if let Some(t) = tris.first() {
+                self.note(format!(
+                    "  v0 color {:?} uv {:?} v2 color {:?}",
+                    &t[0].attr[..4],
+                    &t[0].attr[4..6],
+                    &t[2].attr[..4]
+                ));
+            }
+            let r = &self.regs;
+            let tev: Vec<String> = [0xC0usize, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8]
+                .iter()
+                .map(|&b| {
+                    format!(
+                        "[{:#x} {:#x} {:#x} {:#x} {:#x}]",
+                        r[b],
+                        r[b + 1],
+                        r[b + 2],
+                        r[b + 3],
+                        r[b + 4]
+                    )
+                })
+                .collect();
+            self.note(format!(
+                "  tev {} upd {:#x} buf {:#x} alphatest {:#x} lighting {:#x}",
+                tev.join(" "),
+                r[0xE0],
+                r[0xFD],
+                r[0x104],
+                r[0x8F]
+            ));
         }
         let mut prepared = Vec::with_capacity(tris.len());
         for t in &tris {
