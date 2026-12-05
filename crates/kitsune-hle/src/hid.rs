@@ -192,7 +192,7 @@ impl HleService for Hid {
     /// events. Only the pad section is maintained (touch, motion sensors and the circle pad stay
     /// zero).
     fn poll(&mut self, now: u64, ctx: &mut ServiceContext<'_>) -> Result<()> {
-        self.next_update = now + PAD_UPDATE_TICKS;
+        self.next_update = kitsune_kernel::next_period(self.next_update, now, PAD_UPDATE_TICKS);
         let Some(h) = self.handles else {
             return Ok(());
         };

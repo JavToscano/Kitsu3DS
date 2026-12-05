@@ -562,7 +562,11 @@ impl HleService for Dsp {
     /// is actually mixed.
     fn poll(&mut self, now: u64, ctx: &mut ServiceContext<'_>) -> Result<()> {
         self.frames += 1;
-        self.next_frame = Some(now + TICKS_PER_AUDIO_FRAME);
+        self.next_frame = Some(kitsune_kernel::next_period(
+            self.next_frame.unwrap_or(now),
+            now,
+            TICKS_PER_AUDIO_FRAME,
+        ));
         if ctx.mem.query(DSP_DRAM).2.is_none() {
             ctx.mem.map_zeroed(DSP_DRAM, DSP_DRAM_SIZE, Perm::RW)?;
         }

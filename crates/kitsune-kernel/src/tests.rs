@@ -1064,3 +1064,14 @@ fn a_loop_that_repeats_itself_is_skipped_and_ends_in_the_same_state() {
     assert_eq!(fast_mem.read_u32(DATA).unwrap(), 100_000);
     assert_eq!(slow_mem.read_u32(DATA).unwrap(), 100_000);
 }
+
+#[test]
+fn a_periodic_service_polled_late_keeps_its_period() {
+    // Polled 30 ticks late: the next one is still a period after the one that was due.
+    assert_eq!(next_period(1_000, 1_030, 100), 1_100);
+    assert_eq!(next_period(1_000, 1_000, 100), 1_100);
+    // A whole period (or more) late: start over rather than fire twice in a row.
+    assert_eq!(next_period(1_000, 1_100, 100), 1_200);
+    assert_eq!(next_period(0, 5_000, 100), 5_100);
+    assert_eq!(next_period(u64::MAX - 5, u64::MAX - 5, 100), u64::MAX);
+}

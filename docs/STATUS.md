@@ -19,6 +19,37 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (sonido del título: trémolo en `play` y reloj del DSP)
+
+Queja: el sonido de la pantalla de título falla tras dejar terminar la intro. Lo que se midió:
+
+- **Lo que emite el emulador es correcto.** La música del título es un BCSTM del ROM (ADPCM
+  estéreo a 32728 Hz). Decodificado aparte con un script propio y comparado con el WAV de `boot`,
+  coincide en toda su duración (correlación 0,99999999, desfase constante, ganancia 0,732). El
+  WAV del título es además idéntico byte a byte se salte el vídeo con A o se deje terminar.
+- **El fallo estaba en la salida de `play`.** La velocidad de reproducción seguía la cantidad
+  instantánea de audio en cola, que oscila decenas de milisegundos porque la emulación entrega
+  el sonido por cuadros de vídeo y el dispositivo lo pide en sus propios bloques. Medido en el
+  título: velocidad entre 0,981 y 1,009 de forma continua, es decir, un trémolo de hasta ±2 %
+  del tono, muy evidente en música grabada con notas sostenidas. Ahora la reproducción vive en
+  `kitsune_hle::audio::Playback`: la velocidad sigue una media lenta de la cola (1 s) y como
+  mucho un 1 %; solo cuando la cola va a vaciarse o desbordarse (la emulación no mantiene el
+  ritmo) sigue la cantidad instantánea, tanto como haga falta, bajando el tono en vez de cortar.
+  Medido después en título, vídeo y Villa Raíz: velocidad dentro de ±0,05 % una vez estable.
+- **Reloj de los servicios periódicos.** El DSP, el VBlank y el HID programaban su siguiente
+  turno un periodo después del momento en que se les atendía, y se les atiende entre turnos del
+  planificador (hasta 100 000 ticks tarde). Con un hilo ocupando turnos enteros, como en el
+  vídeo, el DSP producía un 5,5 % menos de audio del debido (9,455 s por cada 10 s emulados) y el
+  VBlank iba hasta un 1 % lento. Ahora el siguiente turno se cuenta desde el momento debido
+  (`kitsune_kernel::next_period`); tras perder un periodo entero se vuelve a empezar desde el
+  presente. Medido: 30,002 s de audio en 30 s emulados del título; en el vídeo, lo mismo que en
+  el título para 10 s. Este cambio altera la temporización, así que los hashes de estado de
+  referencia anteriores ya no valen.
+
+No he podido escuchar el resultado: la corrección se apoya en las medidas de arriba. Si el
+título sigue sonando mal, falta por mirar el dispositivo de salida concreto (frecuencia, tamaño
+de bloque).
+
 ## Actualización 2026-12-04 (vídeo de apertura a tiempo real: CPU)
 
 El vídeo de apertura va ya al 100 % en `play` (antes al 50 %), medido 17 s desde un snapshot a

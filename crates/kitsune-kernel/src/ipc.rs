@@ -258,3 +258,16 @@ pub trait HleService {
         Ok(None)
     }
 }
+
+/// When a periodic service that was due at `due` and got polled at `now` is due next: one
+/// `period` after `due`, so that being polled late (services are polled between scheduling
+/// turns) does not stretch its period. After missing a whole period it starts over from `now`
+/// instead of catching up.
+pub fn next_period(due: u64, now: u64, period: u64) -> u64 {
+    let next = due.saturating_add(period);
+    if next > now {
+        next
+    } else {
+        now.saturating_add(period)
+    }
+}

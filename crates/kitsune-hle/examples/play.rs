@@ -30,7 +30,7 @@ use kitsune_formats::SeekSource;
 use kitsune_formats::ncch::Ncch;
 use kitsune_formats::ncsd::Ncsd;
 use kitsune_hle::RomImage;
-use kitsune_hle::audio::{SAMPLE_RATE, SharedAudio};
+use kitsune_hle::audio::{Playback, SharedAudio};
 use kitsune_hle::gsp::{SharedFrames, TICKS_PER_FRAME};
 use kitsune_hle::hid::{InputScript, button};
 use kitsune_kernel::{Kernel, KernelConfig, RunOutcome, ThreadState, Wait};
@@ -328,9 +328,8 @@ fn open_speaker(sink: SharedAudio) -> Result<cpal::Stream, String> {
     Ok(stream)
 }
 
-/// Builds the output stream for one device sample type. The callback resamples the DSP's
-/// 32728 Hz stereo to the device rate by linear interpolation, following the pace at which the
-/// emulation produces it, and plays silence when there is nothing queued.
+/// Builds the output stream for one device sample type; [`Playback`] does the resampling and
+/// follows the pace at which the emulation produces sound.
 fn speaker_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -340,65 +339,19 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let channels = usize::from(config.channels).max(1);
-    let step = f64::from(SAMPLE_RATE) / f64::from(config.sample_rate);
-    // Queue levels, in samples (two per stereo frame). `target` (100 ms) is what the playback
-    // speed steers towards; above `high` the oldest samples are skipped.
-    let target = SAMPLE_RATE as usize / 5;
-    let high = SAMPLE_RATE as usize;
-    let (mut previous, mut next, mut phase) = ([0f32; 2], [0f32; 2], 0f64);
-    // Playback speed relative to the DSP's rate. When the emulation runs slower than the console
-    // the queue drains, and the sound is slowed down with it (lower pitch) instead of breaking up.
-    let mut speed = 1f64;
-    // After running dry, stay silent until half the target is queued again.
-    let mut starved = true;
+    let mut playback = Playback::new(config.sample_rate);
+    let mut mixed: Vec<f32> = Vec::new();
     device
         .build_output_stream(
             *config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                let mut queue = sink.lock().ok();
-                let fill = queue.as_ref().map_or(0, |q| q.len());
-                if let Some(q) = queue.as_mut()
-                    && fill > high
-                {
-                    q.drain(..(fill - target) & !1);
+                mixed.resize(data.len(), 0.0);
+                match sink.lock() {
+                    Ok(mut queue) => playback.render(&mut queue, &mut mixed, channels),
+                    Err(_) => mixed.fill(0.0),
                 }
-                if starved && fill >= target / 2 {
-                    (starved, speed) = (false, 1.0);
-                }
-                if starved {
-                    (previous, next) = ([0.0; 2], [0.0; 2]);
-                    data.fill(T::from_sample(0f32));
-                    return;
-                }
-                let wanted = (fill.min(high) as f64 / target as f64).clamp(0.3, 1.05);
-                speed += (wanted - speed) * 0.05;
-                let step = step * speed;
-                for frame in data.chunks_mut(channels) {
-                    phase += step;
-                    while phase >= 1.0 {
-                        phase -= 1.0;
-                        previous = next;
-                        let mut pull = || queue.as_mut().and_then(|q| q.pop_front());
-                        next = match (pull(), pull()) {
-                            (Some(l), Some(r)) => [f32::from(l) / 32768.0, f32::from(r) / 32768.0],
-                            _ => {
-                                starved = true;
-                                [0.0; 2]
-                            }
-                        };
-                    }
-                    let t = phase as f32;
-                    let left = previous[0] + (next[0] - previous[0]) * t;
-                    let right = previous[1] + (next[1] - previous[1]) * t;
-                    for (i, out) in frame.iter_mut().enumerate() {
-                        let value = match (channels, i) {
-                            (1, _) => (left + right) / 2.0,
-                            (_, 0) => left,
-                            (_, 1) => right,
-                            _ => 0.0,
-                        };
-                        *out = T::from_sample(value);
-                    }
+                for (out, value) in data.iter_mut().zip(&mixed) {
+                    *out = T::from_sample(*value);
                 }
             },
             |e| eprintln!("audio output error: {e}"),

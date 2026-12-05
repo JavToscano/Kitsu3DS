@@ -15,6 +15,7 @@ mod state;
 mod svc;
 
 pub use handles::{CURRENT_PROCESS, CURRENT_THREAD, HandleTable, ObjId, Object, ResetType};
+pub use ipc::next_period;
 pub use ipc::{
     COMMAND_BUFFER_OFFSET, COMMAND_WORDS, GuestBuffer, HleService, IpcRequest, IpcResponse,
     ServiceContext,

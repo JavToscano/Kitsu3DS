@@ -520,7 +520,7 @@ impl HleService for Gsp {
                 self.deliver(ctx, client, Interrupt::Pdc0)?;
                 self.deliver(ctx, client, Interrupt::Pdc1)?;
             }
-            self.next_vblank = now + TICKS_PER_FRAME;
+            self.next_vblank = kitsune_kernel::next_period(self.next_vblank, now, TICKS_PER_FRAME);
         } else if retry_later {
             self.next_vblank = self.next_vblank.min(now + TICKS_PER_FRAME);
         }

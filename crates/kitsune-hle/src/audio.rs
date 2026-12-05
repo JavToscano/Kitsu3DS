@@ -33,6 +33,128 @@ pub fn push_frame(sink: &SharedAudio, left: &[i16], right: &[i16]) {
     queue.drain(..excess & !1);
 }
 
+/// Plays the DSP's output on a host device: resamples the queued 32728 Hz stereo to the device
+/// rate and follows the pace at which the emulation produces it.
+///
+/// The emulation delivers sound a video frame at a time while the device asks for it in its own
+/// blocks, so the amount queued swings by tens of milliseconds even when both run at exactly the
+/// same rate. Steering the playback speed by the instantaneous amount turns that swing into a
+/// constant wobble of the pitch. The speed therefore follows a slow average of the queue, and by
+/// at most 1 %; only when the queue is about to run dry or overflow (the emulation is not keeping
+/// the console's pace) does it follow the instantaneous amount, as far as it takes.
+#[derive(Debug, Clone)]
+pub struct Playback {
+    /// Source frames per device frame at normal speed.
+    step: f64,
+    device_rate: f64,
+    previous: [f32; 2],
+    next: [f32; 2],
+    phase: f64,
+    speed: f64,
+    /// Slow average of the queue length, in samples.
+    level: f64,
+    starved: bool,
+}
+
+impl Playback {
+    /// Queue length the speed steers towards, in samples (two per stereo frame): 100 ms.
+    pub const TARGET: usize = SAMPLE_RATE as usize / 5;
+    /// Above this many queued samples the oldest are skipped down to the target.
+    pub const HIGH: usize = SAMPLE_RATE as usize;
+    /// Time constant of the queue average, in seconds.
+    const AVERAGE: f64 = 1.0;
+
+    /// A player for a device running at `device_rate` Hz. It starts silent until enough is queued.
+    pub fn new(device_rate: u32) -> Self {
+        Self {
+            step: f64::from(SAMPLE_RATE) / f64::from(device_rate.max(1)),
+            device_rate: f64::from(device_rate.max(1)),
+            previous: [0.0; 2],
+            next: [0.0; 2],
+            phase: 0.0,
+            speed: 1.0,
+            level: Self::TARGET as f64,
+            starved: true,
+        }
+    }
+
+    /// Current playback speed relative to the DSP's rate.
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    /// Whether it is silent, waiting for the queue to fill.
+    pub fn is_starved(&self) -> bool {
+        self.starved
+    }
+
+    /// The speed to steer towards with `fill` samples queued, and how fast to get there (the
+    /// share of the difference to cover per block).
+    fn wanted(&self, fill: usize) -> (f64, f64) {
+        let target = Self::TARGET as f64;
+        let gentle = 1.0 + 0.02 * (self.level / target - 1.0).clamp(-0.5, 0.5);
+        let now = fill as f64 / target;
+        if now < 0.7 {
+            // Running dry: slow down (lower pitch) rather than break up. 0.99 at 0.7, 0.3 at 0.3.
+            (gentle.min((0.99 - (0.7 - now) * 1.725).max(0.3)), 0.3)
+        } else if now > 2.0 {
+            (gentle.max((1.01 + (now - 2.0) * 0.02).min(1.05)), 0.3)
+        } else {
+            (gentle, 0.05)
+        }
+    }
+
+    /// Fills `out` (interleaved, `channels` samples per frame, values in -1..1) from `queue`.
+    /// Mono devices get the mean of both sides; channels past the second stay silent.
+    pub fn render(&mut self, queue: &mut VecDeque<i16>, out: &mut [f32], channels: usize) {
+        let channels = channels.max(1);
+        let mut fill = queue.len();
+        if fill > Self::HIGH {
+            queue.drain(..(fill - Self::TARGET) & !1);
+            fill = queue.len();
+            self.level = fill as f64;
+        }
+        if self.starved && fill >= Self::TARGET {
+            (self.starved, self.speed, self.level) = (false, 1.0, fill as f64);
+        }
+        if self.starved {
+            (self.previous, self.next) = ([0.0; 2], [0.0; 2]);
+            out.fill(0.0);
+            return;
+        }
+        let seconds = (out.len() / channels) as f64 / self.device_rate;
+        self.level += (fill as f64 - self.level) * (seconds / Self::AVERAGE).min(1.0);
+        let (wanted, share) = self.wanted(fill);
+        self.speed += (wanted - self.speed) * share;
+        let step = self.step * self.speed;
+        for frame in out.chunks_mut(channels) {
+            self.phase += step;
+            while self.phase >= 1.0 {
+                self.phase -= 1.0;
+                self.previous = self.next;
+                self.next = match (queue.pop_front(), queue.pop_front()) {
+                    (Some(l), Some(r)) => [f32::from(l) / 32768.0, f32::from(r) / 32768.0],
+                    _ => {
+                        self.starved = true;
+                        [0.0; 2]
+                    }
+                };
+            }
+            let t = self.phase as f32;
+            let left = self.previous[0] + (self.next[0] - self.previous[0]) * t;
+            let right = self.previous[1] + (self.next[1] - self.previous[1]) * t;
+            for (i, sample) in frame.iter_mut().enumerate() {
+                *sample = match (channels, i) {
+                    (1, _) => (left + right) / 2.0,
+                    (_, 0) => left,
+                    (_, 1) => right,
+                    _ => 0.0,
+                };
+            }
+        }
+    }
+}
+
 /// How a buffer's bytes encode samples.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Codec {
@@ -238,5 +360,79 @@ mod tests {
         let q = sink.lock().unwrap();
         assert!(q.len() <= SINK_CAPACITY && q.len() % 2 == 0);
         assert_eq!((q[q.len() - 2], q[q.len() - 1]), (499, -499));
+    }
+
+    /// Runs `seconds` of playback on a 48 kHz device asking for 512 frames at a time while the
+    /// emulation delivers a video frame's worth of sound every `1 / pace` frames. Returns the
+    /// speeds seen after the first five seconds and how many blocks came out silent after them.
+    fn play(pace: f64, seconds: f64) -> (Vec<f64>, usize) {
+        let frame = 4_481_136.0 / 268_111_856.0;
+        let per_frame = (f64::from(SAMPLE_RATE) * frame).round() as usize;
+        let mut queue = VecDeque::new();
+        let mut playback = Playback::new(48_000);
+        let (mut now, mut next_frame) = (0.0, 0.0);
+        let (mut speeds, mut silent) = (Vec::new(), 0);
+        let mut out = [0f32; 1024];
+        while now < seconds {
+            now += 512.0 / 48_000.0;
+            while next_frame <= now {
+                queue.extend(std::iter::repeat_n(1000i16, per_frame * 2));
+                next_frame += frame / pace;
+            }
+            playback.render(&mut queue, &mut out, 2);
+            if now > 5.0 {
+                speeds.push(playback.speed());
+                silent += usize::from(playback.is_starved());
+            }
+        }
+        (speeds, silent)
+    }
+
+    #[test]
+    fn playback_holds_its_speed_steady_when_the_emulation_keeps_pace() {
+        let (speeds, silent) = play(1.0, 40.0);
+        assert_eq!(silent, 0);
+        let (low, high) = speeds
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(l, h), &s| (l.min(s), h.max(s)));
+        // Within a tenth of a percent of the mean (under two cents of pitch), and near 1.
+        assert!(high - low < 0.002, "speed wandered from {low} to {high}");
+        assert!((low - 1.0).abs() < 0.005 && (high - 1.0).abs() < 0.005);
+    }
+
+    #[test]
+    fn playback_slows_down_instead_of_breaking_up_when_the_emulation_is_slow() {
+        for pace in [0.5, 0.8] {
+            let (speeds, silent) = play(pace, 30.0);
+            assert_eq!(silent, 0, "pace {pace}");
+            let mean = speeds.iter().sum::<f64>() / speeds.len() as f64;
+            assert!((mean - pace).abs() < 0.02, "pace {pace}: mean speed {mean}");
+        }
+    }
+
+    #[test]
+    fn playback_waits_for_the_target_and_interpolates_between_samples() {
+        // A device at half the DSP's rate reads every second frame; at twice the rate it also
+        // reads the midpoints.
+        let ramp = |n: i16| -> VecDeque<i16> { (0..n).flat_map(|i| [i * 8, -i * 8]).collect() };
+        let mut playback = Playback::new(SAMPLE_RATE * 2);
+        let mut few = ramp(100);
+        let mut out = [1f32; 12];
+        playback.render(&mut few, &mut out, 2);
+        assert!(playback.is_starved() && out == [0.0; 12] && few.len() == 200);
+        let mut queue = ramp(Playback::TARGET as i16 / 2 + 1);
+        playback.render(&mut queue, &mut out, 2);
+        assert!(!playback.is_starved());
+        // Starts from silence, then walks the ramp half a source frame at a time.
+        let unit = 8.0 / 32768.0;
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        for (got, want) in left.iter().zip([0.0, 0.0, 0.0, 0.0, 0.5 * unit, unit]) {
+            assert!((got - want).abs() < unit / 100.0, "{left:?}");
+        }
+        assert!((out[11] + unit).abs() < unit / 100.0);
+        // Mono gets the mean of both sides.
+        let mut mono = [1f32; 4];
+        playback.render(&mut queue, &mut mono, 1);
+        assert_eq!(mono, [0.0; 4]);
     }
 }
