@@ -453,7 +453,31 @@ impl AddressSpace {
 
     /// Reads `len` bytes (read permission required on every page touched).
     pub fn read_bytes(&self, address: u32, len: usize) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::new();
+        self.read_into(address, len, &mut out)?;
+        Ok(out)
+    }
+
+    /// Hands `f` the `len` bytes at `address` where they are, a page's worth at a time and in
+    /// order, for a caller that only looks at them. After an error `f` has had what came
+    /// before it.
+    pub fn read_with(&self, address: u32, len: usize, mut f: impl FnMut(&[u8])) -> Result<()> {
+        let (mut a, mut left) = (address, len);
+        while left > 0 {
+            let off = (a % PAGE_SIZE) as usize;
+            let n = (PAGE - off).min(left);
+            f(&self.page(a, Perm::R, "read")?.data[off..off + n]);
+            a = a.wrapping_add(n as u32);
+            left -= n;
+        }
+        Ok(())
+    }
+
+    /// Reads `len` bytes into `out` in place of what it held, so that a caller that reads
+    /// often can keep one allocation. After an error `out` holds what was read up to it.
+    pub fn read_into(&self, address: u32, len: usize, out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        out.reserve(len);
         let mut a = address;
         while out.len() < len {
             let off = (a % PAGE_SIZE) as usize;
@@ -461,7 +485,7 @@ impl AddressSpace {
             out.extend_from_slice(&self.page(a, Perm::R, "read")?.data[off..off + n]);
             a = a.wrapping_add(n as u32);
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Writes bytes (write permission required on every page touched).

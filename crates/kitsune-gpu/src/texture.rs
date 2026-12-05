@@ -95,6 +95,8 @@ pub struct Texture {
     /// Every texel decoded to RGBA in 0.0..=1.0, row-major (filled by [`Texture::new`]): what
     /// sampling works with, converted once instead of on every sample.
     decoded: Vec<[f32; 4]>,
+    /// [`Texture::data_hash`], once asked for.
+    hash: std::sync::OnceLock<u64>,
 }
 
 /// ETC1 intensity modifier tables.
@@ -181,6 +183,7 @@ impl Texture {
             height,
             data,
             decoded: Vec::new(),
+            hash: std::sync::OnceLock::new(),
         };
         let mut decoded = Vec::with_capacity(width * height);
         for y in 0..height {
@@ -190,6 +193,14 @@ impl Texture {
         }
         t.decoded = decoded;
         t
+    }
+
+    /// The hash of the raw bytes as the texture was made with them
+    /// ([`crate::pica::hw::hash_bytes`]), worked out the first time it is asked for.
+    pub fn data_hash(&self) -> u64 {
+        *self
+            .hash
+            .get_or_init(|| crate::pica::hw::hash_bytes(&self.data))
     }
 
     /// Every texel as RGBA bytes, row-major with the top row first (for uploading the texture

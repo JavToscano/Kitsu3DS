@@ -19,11 +19,10 @@ use crate::arena::Arena;
 use crate::asm::{Asm, Patch};
 use std::collections::HashMap;
 
-/// Registers in the file translated code works on: what an operand can name, at the number
-/// it names it by (inputs at 0x00, temporaries at 0x10, constants at 0x20), then the outputs.
-pub const FILE: usize = 256;
-/// Where the output registers are in the file.
-pub const OUTPUTS: usize = 0xA0;
+/// Registers in the file translated code works on: the temporaries at 0x10 (kept there only
+/// across a call to a function) and the constants at 0x20, each at the number an operand
+/// names it by. Inputs and outputs are given apart.
+pub const FILE: usize = 0xA0;
 
 /// A program and the constants that decide which of its instructions run.
 pub struct Program<'a> {
@@ -44,19 +43,28 @@ const MAX_FOLLOWED: usize = 6000;
 /// Most calls inside calls.
 const MAX_DEPTH: usize = 24;
 
-// Host registers. x0 is the register file; the rest hold the program's address registers and
-// comparison flags, and scratch values (x16 the address of a function called).
-const A0: u32 = 1;
-const A1: u32 = 2;
-const CMP_X: u32 = 3;
-const CMP_Y: u32 = 4;
+// Host registers. x0 is the register file, x1 the inputs and x2 the outputs; the rest hold the
+// program's address registers and comparison flags, and scratch values (x16 the address of a
+// function called).
+const INPUT: u32 = 1;
+const OUTPUT: u32 = 2;
+const A0: u32 = 11;
+const A1: u32 = 12;
+const CMP_X: u32 = 13;
+const CMP_Y: u32 = 14;
 const W: u32 = 9;
 const INDEX: u32 = 10;
-// Vector registers: three for operands and results, three scratch, four constants.
+// Vector registers: 0 to 2 and 6 for operands and results, 3 to 5 scratch, four constants,
+// and one for each temporary the program uses.
 const MIN: u32 = 16;
 const ONE: u32 = 17;
 const SIGN: u32 = 18;
 const INF: u32 = 19;
+/// The vector registers given to the program's temporaries, in the order they are first
+/// used. The last four are the caller's to keep (their lower halves), and are saved if used.
+const TEMPORARIES: [u32; 16] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11];
+/// How many of [`TEMPORARIES`] need no saving.
+const FREE_TEMPORARIES: usize = 12;
 
 /// A jump whose target is not known yet.
 enum Jump {
@@ -66,6 +74,14 @@ enum Jump {
 
 /// Why a program is not translated: nothing to report, the executor runs it.
 struct Refused;
+
+/// A product whose result had a NaN in it: the jump to where that is looked into, where to
+/// come back to, and the registers of the two factors.
+struct Product {
+    from: Patch,
+    back: usize,
+    factors: (u32, u32),
+}
 
 struct Translator<'a> {
     p: &'a Program<'a>,
@@ -77,9 +93,10 @@ struct Translator<'a> {
     exits: Vec<Jump>,
     /// For each loop being translated, the jumps out of it.
     loops: Vec<Vec<Jump>>,
-    /// Products that came out as NaN go here to see whether they are zero by the console's
-    /// rules: the jump and where to come back to.
-    products: Vec<(Patch, usize)>,
+    products: Vec<Product>,
+    /// The vector register of each temporary used so far, and how many are.
+    temporaries: [Option<u32>; 16],
+    given: usize,
     /// The loop counter register, when every way to here leaves the same number in it.
     al: Option<i32>,
     followed: usize,
@@ -93,6 +110,14 @@ struct Src {
     idx: u32,
     selector: u32,
     negate: bool,
+}
+
+impl Src {
+    /// Whether what is read is a temporary as it is: a number a write has already made
+    /// free of negative zeros and subnormals.
+    fn clean(&self) -> bool {
+        (0x10..0x20).contains(&self.reg) && !self.negate
+    }
 }
 
 impl Translator<'_> {
@@ -143,112 +168,175 @@ impl Translator<'_> {
         }
     }
 
-    /// Calls `function` on the first component of vector register 0, which gets the result.
-    /// What a called function may change and this code needs after is put on the stack or
-    /// made again.
-    fn call(&mut self, function: extern "C" fn(f32) -> f32) {
-        self.a.push_pair(0, 1, 48);
-        self.a.store_pair(2, 3, 16);
-        self.a.store_pair(4, 30, 32);
-        self.a.mov_imm_x(16, function as usize as u64);
-        self.a.blr(16);
-        self.a.load_pair(2, 3, 16);
-        self.a.load_pair(4, 30, 32);
-        self.a.pop_pair(0, 1, 48);
-        self.constants();
+    /// The vector register of temporary `t`. A program that follows only forwards reaches a
+    /// temporary's first use here before any other use of it when it runs, so one never
+    /// used so far still holds the zero it starts with.
+    fn temporary(&mut self, t: u32) -> u32 {
+        let t = (t & 15) as usize;
+        *self.temporaries[t].get_or_insert_with(|| {
+            self.given += 1;
+            TEMPORARIES[self.given - 1]
+        })
     }
 
-    /// The register `s` names into vector register `rd`, with its components chosen and its
-    /// sign as the descriptor says.
-    fn read(&mut self, s: Src, rd: u32) -> Result<(), Refused> {
-        // Only constants are moved by an address register.
-        let idx = if s.reg >= 0x20 { s.idx } else { 0 };
-        let moved = |offset: i32| {
-            let mut c = s.reg as i32 - 0x20;
-            if (-128..=127).contains(&offset) {
-                c = (c + offset) & 0x7F;
-            }
-            (0x20 + c) as u32
-        };
-        match idx {
-            0 => self.a.word(0x3DC0_0000 | (s.reg << 10) | rd),
-            3 => {
-                let at = moved(self.al.ok_or(Refused)?);
-                self.a.word(0x3DC0_0000 | (at << 10) | rd);
-            }
-            _ => {
-                let address = if idx == 1 { A0 } else { A1 };
-                // The register as named if the address register is outside -128..=127.
-                self.a.mov_imm(INDEX, s.reg);
-                self.a.add_imm(W, address, 128, false, false);
-                self.a.add_imm(31, W, 256, true, true);
-                let outside = self.a.b_cond(2);
-                self.a.add_imm(INDEX, address, s.reg - 0x20, false, false);
-                self.a.word(0x1200_1800 | (INDEX << 5) | INDEX);
-                self.a.add_imm(INDEX, INDEX, 0x20, false, false);
-                self.a.land(outside);
-                self.a.word(0x3CE0_7800 | (INDEX << 16) | rd);
-            }
+    /// Calls `function` on the first component of vector register 0, which gets the result.
+    /// What a called function may change and this code needs after is put on the stack or in
+    /// the register file, or made again.
+    fn call(&mut self, function: extern "C" fn(f32) -> f32) {
+        // Every temporary, so that none is first used after this with a register the
+        // function has changed.
+        let hosts: Vec<u32> = (0..16).map(|t| self.temporary(t)).collect();
+        for (t, host) in hosts.iter().enumerate() {
+            self.a.word(0x3D80_0000 | ((0x10 + t as u32) << 10) | host);
+        }
+        self.a.push_pair(0, 1, 64);
+        self.a.store_pair(2, A0, 16);
+        self.a.store_pair(A1, CMP_X, 32);
+        self.a.store_pair(CMP_Y, 30, 48);
+        self.a.mov_imm_x(16, function as usize as u64);
+        self.a.blr(16);
+        self.a.load_pair(2, A0, 16);
+        self.a.load_pair(A1, CMP_X, 32);
+        self.a.load_pair(CMP_Y, 30, 48);
+        self.a.pop_pair(0, 1, 64);
+        self.constants();
+        for (t, host) in hosts.iter().enumerate() {
+            self.a.word(0x3DC0_0000 | ((0x10 + t as u32) << 10) | host);
+        }
+    }
+
+    /// The vector register that holds what `s` names, with its components chosen and its
+    /// sign as the descriptor says: a temporary's own register when it is read as it is,
+    /// `scratch` otherwise. Uses vector register 5.
+    fn read(&mut self, s: Src, scratch: u32) -> Result<u32, Refused> {
+        let mut at = scratch;
+        match s.reg {
+            0x00..=0x0F => self
+                .a
+                .word(0x3DC0_0000 | (s.reg << 10) | (INPUT << 5) | scratch),
+            0x10..=0x1F => at = self.temporary(s.reg - 0x10),
+            // Constants, which an address register can move.
+            _ => match s.idx {
+                0 => self.a.word(0x3DC0_0000 | (s.reg << 10) | scratch),
+                3 => {
+                    let offset = self.al.ok_or(Refused)?;
+                    let mut c = s.reg as i32 - 0x20;
+                    if (-128..=127).contains(&offset) {
+                        c = (c + offset) & 0x7F;
+                    }
+                    self.a
+                        .word(0x3DC0_0000 | ((0x20 + c as u32) << 10) | scratch);
+                }
+                idx => {
+                    // (An address register outside -128..=127 is kept as zero: see `address`.)
+                    let address = if idx == 1 { A0 } else { A1 };
+                    self.a.add_imm(INDEX, address, s.reg - 0x20, false, false);
+                    self.a.word(0x1200_1800 | (INDEX << 5) | INDEX);
+                    self.a.add_imm(INDEX, INDEX, 0x20, false, false);
+                    self.a.word(0x3CE0_7800 | (INDEX << 16) | scratch);
+                }
+            },
         }
         if s.selector != 0x1B {
-            // The four bytes of component c are 4c to 4c + 3.
-            let from =
-                [6, 4, 2, 0].map(|shift| 0x0302_0100 + 0x0404_0404 * ((s.selector >> shift) & 3));
-            self.constant(5, from);
-            self.v3(0x4E00_0000, rd, rd, 5);
+            let from = [6, 4, 2, 0].map(|shift| (s.selector >> shift) & 3);
+            if from == [from[0]; 4] {
+                // One component in all four.
+                self.v2(0x4E04_0400 | (from[0] << 19), scratch, at);
+            } else {
+                // The four bytes of component c are 4c to 4c + 3.
+                self.constant(5, from.map(|c| 0x0302_0100 + 0x0404_0404 * c));
+                self.v3(0x4E00_0000, scratch, at, 5);
+            }
+            at = scratch;
         }
         if s.negate {
-            self.v3(0x6E20_1C00, rd, rd, SIGN);
+            self.v3(0x6E20_1C00, scratch, at, SIGN);
+            at = scratch;
         }
-        Ok(())
+        Ok(at)
     }
 
     /// Writes vector register `rs` to the components of register `dst` that `mask` says,
-    /// without negative zeros or subnormals. Uses vector registers 3 to 5.
-    fn write(&mut self, dst: u32, mask: u32, rs: u32) {
-        let place = if dst < 0x10 {
-            OUTPUTS as u32 + dst
-        } else {
-            dst
-        };
+    /// first made free of negative zeros and subnormals unless `clean` says it is. Uses
+    /// vector registers 3 to 5.
+    fn write(&mut self, dst: u32, mask: u32, rs: u32, clean: bool) {
         if mask == 0 {
             return;
         }
-        self.v2(0x4EA0_F800, 3, rs);
-        self.v3(0x6EA0_E400, 3, MIN, 3);
-        self.v3(0x4E60_1C00, rs, rs, 3);
-        if mask == 0xF {
-            self.a.word(0x3D80_0000 | (place << 10) | rs);
-            return;
+        let to = (dst >= 0x10).then(|| self.temporary(dst - 0x10));
+        // Zero where the number is smaller than the smallest normal one (a NaN is not).
+        let cleaned = |t: &mut Self, rd: u32| {
+            t.v3(0x6EA0_EC00, 3, MIN, rs);
+            t.v3(0x4E60_1C00, rd, rs, 3);
+            rd
+        };
+        let chosen = |t: &mut Self| {
+            t.constant(
+                5,
+                [8, 4, 2, 1].map(|bit| if mask & bit != 0 { u32::MAX } else { 0 }),
+            )
+        };
+        match (to, mask == 0xF) {
+            (Some(to), true) => {
+                if !clean {
+                    cleaned(self, to);
+                } else if to != rs {
+                    self.v3(0x4EA0_1C00, to, rs, rs);
+                }
+            }
+            (Some(to), false) => {
+                let from = if clean { rs } else { cleaned(self, 4) };
+                chosen(self);
+                self.v3(0x6EA0_1C00, to, from, 5);
+            }
+            (None, true) => {
+                let from = if clean { rs } else { cleaned(self, 4) };
+                self.a
+                    .word(0x3D80_0000 | (dst << 10) | (OUTPUT << 5) | from);
+            }
+            (None, false) => {
+                let from = if clean { rs } else { cleaned(self, 4) };
+                self.a.word(0x3DC0_0000 | (dst << 10) | (OUTPUT << 5) | 3);
+                chosen(self);
+                self.v3(0x6EA0_1C00, 3, from, 5);
+                self.a.word(0x3D80_0000 | (dst << 10) | (OUTPUT << 5) | 3);
+            }
         }
-        self.a.word(0x3DC0_0000 | (place << 10) | 4);
-        self.constant(
-            5,
-            [8, 4, 2, 1].map(|bit| if mask & bit != 0 { u32::MAX } else { 0 }),
-        );
-        self.v3(0x6EA0_1C00, 4, rs, 5);
-        self.a.word(0x3D80_0000 | (place << 10) | 4);
     }
 
-    /// The products of vector registers 0 and 1 into 2, by the console's rules: infinity
+    /// Sets address register `to` from the first component of vector register `from`,
+    /// towards zero. A number outside -128..=127 moves no constant, which is what zero does:
+    /// zero is kept in its place, and a read needs no test.
+    fn address(&mut self, to: u32, from: u32) {
+        self.v2(0x1E38_0000, to, from);
+        self.a.add_imm(W, to, 128, false, false);
+        self.a.add_imm(31, W, 256, true, true);
+        // Itself if lower (unsigned), zero otherwise.
+        self.a.word(0x1A9F_3000 | (to << 5) | to);
+    }
+
+    /// The products of vector registers `a` and `b` into 2, by the console's rules: infinity
     /// times zero is zero, and no negative zeros or subnormals.
-    fn multiply(&mut self) {
-        self.v3(0x6E20_DC00, 2, 0, 1);
+    fn multiply(&mut self, a: u32, b: u32) {
+        self.v3(0x6E20_DC00, 2, a, b);
         // All four are numbers if each equals itself.
         self.v3(0x4E20_E400, 3, 2, 2);
         self.v2(0x6EB1_A800, 3, 3);
         self.v2(0x1E26_0000, W, 3);
-        let odd = self.a.cbz(W);
-        self.products.push((odd, self.a.here()));
-        self.v2(0x4EA0_F800, 3, 2);
-        self.v3(0x6EA0_E400, 3, MIN, 3);
+        let from = self.a.cbz(W);
+        self.products.push(Product {
+            from,
+            back: self.a.here(),
+            factors: (a, b),
+        });
+        self.v3(0x6EA0_EC00, 3, MIN, 2);
         self.v3(0x4E60_1C00, 2, 2, 3);
     }
 
-    /// The sum of the first `n` products of vector registers 0 and 1, added in order, in
+    /// The sum of the first `n` products of vector registers `a` and `b`, added in order, in
     /// every component of 2.
-    fn dot(&mut self, n: u32) {
-        self.multiply();
+    fn dot(&mut self, n: u32, a: u32, b: u32) {
+        self.multiply(a, b);
         self.v2(0x5E04_0400, 3, 2);
         for lane in 1..n {
             self.v2(0x5E04_0400 | (lane << 19), 4, 2);
@@ -449,7 +537,7 @@ impl Translator<'_> {
 
     fn compare(&mut self, w: u32) -> Result<(), Refused> {
         let d = self.p.desc[(w & 0x7F) as usize];
-        self.read(
+        let a = self.read(
             Src {
                 reg: (w >> 12) & 0x7F,
                 idx: (w >> 19) & 3,
@@ -458,7 +546,7 @@ impl Translator<'_> {
             },
             0,
         )?;
-        self.read(
+        let b = self.read(
             Src {
                 reg: (w >> 7) & 0x1F,
                 idx: 0,
@@ -477,10 +565,10 @@ impl Translator<'_> {
             }
             _ => t.a.mov_imm(to, 1),
         };
-        self.v3(0x1E20_2000, 0, 0, 1);
+        self.v3(0x1E20_2000, 0, a, b);
         set(self, (w >> 24) & 7, CMP_X);
-        self.v2(0x5E0C_0400, 3, 0);
-        self.v2(0x5E0C_0400, 4, 1);
+        self.v2(0x5E0C_0400, 3, a);
+        self.v2(0x5E0C_0400, 4, b);
         self.v3(0x1E20_2000, 0, 3, 4);
         set(self, (w >> 21) & 7, CMP_Y);
         Ok(())
@@ -503,12 +591,12 @@ impl Translator<'_> {
             selector: (d >> (at + 1)) & 0xFF,
             negate: (d >> at) & 1 != 0,
         };
-        self.read(src(s1, 0, 4), 0)?;
-        self.read(src(s2, i2, 13), 1)?;
-        self.read(src(s3, i3, 22), 6)?;
-        self.multiply();
-        self.v3(0x4E20_D400, 2, 2, 6);
-        self.write((w >> 24) & 0x1F, d & 0xF, 2);
+        let a = self.read(src(s1, 0, 4), 0)?;
+        let b = self.read(src(s2, i2, 13), 1)?;
+        let c = self.read(src(s3, i3, 22), 6)?;
+        self.multiply(a, b);
+        self.v3(0x4E20_D400, 2, 2, c);
+        self.write((w >> 24) & 0x1F, d & 0xF, 2, false);
         Ok(())
     }
 
@@ -527,105 +615,112 @@ impl Translator<'_> {
         } else {
             ((w >> 12) & 0x7F, (w >> 7) & 0x1F, (w >> 19) & 3, 0)
         };
-        let a = Src {
+        let first = Src {
             reg: r1,
             idx: i1,
             selector: (d >> 5) & 0xFF,
             negate: (d >> 4) & 1 != 0,
         };
-        let b = Src {
+        let second = Src {
             reg: r2,
             idx: i2,
             selector: (d >> 14) & 0xFF,
             negate: (d >> 13) & 1 != 0,
         };
         let (dst, mask) = ((w >> 21) & 0x1F, d & 0xF);
-        self.read(a, 0)?;
+        let a = self.read(first, 0)?;
         let two = !matches!(op, 0x05 | 0x06 | 0x0B | 0x0E | 0x0F | 0x12 | 0x13);
-        if two {
-            self.read(b, 1)?;
-        }
-        let result = match op {
+        let b = if two { self.read(second, 1)? } else { 1 };
+        // The register the result is in, and whether it is free of negative zeros and
+        // subnormals as it stands.
+        let (result, clean) = match op {
             0x00 => {
-                self.v3(0x4E20_D400, 2, 0, 1);
-                2
+                self.v3(0x4E20_D400, 2, a, b);
+                (2, false)
             }
             0x01 => {
-                self.dot(3);
-                2
+                self.dot(3, a, b);
+                (2, false)
             }
             0x02 => {
-                self.dot(4);
-                2
+                self.dot(4, a, b);
+                (2, false)
             }
             0x03 | 0x18 => {
                 // The first operand with one as its last component.
-                self.v2(0x6E1C_6400, 0, ONE);
-                self.dot(4);
-                2
+                if a != 0 {
+                    self.v3(0x4EA0_1C00, 0, a, a);
+                }
+                self.v2(0x6E1C_0400, 0, ONE);
+                self.dot(4, 0, b);
+                (2, false)
             }
             0x05 | 0x06 => {
                 // Two to the power of the first component, or its logarithm, in all four.
+                if a != 0 {
+                    self.v3(0x4EA0_1C00, 0, a, a);
+                }
                 self.call(if op == 0x05 { exp2 } else { log2 });
                 self.v2(0x4E04_0400, 2, 0);
-                2
+                (2, false)
             }
             0x08 => {
-                self.multiply();
-                2
+                self.multiply(a, b);
+                (2, true)
             }
+            // One where the first is at least (less than) the second, zero elsewhere.
             0x09 | 0x1A => {
-                self.v3(0x6E20_E400, 2, 0, 1);
+                self.v3(0x6E20_E400, 2, a, b);
                 self.v3(0x4E20_1C00, 2, 2, ONE);
-                2
+                (2, true)
             }
             0x0A | 0x1B => {
-                self.v3(0x6EA0_E400, 2, 1, 0);
+                self.v3(0x6EA0_E400, 2, b, a);
                 self.v3(0x4E20_1C00, 2, 2, ONE);
-                2
+                (2, true)
             }
             0x0B => {
-                self.v2(0x4E21_9800, 2, 0);
-                2
+                self.v2(0x4E21_9800, 2, a);
+                (2, false)
             }
             // The first where it is greater (less), the second elsewhere.
             0x0C => {
-                self.v3(0x6EA0_E400, 2, 0, 1);
-                self.v3(0x6E60_1C00, 2, 0, 1);
-                2
+                self.v3(0x6EA0_E400, 2, a, b);
+                self.v3(0x6E60_1C00, 2, a, b);
+                (2, false)
             }
             0x0D => {
-                self.v3(0x6EA0_E400, 2, 1, 0);
-                self.v3(0x6E60_1C00, 2, 0, 1);
-                2
+                self.v3(0x6EA0_E400, 2, b, a);
+                self.v3(0x6E60_1C00, 2, a, b);
+                (2, false)
             }
             0x0E | 0x0F => {
                 // One over the number, or over its square root; infinity for either zero.
                 if op == 0x0F {
-                    self.v2(0x6EA1_F800, 2, 0);
+                    self.v2(0x6EA1_F800, 2, a);
                     self.v3(0x6E20_FC00, 2, ONE, 2);
                 } else {
-                    self.v3(0x6E20_FC00, 2, ONE, 0);
+                    self.v3(0x6E20_FC00, 2, ONE, a);
                 }
-                self.v2(0x4EA0_D800, 3, 0);
+                self.v2(0x4EA0_D800, 3, a);
                 self.v3(0x6EA0_1C00, 2, INF, 3);
                 self.v2(0x4E04_0400, 2, 2);
-                2
+                (2, false)
             }
             0x12 => {
                 // The address registers from the first two components, towards zero.
                 if mask & 8 != 0 {
-                    self.v2(0x1E38_0000, A0, 0);
+                    self.address(A0, a);
                 }
                 if mask & 4 != 0 {
-                    self.v2(0x5E0C_0400, 3, 0);
-                    self.v2(0x1E38_0000, A1, 3);
+                    self.v2(0x5E0C_0400, 3, a);
+                    self.address(A1, 3);
                 }
                 return Ok(());
             }
-            _ => 0,
+            _ => (a, first.clean()),
         };
-        self.write(dst, mask, result);
+        self.write(dst, mask, result, clean);
         Ok(())
     }
 }
@@ -667,35 +762,40 @@ impl ShaderCode {
             exits: Vec::new(),
             loops: Vec::new(),
             products: Vec::new(),
+            temporaries: [None; 16],
+            given: 0,
             al: Some(0),
             followed: 0,
             depth: 0,
         };
-        // The address registers and the comparison flags start cleared.
-        for register in [A0, A1, CMP_X, CMP_Y] {
-            t.a.mov_imm(register, 0);
-        }
-        t.constants();
         t.range(program.entry, program.code.len()).ok()?;
         for jump in std::mem::take(&mut t.exits) {
             t.land(jump);
         }
+        // Temporaries past the free registers are in ones whose lower halves are the
+        // caller's.
+        let saved = t.given > FREE_TEMPORARIES;
+        if saved {
+            t.a.word(0x6D41_2FEA);
+            t.a.word(0x6CC2_27E8);
+        }
         t.a.ret();
-        // Products with a NaN among them: zero where one operand is an infinity and the
-        // other a zero.
-        for (from, back) in std::mem::take(&mut t.products) {
-            t.a.land(from);
-            t.v2(0x4EA0_F800, 3, 0);
+        // Products with a NaN among them: zero where one factor is an infinity and the other
+        // a zero.
+        for product in std::mem::take(&mut t.products) {
+            let (a, b) = product.factors;
+            t.a.land(product.from);
+            t.v2(0x4EA0_F800, 3, a);
             t.v3(0x4E20_E400, 3, 3, INF);
-            t.v2(0x4EA0_D800, 4, 1);
+            t.v2(0x4EA0_D800, 4, b);
             t.v3(0x4E20_1C00, 3, 3, 4);
-            t.v2(0x4EA0_F800, 4, 1);
+            t.v2(0x4EA0_F800, 4, b);
             t.v3(0x4E20_E400, 4, 4, INF);
-            t.v2(0x4EA0_D800, 5, 0);
+            t.v2(0x4EA0_D800, 5, a);
             t.v3(0x4E20_1C00, 4, 4, 5);
             t.v3(0x4EA0_1C00, 3, 3, 4);
             t.v3(0x4E60_1C00, 2, 2, 3);
-            let words = back as i64 - t.a.here() as i64;
+            let words = product.back as i64 - t.a.here() as i64;
             t.a.b(words);
         }
         // The constants, and the loads that reach them.
@@ -712,25 +812,48 @@ impl ShaderCode {
                 t.a.word(word);
             }
         }
+        // What comes before all that, now that the temporaries the program uses are known.
+        // Everything above reaches the rest of itself by distances, so it can be moved.
+        let body = std::mem::take(&mut t.a);
+        if saved {
+            t.a.word(0x6DBE_27E8);
+            t.a.word(0x6D01_2FEA);
+        }
+        // The address registers, the comparison flags and the temporaries start cleared.
+        for register in [A0, A1, CMP_X, CMP_Y] {
+            t.a.mov_imm(register, 0);
+        }
+        t.constants();
+        for host in &TEMPORARIES[..t.given] {
+            t.a.word(0x6F00_E400 | host);
+        }
+        t.a.code.extend(body.code);
         let mut arena = Arena::new(t.a.code.len())?;
         arena.push(&t.a.code)?;
         Some(ShaderCode { arena })
     }
 
-    /// Runs the program once on `file`: the inputs, cleared temporaries, the constants and
-    /// cleared outputs go in, the outputs come out (and the temporaries as the program
-    /// left them).
-    pub fn run(&self, file: &mut [[f32; 4]; FILE]) {
-        // SAFETY: the mapping holds a complete function made by `translate`, which takes the
-        // address of a register file in x0 by the C convention, uses only registers a callee
-        // may change, calls nothing but `exp2` and `log2` above (with the stack pointer a
-        // multiple of sixteen, and keeping its own return address) and returns. It reads and writes memory only through
-        // that address, at register numbers below `FILE`: an operand's number is at most
-        // 0x7F as an instruction holds it, 0x20 to 0x9F once an address register moves it,
-        // and a destination's at most 0xAF. `file` is exclusively borrowed for the call.
+    /// Runs the program once: `file` holds the constants at the numbers operands name them
+    /// by, `input` the vertex, and `output` starts cleared and gets what the program writes.
+    pub fn run(
+        &self,
+        file: &mut [[f32; 4]; FILE],
+        input: &[[f32; 4]; 16],
+        output: &mut [[f32; 4]; 16],
+    ) {
+        // SAFETY: the mapping holds a complete function made by `translate`, which takes
+        // three addresses by the C convention, uses only registers a callee may change or
+        // saves and restores the ones it may not, calls nothing but `exp2` and `log2` above
+        // (with the stack pointer a multiple of sixteen, and keeping its own return address)
+        // and returns. It reads memory only through `input`, at register numbers below 16,
+        // and `file`, at 0x20 to 0x9F (a constant's number, also once an address register
+        // moves it) and at 0x10 to 0x1F (temporaries, written and read back around a call);
+        // it writes only those temporaries and `output`, at numbers below 16. The three are
+        // borrowed for the call as those uses need.
         unsafe {
-            let entry: extern "C" fn(*mut [f32; 4]) = std::mem::transmute(self.arena.address(0));
-            entry(file.as_mut_ptr());
+            let entry: extern "C" fn(*mut [f32; 4], *const [f32; 4], *mut [f32; 4]) =
+                std::mem::transmute(self.arena.address(0));
+            entry(file.as_mut_ptr(), input.as_ptr(), output.as_mut_ptr());
         }
     }
 }

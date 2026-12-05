@@ -714,30 +714,25 @@ impl Shader {
 /// Runs a program's host code many times, as [`Runner`] runs the program itself.
 pub struct NativeRunner<'a> {
     code: &'a Native,
-    file: [[f32; 4]; 256],
+    /// The constants, where the code looks for them.
+    file: [[f32; 4]; kitsune_jit::shader::FILE],
 }
 
 impl<'a> NativeRunner<'a> {
     /// A runner of `code`, which is `shader` translated, with the float constants `shader`
     /// has now.
     pub fn new(code: &'a Native, shader: &Shader) -> Self {
-        let mut file = [[0.0; 4]; 256];
+        let mut file = [[0.0; 4]; kitsune_jit::shader::FILE];
         file[0x20..0x20 + FLOAT_UNIFORMS].copy_from_slice(&shader.float_uniforms);
-        for ones in &mut file[0x20 + FLOAT_UNIFORMS..OUTPUTS] {
+        for ones in &mut file[0x20 + FLOAT_UNIFORMS..] {
             *ones = [1.0; 4];
         }
         Self { code, file }
     }
 
-    /// What [`Runner::shade`] gives.
-    pub fn shade(&mut self, input: &[[f32; 4]; 16]) -> [[f32; 4]; 16] {
-        self.file[..16].copy_from_slice(input);
-        self.file[16..32].fill([0.0; 4]);
-        self.file[OUTPUTS..OUTPUTS + 16].fill([0.0; 4]);
-        self.code.run(&mut self.file);
-        let mut out = [[0.0; 4]; 16];
-        out.copy_from_slice(&self.file[OUTPUTS..OUTPUTS + 16]);
-        out
+    /// What [`Runner::shade`] gives, into `output`, which must come cleared.
+    pub fn shade(&mut self, input: &[[f32; 4]; 16], output: &mut [[f32; 4]; 16]) {
+        self.code.run(&mut self.file, input, output);
     }
 }
 
@@ -1400,8 +1395,10 @@ mod tests {
                 let bits = |regs: &[[f32; 4]; 16]| {
                     regs.map(|v| v.map(|c| if c.is_nan() { u32::MAX } else { c.to_bits() }))
                 };
+                let mut output = [[0.0; 4]; 16];
+                native.shade(&input, &mut output);
                 assert_eq!(
-                    bits(&native.shade(&input)),
+                    bits(&output),
                     bits(&runner.shade(&input)),
                     "{round}/{vertex}"
                 );

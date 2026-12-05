@@ -302,7 +302,7 @@ pub struct ScreenSource {
 
 /// What is known about a surface the backend holds: its size, how many bytes a pixel takes in
 /// memory, and the hash of the bytes memory held when the surface was last in step with it.
-type Known = (usize, usize, usize, u64);
+pub(super) type Known = (usize, usize, usize, u64);
 
 /// A screen image larger than the console's, taken from a backend surface by a display transfer.
 struct ScaledScreen {
@@ -544,18 +544,96 @@ impl Tracking {
     }
 }
 
+/// A fast 64-bit hash of bytes given a piece at a time, to notice when memory no longer holds
+/// what was written to it. However the bytes are cut into pieces, the hash is the same.
+struct Hashing {
+    /// Four sums side by side, each over every fourth word: one sum waits for its last
+    /// multiplication before the next, and a surface is hundreds of kilobytes.
+    lanes: [u64; 4],
+    /// Bytes given that do not yet make four words.
+    held: [u8; 32],
+    holding: usize,
+    len: usize,
+}
+
+impl Hashing {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    fn new() -> Self {
+        let k = Self::K;
+        Self {
+            lanes: [k, k.rotate_left(16), k.rotate_left(32), k.rotate_left(48)],
+            held: [0; 32],
+            holding: 0,
+            len: 0,
+        }
+    }
+
+    fn step(h: u64, w: u64) -> u64 {
+        (h ^ w).wrapping_mul(Self::K).rotate_left(27)
+    }
+
+    fn blocks(&mut self, blocks: &[[u8; 32]]) {
+        let mut lanes = self.lanes;
+        for block in blocks {
+            let (four, _) = block.as_chunks::<8>();
+            for (lane, w) in lanes.iter_mut().zip(four) {
+                *lane = Self::step(*lane, u64::from_le_bytes(*w));
+            }
+        }
+        self.lanes = lanes;
+    }
+
+    fn update(&mut self, mut bytes: &[u8]) {
+        self.len += bytes.len();
+        if self.holding > 0 {
+            let take = (32 - self.holding).min(bytes.len());
+            self.held[self.holding..self.holding + take].copy_from_slice(&bytes[..take]);
+            self.holding += take;
+            bytes = &bytes[take..];
+            if self.holding < 32 {
+                return;
+            }
+            let block = self.held;
+            self.blocks(&[block]);
+            self.holding = 0;
+        }
+        let (blocks, rest) = bytes.as_chunks::<32>();
+        self.blocks(blocks);
+        self.held[..rest.len()].copy_from_slice(rest);
+        self.holding = rest.len();
+    }
+
+    fn finish(self) -> u64 {
+        let mut h = Self::K ^ self.len as u64;
+        for lane in self.lanes {
+            h = Self::step(h, lane);
+        }
+        let (words, rest) = self.held[..self.holding].as_chunks::<8>();
+        for w in words {
+            h = Self::step(h, u64::from_le_bytes(*w));
+        }
+        for &b in rest {
+            h = Self::step(h, u64::from(b));
+        }
+        h ^ (h >> 31)
+    }
+}
+
 /// A fast 64-bit hash of `bytes`, to notice when memory no longer holds what was written to it.
 pub fn hash_bytes(bytes: &[u8]) -> u64 {
-    const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut h = K ^ bytes.len() as u64;
-    let (words, rest) = bytes.as_chunks::<8>();
-    for w in words {
-        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(K).rotate_left(27);
-    }
-    for &b in rest {
-        h = (h ^ u64::from(b)).wrapping_mul(K).rotate_left(27);
-    }
-    h ^ (h >> 31)
+    let mut hashing = Hashing::new();
+    hashing.update(bytes);
+    hashing.finish()
+}
+
+/// [`hash_bytes`] of the `len` bytes of memory at `address`, if they can be read. The bytes
+/// are hashed where they are, not copied.
+pub(super) fn hash_memory(mem: &AddressSpace, address: u32, len: usize) -> Option<u64> {
+    let mut hashing = Hashing::new();
+    mem.read_with(address, len, |bytes| hashing.update(bytes))
+        .ok()?;
+    Some(hashing.finish())
 }
 
 /// The first `unit` bytes of `bytes`, if all of it is those bytes over and over.
@@ -594,28 +672,38 @@ impl Pica {
         self.backend.is_some()
     }
 
-    /// Binds the backend's colour surface for the target at `addr`, whose bytes in memory are
-    /// `raw`; `decode` turns them into pixels when the surface has to be filled from memory.
+    /// Whether the backend's colour surface for the target at `addr` holds what memory does,
+    /// going by the surface's shape and the `hash` of the bytes in memory.
+    pub(super) fn hw_color_current(&self, addr: u32, known: Known) -> bool {
+        self.hw.color.get(&addr) == Some(&known)
+    }
+
+    /// The same for the depth and stencil surface.
+    pub(super) fn hw_depth_current(&self, addr: u32, known: Known) -> bool {
+        self.hw.depth.get(&addr) == Some(&known)
+    }
+
+    /// Binds the backend's colour surface for the target at `addr`, of which `known` gives
+    /// the shape and the hash of its bytes in memory. `raw` is those bytes when the surface does not hold them already
+    /// ([`Pica::hw_color_current`]); `decode` turns them into pixels when the surface has to
+    /// be filled from them.
     pub(super) fn hw_bind_color(
         &mut self,
         addr: u32,
-        width: usize,
-        height: usize,
+        known: Known,
         format: PixelFormat,
-        raw: &[u8],
-        decode: impl FnOnce() -> Vec<[u8; 4]>,
+        raw: Option<&[u8]>,
+        decode: impl FnOnce(&[u8]) -> Vec<[u8; 4]>,
     ) {
         if self.backend.is_none() {
             return;
         }
-        let known = (width, height, format.bytes(), hash_bytes(raw));
-        let stale = self.hw.color.get(&addr) != Some(&known);
+        let (width, height, ..) = known;
         // Memory that holds one pixel all over (a buffer just cleared) needs no upload.
-        let fill = stale
-            .then(|| uniform(raw, format.bytes()))
-            .flatten()
+        let fill = raw
+            .and_then(|raw| uniform(raw, format.bytes()))
             .map(|pixel| format.read(pixel));
-        let upload = (stale && fill.is_none()).then(decode);
+        let upload = raw.filter(|_| fill.is_none()).map(decode);
         self.hw.color.insert(addr, known);
         // After the draws already queued, which go to the surfaces bound before.
         self.hw.pending.push_back(Pending::Color {
@@ -633,34 +721,26 @@ impl Pica {
     pub(super) fn hw_bind_depth(
         &mut self,
         addr: u32,
-        width: usize,
-        height: usize,
-        raw: &[u8],
-        decode: impl FnOnce() -> Vec<u32>,
+        known: Known,
+        raw: Option<&[u8]>,
+        decode: impl FnOnce(&[u8]) -> Vec<u32>,
     ) {
         if self.backend.is_none() {
             return;
         }
         self.hw.depth_bound = true;
-        let known = (
-            width,
-            height,
-            raw.len() / (width * height).max(1),
-            hash_bytes(raw),
-        );
-        let stale = self.hw.depth.get(&addr) != Some(&known);
+        let (width, height, bytes, _) = known;
         // One value all over, when it is one the backend can set exactly (nearest or
         // farthest depth, any stencil), needs no upload.
-        let fill = stale
-            .then(|| uniform(raw, known.2))
-            .flatten()
+        let fill = raw
+            .and_then(|raw| uniform(raw, bytes))
             .and_then(|v| match *v {
                 [a, b, c] => Some(u32::from_le_bytes([a, b, c, 0])),
                 [a, b, c, d] => Some(u32::from_le_bytes([a, b, c, d])),
                 _ => None,
             })
             .filter(|v| matches!(v & 0xFF_FFFF, 0 | 0xFF_FFFF));
-        let upload = (stale && fill.is_none()).then(decode);
+        let upload = raw.filter(|_| fill.is_none()).map(decode);
         self.hw.depth.insert(addr, known);
         self.hw.pending.push_back(Pending::Depth {
             target: Some((addr, width, height)),
@@ -902,8 +982,7 @@ impl Pica {
         }
         let matches = |known: Option<&Known>| {
             known.is_some_and(|&(w, h, bpp, hash)| {
-                (w, h, bpp) == (texture.width, texture.height, 4)
-                    && hash == hash_bytes(&texture.data)
+                (w, h, bpp) == (texture.width, texture.height, 4) && hash == texture.data_hash()
             })
         };
         // A colour surface cannot be sampled while it is drawn to; the backend reads depth
@@ -995,6 +1074,7 @@ impl Pica {
             });
             let tris = job.triangles();
             let (vertices, triangles) = backend_vertices(&job.state, &tris);
+            super::recycle_triangles(tris);
             let (fragment, uniforms) = fragment_program(&job.state);
             let exact = texel_for_pixel(&job.state, &vertices);
             let _ = sender.send(Shaded {
@@ -1220,9 +1300,7 @@ impl Pica {
             return None;
         }
         let virt = super::phys_to_virt(base)?;
-        let in_step = mem
-            .read_bytes(virt, width * height * bpp)
-            .is_ok_and(|bytes| hash_bytes(&bytes) == hash);
+        let in_step = hash_memory(mem, virt, width * height * bpp) == Some(hash);
         if !in_step {
             return None;
         }
@@ -1421,9 +1499,7 @@ impl Pica {
         stride as usize == SCREEN_HEIGHT * bpp
             && screen.len == width * SCREEN_HEIGHT * bpp
             && screen.size == (width * scale, SCREEN_HEIGHT * scale)
-            && mem
-                .read_bytes(address, screen.len)
-                .is_ok_and(|bytes| hash_bytes(&bytes) == screen.hash)
+            && hash_memory(mem, address, screen.len) == Some(screen.hash)
     }
 
     /// The screen whose framebuffer is at `address` (`width` by 240 pixels at the console's
@@ -2342,6 +2418,35 @@ mod tests {
         assert_ne!(a, hash_bytes(&changed));
         assert_ne!(a, hash_bytes(&[0u8; 65]));
         assert_eq!(a, hash_bytes(&[0u8; 64]));
+    }
+
+    /// Bytes hashed where memory keeps them, a page at a time and from any address, must
+    /// give the hash of the same bytes in one piece.
+    #[test]
+    fn hashing_in_pieces_gives_the_same_hash() {
+        let bytes: Vec<u8> = (0..20_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let mut mem = AddressSpace::new();
+        mem.map_zeroed(0x1F00_0000, 0x8000, kitsune_memory::Perm::RW)
+            .unwrap();
+        for (start, len) in [
+            (0, 20_000),
+            (1, 4095),
+            (4090, 13),
+            (37, 9000),
+            (4096, 8192),
+            (5, 0),
+        ] {
+            mem.kernel_write(0x1F00_0000 + start, &bytes[..len])
+                .unwrap();
+            assert_eq!(
+                hash_memory(&mem, 0x1F00_0000 + start, len),
+                Some(hash_bytes(&bytes[..len])),
+                "{start} {len}"
+            );
+        }
+        assert_eq!(hash_memory(&mem, 0x1F00_7000, 0x2000), None);
     }
 
     #[test]

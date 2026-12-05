@@ -20,6 +20,44 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (calor: segunda pasada sobre sombreadores y órdenes gráficas)
+
+Perfilado en el Thor (`simpleperf record`) y en el Mac (`sample`), y lo que salió de ahí:
+
+- **Sombreadores nativos, segunda versión** (ADR-018): los temporales viven en registros
+  vectoriales del procesador, las entradas y salidas se leen y escriben donde están, los
+  registros de dirección se acotan una vez al fijarlos y no en cada lectura. Etapa de
+  sombreado en el Mac (combate, 600 cuadros): 1776 → ~900 ms.
+- **Verificación de superficies**: cada vez que se enlaza un búfer de color o profundidad
+  (unas 5 veces por cuadro, 524 KB cada uno) se copiaba entero y se le calculaba el hash.
+  Ahora el hash se calcula sobre la memoria donde está, en cuatro sumas paralelas, y solo se
+  copia si la superficie de la tarjeta no está al día (30 % de las veces en combate).
+- **Hash de texturas**: se calculaba en cada dibujo que usaba una textura con las medidas de
+  una superficie; ahora una vez por textura decodificada.
+- **Memoria reutilizada**: los búferes de vértices, de texturas a comparar y de triángulos
+  se guardan de un dibujo al siguiente. En Android pedir memoria la rellena de ceros
+  (`memset` dentro de `scudo`), así que cada petición grande costaba dos pasadas.
+- **Reparto de salidas del sombreador**: tabla hecha una vez por dibujo en lugar de un
+  `match` por componente y vértice. Etapa de ensamblado en el Mac: 429 → ~220 ms.
+
+Comprobado: mismos hashes de estado e imágenes que antes (2 estados a 600 cuadros, 12 a 400,
+24 imágenes); 286 pruebas; prueba nueva de que el hash por trozos coincide con el de una
+pieza.
+
+Mac, 600 cuadros de combate, una ejecución: procesador total 4.73 → 3.10 s; hilo de órdenes
+gráficas 1262 → 851 ms.
+
+AYN Thor, combate, 5 s, una medición de cada (antes = traducción de sombreadores, primera
+versión): app 23.8 → 19.6 mil M de ciclos (222 % → 182 % de un núcleo); hilos de geometría
+14.0 → 10.8; hilo de emulación 8.6 → 7.7. Velocidad 1.0. En el mundo (estado L7): 161 % de
+un núcleo, sin medición anterior de hoy con la que comparar.
+
+Lo que queda, por orden de peso en el Thor: el código de los sombreadores (~25 % de la app),
+el hilo de emulación en órdenes gráficas (copias hacia el controlador de OpenGL, lectura de
+vértices, llamadas al sistema) y el resto de los hilos de geometría (`push_triangle`,
+copias). El código del juego traducido es ya solo ~7 % de la app. Temperatura en sesiones
+largas: Pending.
+
 ## Actualización 2026-12-05 (calor: los sombreadores de vértices se traducen a código nativo)
 
 Cada programa de vértices del juego se convierte en una función de código ARM64

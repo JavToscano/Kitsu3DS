@@ -15,9 +15,13 @@ can be executed, and the permission to use `unsafe` for it.
 
 ## Decision
 - A module of `kitsune-jit`, `shader`, turns a vertex program into one ARM64 function that
-  takes the address of a register file (inputs, temporaries, constants and outputs, each of
-  four floats) and does to it what the executor of `kitsune-gpu` does. The executor stays the
-  definition of what a program does.
+  takes the addresses of the constants, of a vertex's inputs and of where its outputs go
+  (registers of four floats each) and does what the executor of `kitsune-gpu` does. The
+  executor stays the definition of what a program does.
+- The program's temporaries live in the host's vector registers, one each, given out as the
+  program first uses them: an operand that is a temporary as it stands costs no instruction,
+  and nothing goes through memory between one instruction and the next. Only around a call
+  to a function are they put in memory.
 - Everything a program decides from its boolean and integer constants is decided when it is
   translated: a call becomes the called code in place, a branch on a boolean constant one of
   its two sides, a loop its body once per turn. Only branches on comparisons of numbers stay
@@ -32,7 +36,8 @@ can be executed, and the permission to use `unsafe` for it.
   routine the executor uses, so the numbers are the same.
 - The console's rules for numbers are kept as the executor has them: infinity times zero is
   zero (checked out of line, only when a product has a NaN in it), and nothing written is a
-  negative zero or a subnormal.
+  negative zero or a subnormal (not checked again where the number written cannot be one:
+  a product, a comparison's zero or one, a temporary copied as it is).
 - `kitsune-gpu` depends on `kitsune-jit` and keeps the code of the programs it has seen (at
   most 256, found again by comparing the whole program), so a program is translated once.
   A draw carries its program's code to the geometry threads. The variable
@@ -68,4 +73,8 @@ can be executed, and the permission to use `unsafe` for it.
   to 14.3 thousand million instructions and from 22.1 to 14.0 thousand million cycles; the
   whole app from 31.5 to 23.8 thousand million cycles, at full speed. The picture on the
   device looked at once and found right.
+- With the temporaries in registers (the first version kept every register in memory): the
+  same test, hashes and pictures; on the Mac the vertex shader stage of the battle goes from
+  1776 ms to about 900 ms per 600 frames. On the Thor, measured together with the other
+  changes of that day (`docs/STATUS.md`): geometry threads at 10.8 thousand million cycles.
 - Temperature over long sessions, other devices: Pending.

@@ -548,7 +548,13 @@ fn shade_vertices(
 ) -> Vec<VertexRegs> {
     if let Some(code) = native {
         let mut runner = NativeRunner::new(code, shader);
-        return inputs.iter().map(|input| runner.shade(input)).collect();
+        let mut outputs = SPARE_SHADED.take();
+        outputs.clear();
+        outputs.resize(inputs.len(), [[0.0; 4]; 16]);
+        for (input, output) in inputs.iter().zip(&mut outputs) {
+            runner.shade(input, output);
+        }
+        return outputs;
     }
     // One runner for the whole draw: the program is decoded as it is first walked.
     let mut runner = Runner::new(shader);
@@ -701,6 +707,18 @@ impl NativePrograms {
     }
 }
 
+/// Allocations kept from one use to the next for what is read from memory again and again:
+/// asking for memory anew each time costs more than the reading (the system clears it first).
+#[derive(Default)]
+struct Spare {
+    /// A render target's bytes while it is bound.
+    surface: Vec<u8>,
+    /// A texture's bytes while they are compared with the decoded copy.
+    texture: Vec<u8>,
+    /// Vertex buffers of a draw.
+    vertex: Vec<Vec<u8>>,
+}
+
 /// One programmable shader unit's configuration: its program, uniforms and upload cursors.
 #[derive(Default)]
 struct ShaderUnit {
@@ -825,6 +843,7 @@ pub struct Pica {
     gs: ShaderUnit,
     /// Host code of the vertex programs drawn with.
     native: NativePrograms,
+    spare: Spare,
     fixed_index: usize,
     fixed_words: Vec<u32>,
     fixed: [[f32; 4]; 12],
@@ -903,6 +922,7 @@ impl Pica {
             vs: ShaderUnit::default(),
             gs: ShaderUnit::default(),
             native: NativePrograms::default(),
+            spare: Spare::default(),
             fixed_index: 0,
             immediate: Vec::new(),
             immediate_vertex: ([[0.0, 0.0, 0.0, 1.0]; 16], 0),
@@ -1460,10 +1480,26 @@ impl Pica {
         {
             return false;
         }
-        let Ok(raw) = mem.read_bytes(base, width * height * bpp) else {
-            return false;
+        // With a backend, the bytes are only needed if its surface does not hold them yet.
+        let hash = if self.backend.is_some() {
+            match hw::hash_memory(mem, base, width * height * bpp) {
+                Some(hash) => hash,
+                None => return false,
+            }
+        } else {
+            0
         };
-        let decode = || {
+        let known = (width, height, bpp, hash);
+        if self.backend.is_some() && self.hw_color_current(addr, known) {
+            self.hw_bind_color(addr, known, fmt, None, |_| Vec::new());
+            self.target = Some(target);
+            return true;
+        }
+        let mut raw = std::mem::take(&mut self.spare.surface);
+        if mem.read_into(base, width * height * bpp, &mut raw).is_err() {
+            return false;
+        }
+        let decode = |raw: &[u8]| {
             let mut pixels = vec![[0u8; 4]; width * height];
             let tiles_per_row = width / 8;
             for ty in 0..height / 8 {
@@ -1486,10 +1522,11 @@ impl Pica {
             pixels
         };
         if self.backend.is_some() {
-            self.hw_bind_color(addr, width, height, fmt, &raw, decode);
+            self.hw_bind_color(addr, known, fmt, Some(&raw), decode);
         } else {
-            self.worker.install_color(width, height, decode());
+            self.worker.install_color(width, height, decode(&raw));
         }
+        self.spare.surface = raw;
         self.target = Some(target);
         true
     }
@@ -1525,10 +1562,28 @@ impl Pica {
                 return;
             }
         }
-        let Ok(raw) = mem.read_bytes(base, width * height * bytes) else {
-            return;
+        let hash = if self.backend.is_some() {
+            match hw::hash_memory(mem, base, width * height * bytes) {
+                Some(hash) => hash,
+                None => return,
+            }
+        } else {
+            0
         };
-        let decode = || {
+        let known = (width, height, bytes, hash);
+        if self.backend.is_some() && self.hw_depth_current(addr, known) {
+            self.hw_bind_depth(addr, known, None, |_| Vec::new());
+            self.depth = Some(target);
+            return;
+        }
+        let mut raw = std::mem::take(&mut self.spare.surface);
+        if mem
+            .read_into(base, width * height * bytes, &mut raw)
+            .is_err()
+        {
+            return;
+        }
+        let decode = |raw: &[u8]| {
             let mut depth = vec![0u32; width * height];
             // Tile by tile (8x8 pixels in Morton order), which is how the buffer is laid out.
             let tiles_per_row = width / 8;
@@ -1550,10 +1605,11 @@ impl Pica {
             depth
         };
         if self.backend.is_some() {
-            self.hw_bind_depth(addr, width, height, &raw, decode);
+            self.hw_bind_depth(addr, known, Some(&raw), decode);
         } else {
-            self.worker.install_depth(decode());
+            self.worker.install_depth(decode(&raw));
         }
+        self.spare.surface = raw;
         self.depth = Some(target);
     }
 
@@ -1633,13 +1689,16 @@ impl Pica {
         {
             return Some((t.clone(), sampler));
         }
-        let data = mem.read_bytes(base, format.byte_size(width, height)).ok()?;
+        let mut data = std::mem::take(&mut self.spare.texture);
+        mem.read_into(base, format.byte_size(width, height), &mut data)
+            .ok()?;
         self.texture_checked.insert(key, self.texture_epoch);
         // The memory may have changed since the texture was last decoded: reuse the decoded copy
         // only if its source bytes are identical.
         if let Some(t) = self.textures.get(&key)
             && t.data == data
         {
+            self.spare.texture = data;
             return Some((t.clone(), sampler));
         }
         let t = Arc::new(Texture::new(format, width, height, data));
@@ -1716,6 +1775,7 @@ impl Pica {
         };
         // Vertex shader per unique vertex.
         let mut inputs = immediate;
+        let mut spare = std::mem::take(&mut self.spare.vertex);
         let order: Vec<usize> = timed(3, || {
             if indexed.is_none() {
                 return (0..inputs.len()).collect();
@@ -1724,12 +1784,13 @@ impl Pica {
                 .iter()
                 .fold((usize::MAX, 0), |(lo, hi), &ix| (lo.min(ix), hi.max(ix)));
             let fetcher = (first <= last)
-                .then(|| self.vertex_fetcher(mem, first, last))
+                .then(|| self.vertex_fetcher(mem, first, last, &mut spare))
                 .flatten();
             // Where each vertex index already shaded sits in `inputs` (indices are 16-bit at
             // most, or a consecutive run).
             let mut slots = vec![usize::MAX; if first <= last { last - first + 1 } else { 0 }];
-            indices
+            inputs.reserve(slots.len().min(indices.len()));
+            let order: Vec<usize> = indices
                 .iter()
                 .map(|&ix| {
                     let slot = &mut slots[ix - first];
@@ -1742,8 +1803,14 @@ impl Pica {
                     }
                     *slot
                 })
-                .collect()
+                .collect();
+            if let Some(fetcher) = fetcher {
+                spare.extend(fetcher.buffers.into_iter().map(|(data, _)| data));
+                spare.truncate(16);
+            }
+            order
         });
+        self.spare.vertex = spare;
         let mode = (self.regs[0x25E] >> 8) & 3;
         let geometry = self.regs[0x229] & 3 == 2;
         if self.trace {
@@ -1935,6 +2002,7 @@ impl Pica {
         mem: &AddressSpace,
         first: usize,
         last: usize,
+        spare: &mut Vec<Vec<u8>>,
     ) -> Option<VertexFetcher> {
         let base = (self.regs[0x200] & 0x0FFF_FFFF) << 3;
         let formats = u64::from(self.regs[0x201]) | (u64::from(self.regs[0x202]) << 32);
@@ -1984,7 +2052,8 @@ impl Pica {
                 return None;
             }
             let start = base.wrapping_add(off).wrapping_add((first * stride) as u32);
-            let data = mem.read_bytes(phys_to_virt(start)?, len).ok()?;
+            let mut data = spare.pop().unwrap_or_default();
+            mem.read_into(phys_to_virt(start)?, len, &mut data).ok()?;
             buffers.push((data, stride));
         }
         Some(VertexFetcher {
@@ -2166,30 +2235,76 @@ impl Pica {
 
 /// Maps shader output registers through the output map (which semantic each output register
 /// component carries) into a vertex.
-fn decode_outputs(map: &[u32; 7], out: &VertexRegs) -> Vertex {
-    let mut v = Vertex::default();
-    v.attr[0..4].copy_from_slice(&[1.0; 4]);
-    for (o, word) in map.iter().enumerate() {
-        for c in 0..4 {
-            let sem = (word >> (8 * c)) & 0x1F;
-            let val = out[o][c];
-            match sem {
-                0..=3 => v.pos[sem as usize] = val,
-                8..=11 => v.attr[(sem - 8) as usize] = val,
-                0xC => v.attr[4] = val,
-                0xD => v.attr[5] = val,
-                0x10 => v.attr[6] = val,
-                0xE => v.attr[7] = val,
-                0xF => v.attr[8] = val,
-                0x16 => v.attr[9] = val,
-                0x17 => v.attr[10] = val,
-                4..=7 => v.attr[(sem + 7) as usize] = val,
-                0x12..=0x14 => v.attr[(sem - 3) as usize] = val,
-                _ => {}
+/// Where the output map sends each component of the output registers, worked out once for
+/// a draw: the same for every one of its vertices.
+struct OutputPlan {
+    /// (component of the output registers, counted across them; place in the vertex: 0 to 3
+    /// its position, the attributes from 4 on), in the order the map gives them: a later one
+    /// to the same place wins.
+    moves: [(u8, u8); 28],
+    len: usize,
+}
+
+impl OutputPlan {
+    fn new(map: &[u32; 7]) -> Self {
+        let mut plan = Self {
+            moves: [(0, 0); 28],
+            len: 0,
+        };
+        for (o, word) in map.iter().enumerate() {
+            for c in 0..4 {
+                let sem = (word >> (8 * c)) & 0x1F;
+                let to = match sem {
+                    0..=3 => sem,
+                    8..=11 => 4 + (sem - 8),
+                    0xC => 4 + 4,
+                    0xD => 4 + 5,
+                    0x10 => 4 + 6,
+                    0xE => 4 + 7,
+                    0xF => 4 + 8,
+                    0x16 => 4 + 9,
+                    0x17 => 4 + 10,
+                    4..=7 => 4 + (sem + 7),
+                    0x12..=0x14 => 4 + (sem - 3),
+                    _ => continue,
+                };
+                plan.moves[plan.len] = ((4 * o + c) as u8, to as u8);
+                plan.len += 1;
             }
         }
+        plan
     }
-    v
+
+    /// The vertex the output registers `out` describe.
+    fn decode(&self, out: &VertexRegs) -> Vertex {
+        let mut v = Vertex::default();
+        v.attr[0..4].copy_from_slice(&[1.0; 4]);
+        let out = out.as_flattened();
+        for &(from, to) in &self.moves[..self.len] {
+            let value = out[from as usize];
+            match to {
+                0..=3 => v.pos[to as usize] = value,
+                _ => v.attr[to as usize - 4] = value,
+            }
+        }
+        v
+    }
+}
+
+thread_local! {
+    /// Allocations a thread that assembles draws keeps from one draw to the next: the
+    /// vertex shader's outputs, the vertices they describe and the triangles of those.
+    static SPARE_SHADED: std::cell::RefCell<Vec<VertexRegs>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static SPARE_UNIQUE: std::cell::RefCell<Vec<Vertex>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static SPARE_TRIANGLES: std::cell::RefCell<Vec<[Vertex; 3]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Gives the triangles [`GeometryJob::triangles`] returned back to be used for a later draw.
+fn recycle_triangles(tris: Vec<[Vertex; 3]>) {
+    SPARE_TRIANGLES.set(tris);
 }
 
 /// The geometry shader stage of a draw: its program and how vertex shader outputs feed it.
@@ -2208,6 +2323,7 @@ impl GeometryStage {
     /// emits. Each invocation takes as many consecutive vertices as the input buffer config
     /// implies (attributes in the input buffer divided by vertex shader outputs per vertex).
     fn run(&self, raw: &[VertexRegs], map: &[u32; 7]) -> Vec<[Vertex; 3]> {
+        let plan = OutputPlan::new(map);
         let per_call = (self.n_attr / self.vs_outputs.max(1)).max(1);
         let mut tris = Vec::new();
         let mut runner = Runner::new(&self.shader);
@@ -2223,11 +2339,7 @@ impl GeometryStage {
             }
             runner.run(&mut regs);
             for t in &regs.emitted {
-                tris.push([
-                    decode_outputs(map, &t[0]),
-                    decode_outputs(map, &t[1]),
-                    decode_outputs(map, &t[2]),
-                ]);
+                tris.push([plan.decode(&t[0]), plan.decode(&t[1]), plan.decode(&t[2])]);
             }
         }
         tris
@@ -2300,13 +2412,16 @@ impl GeometryJob {
                 let raws: Vec<VertexRegs> = self.order.iter().map(|&slot| shaded[slot]).collect();
                 return stage.run(&raws, &self.output_map);
             }
-            let unique: Vec<Vertex> = shaded
-                .iter()
-                .map(|r| decode_outputs(&self.output_map, r))
-                .collect();
+            let plan = OutputPlan::new(&self.output_map);
+            let mut unique = SPARE_UNIQUE.take();
+            unique.clear();
+            unique.extend(shaded.iter().map(|r| plan.decode(r)));
+            SPARE_SHADED.set(shaded);
             let vertex = |i: usize| unique[self.order[i]];
             let n = self.order.len();
-            let mut tris = Vec::with_capacity(n);
+            let mut tris = SPARE_TRIANGLES.take();
+            tris.clear();
+            tris.reserve(n);
             match self.mode {
                 1 => {
                     for i in 2..n {
@@ -2328,6 +2443,7 @@ impl GeometryJob {
                     }
                 }
             }
+            SPARE_UNIQUE.set(unique);
             tris
         })
     }
