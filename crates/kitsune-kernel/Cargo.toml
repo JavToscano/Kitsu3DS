@@ -10,6 +10,7 @@ license.workspace = true
 kitsune-errors = { path = "../kitsune-errors" }
 kitsune-memory = { path = "../kitsune-memory" }
 kitsune-arm = { path = "../kitsune-arm" }
+kitsune-jit = { path = "../kitsune-jit" }
 
 [lints]
 workspace = true

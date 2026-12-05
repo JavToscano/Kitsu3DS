@@ -48,6 +48,10 @@ fn main() {
     }
     let rom = Some(rom);
     let mut kernel = Kernel::new(KernelConfig::old3ds(system_mode).expect("system mode"));
+    // `--jit`: run the game's code translated to host code (same results, less host time).
+    if args.iter().any(|a| a == "--jit") && !kernel.translate_code(true) {
+        eprintln!("--jit: no translator for this host, interpreting");
+    }
     // Virtual time limit in 60 Hz frames (default 120 = two seconds of game time).
     let frames: u64 = args
         .iter()
@@ -462,6 +466,12 @@ fn main() {
             (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
         });
         println!("state hash {hash:016x} ({} bytes)", data.len());
+        if let Some(t) = kernel.translation_stats() {
+            eprintln!(
+                "translated {} instructions in {} blocks, interpreted {}",
+                t.translated, t.blocks, t.interpreted
+            );
+        }
         if let Some(file) = save_to {
             std::fs::write(file, &data).expect("cannot write the snapshot");
             println!("saved {file}");

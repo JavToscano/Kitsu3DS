@@ -240,7 +240,7 @@ fun PortsScreen(state: AppState, actions: Actions) {
                 PrimaryButton(if (running) "Generando…" else "Elegir archivo", icon = Icons.Plus, enabled = !running, onClick = actions.pickRom)
                 state.generation?.let { GenerationProgress(it) }
                 Label(
-                    "Hoy un port ejecuta el código del juego con el intérprete de Kitsu3DS. La compilación a código nativo en el dispositivo todavía no existe.",
+                    "El código del juego se traduce a código nativo del dispositivo mientras se juega; lo que el traductor aún no conoce lo ejecuta el intérprete. La traducción todavía no se guarda en el port: se rehace en cada sesión.",
                     size = 12.sp, color = Ink.Soft,
                 )
             }
@@ -339,7 +339,7 @@ fun SettingsScreen(state: AppState, actions: Actions) {
                 Label("Acerca de", size = 16.sp, weight = FontWeight.SemiBold)
                 Label("Kitsu3DS ${BuildInfo.VERSION}", color = Ink.Soft)
                 Label(
-                    "El código de los juegos se ejecuta con un intérprete, así que la velocidad depende mucho del dispositivo. La palanca analógica se envía como cruceta.",
+                    "El código de los juegos se traduce a código nativo sobre la marcha, y una parte aún se interpreta, así que la velocidad depende mucho del dispositivo. La palanca analógica se envía como cruceta.",
                     size = 12.sp, color = Ink.Soft,
                 )
             }

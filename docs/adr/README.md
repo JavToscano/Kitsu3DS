@@ -13,6 +13,7 @@
 | [011](ADR-011-licensing.md) | Distribution and licensing strategy | Proposed |
 | [014](ADR-014-opengl-renderer.md) | OpenGL renderer in its own crate, where `unsafe` is allowed | Proposed |
 | [015](ADR-015-android-bridge.md) | The Android app and its bridge to the Rust core | Proposed |
+| [016](ADR-016-native-code.md) | Translating the game's code to the host's, block by block | Proposed |
 
 Not yet drafted (no evidence gathered in K3DS-000): ADR-007 artifact cache, ADR-009 SQLite, ADR-010 remote build protocol, ADR-012 Rust recompiler migration (obsolete: the recompiler is now written from the start, see ADR-013).
 

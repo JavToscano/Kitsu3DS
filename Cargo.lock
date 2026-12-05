@@ -542,11 +542,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kitsune-jit"
+version = "0.0.1"
+dependencies = [
+ "kitsune-arm",
+ "kitsune-errors",
+ "kitsune-memory",
+]
+
+[[package]]
 name = "kitsune-kernel"
 version = "0.0.1"
 dependencies = [
  "kitsune-arm",
  "kitsune-errors",
+ "kitsune-jit",
  "kitsune-memory",
 ]
 

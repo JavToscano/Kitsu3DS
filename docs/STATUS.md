@@ -20,6 +20,45 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (el código del juego se traduce a código nativo: primera versión)
+
+- **Qué hay.** Un crate nuevo, `kitsune-jit` (ADR-016), traduce el código ARM del juego a
+  código ARM64 del equipo mientras se juega: la primera vez que la ejecución llega a una
+  dirección se traduce el tramo que empieza ahí (un bloque, hasta un salto) y desde entonces
+  el procesador ejecuta la traducción. No se usa ningún compilador externo ni código de otro
+  emulador: el ensamblador, el traductor y la memoria ejecutable son propios. Sustituye al
+  plan de ADR-005 (meter un compilador de C en la app).
+- **Cómo se mantiene correcto.** El intérprete sigue siendo la definición. Un bloque hace lo
+  mismo, en el mismo orden y sobre la misma estructura `Cpu`, ejecuta un número entero de
+  instrucciones y dice cuántas, así que los turnos de los hilos son los mismos y un estado
+  guardado no depende de quién lo ejecutó. Lo que el traductor aún no conoce lo ejecuta el
+  intérprete desde dentro del bloque. Esta versión traduce: operaciones de datos con
+  inmediato o registro desplazado por constante, cargas y guardados de palabra, byte y media
+  palabra con desplazamiento constante, y saltos. Coma flotante, transferencias de varios
+  registros, saltos por registro y Thumb siguen en el intérprete (un 26 % de las
+  instrucciones en las dos escenas medidas).
+- **Comprobado (Mac, local).** Prueba nueva: programas aleatorios (con accesos que fallan y
+  turnos de todas las longitudes) dejan los mismos registros, banderas, memoria y cuentas
+  que el intérprete; un fallo metido a propósito en el traductor la hace fallar. Con el
+  volcado local, los hashes de estado y las pantallas tras 600 fotogramas desde dos estados
+  y tras 400 desde otros doce son los del intérprete.
+- **Medido (Mac, local).** Tiempo del hilo en ejecutar 200 millones de instrucciones del
+  juego: exterior 1082 ms con el intérprete, 750 ms traducido; combate 1155 ms y 829 ms
+  (1,4 veces más rápido).
+- **Medido (AYN Thor, local, combate a velocidad normal, 5 s).** El hilo de emulación pasa de
+  23,6 a 18,9 miles de millones de instrucciones del procesador (-20 %), pero sus ciclos solo
+  de 10,8 a 10,1 miles de millones (-6 %): se ejecuta menos, pero con peor aprovechamiento,
+  porque cada bloque vuelve a Rust para buscar el siguiente y cada acceso a memoria es una
+  llamada. Con avance rápido el combate da 1,50-1,66 (antes 1,38-1,68 según temperatura): sin
+  cambio que se pueda afirmar. Android 13 deja a la app tener memoria ejecutable.
+- **Qué falta (por orden).** Encadenar bloques sin volver a Rust; accesos a memoria en
+  línea; traducir coma flotante, transferencias múltiples y saltos por registro; guardar
+  registros del juego en registros del procesador dentro de un bloque. Hasta entonces la
+  ganancia es pequeña.
+- **En la app.** Activado por defecto (`KITSUNE_INTERPRET` en el entorno lo quita, para
+  comparar); el texto de la pantalla de generar ports ya no dice que no existe.
+- **Sin comprobar:** sesiones largas, sonido, otros dispositivos: **Pendiente**.
+
 ## Actualización 2026-12-05 (app: el icono del juego ya no se ve pixelado)
 
 - **Qué se vio.** La biblioteca enseña el icono del título, que mide 48x48, a varias veces

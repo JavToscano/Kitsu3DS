@@ -258,6 +258,9 @@ impl Kernel {
         self.tls_slots = r.get()?;
         self.next_session = r.get()?;
         self.decode_cache = None;
+        if let Some(jit) = &mut self.jit {
+            jit.clear();
+        }
 
         // Sessions from the previous run of this kernel are replaced by the snapshot's.
         self.services.retain(|_, s| s.session_owner().is_none());

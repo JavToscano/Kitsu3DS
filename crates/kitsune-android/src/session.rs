@@ -285,6 +285,11 @@ impl Machine {
         };
         let mut kernel =
             Kernel::new(KernelConfig::old3ds(process.system_mode).map_err(|e| e.to_string())?);
+        // The game's code runs translated to the host's where that exists (ADR-016);
+        // `KITSUNE_INTERPRET` keeps the interpreter, to compare the two.
+        if std::env::var_os("KITSUNE_INTERPRET").is_none() {
+            kernel.translate_code(true);
+        }
         let input = Arc::new(Mutex::new(InputScript::default()));
         let (backend, renderer) = match config.scale {
             0 => (None, "software".to_string()),

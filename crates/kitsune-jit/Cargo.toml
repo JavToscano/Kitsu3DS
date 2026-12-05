@@ -1,0 +1,23 @@
+[package]
+name = "kitsune-jit"
+description = "Translates the game's ARM code to the host's ARM64 code, block by block"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kitsune-errors = { path = "../kitsune-errors" }
+kitsune-memory = { path = "../kitsune-memory" }
+kitsune-arm = { path = "../kitsune-arm" }
+
+# Making memory executable and jumping into it is foreign-function work: this crate is the third
+# place where `unsafe` is allowed (docs/adr/ADR-016-native-code.md). Every block states why it
+# is sound.
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

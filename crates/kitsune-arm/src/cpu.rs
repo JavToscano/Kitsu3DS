@@ -22,7 +22,11 @@ pub enum StepEvent {
 }
 
 /// ARM11 user-visible CPU state. `regs[15]` is the address of the next instruction to execute.
+///
+/// The fields are laid out in the order written: translated code (`kitsune-jit`) reads and
+/// writes them by their offsets.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[repr(C)]
 pub struct Cpu {
     /// General registers r0-r15.
     pub regs: [u32; 16],
@@ -504,6 +508,17 @@ impl Cpu {
             });
         }
         self.execute(mem, pc, decoded, size)
+    }
+
+    /// Executes one already-decoded ARM-state instruction that was fetched from `pc`, as
+    /// [`Cpu::step`] would: for a caller that keeps decoded instructions itself.
+    pub fn execute_decoded<M: Memory + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        pc: u32,
+        decoded: Decoded,
+    ) -> Result<StepEvent> {
+        self.execute(mem, pc, decoded, 4)
     }
 
     /// Executes one already-decoded instruction that was fetched from `pc`.

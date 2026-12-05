@@ -206,6 +206,9 @@ pub struct Kernel {
     /// Stop [`Kernel::run`] once virtual time reaches this tick (useful because idle time is
     /// skipped and does not count as steps).
     pub tick_limit: Option<u64>,
+    /// The translator of the game's code to host code, when it is in use
+    /// ([`Kernel::translate_code`]). It holds nothing a saved state needs.
+    pub(crate) jit: Option<kitsune_jit::Jit>,
     /// Decoded instructions shared by all threads (taken while a thread runs).
     pub(crate) decode_cache: Option<kitsune_arm::DecodeCache>,
     /// All threads ever created, including exited ones.
@@ -247,6 +250,23 @@ impl Kernel {
             .unwrap_or_default()
     }
 
+    /// Runs the game's code translated to host code from now on (or stops doing so). The
+    /// result is the same either way, only the host time differs. Returns whether translated
+    /// code is in use: it cannot be on hosts the translator does not know.
+    pub fn translate_code(&mut self, on: bool) -> bool {
+        match (on, self.jit.is_some()) {
+            (true, false) => self.jit = kitsune_jit::Jit::new(),
+            (false, true) => self.jit = None,
+            _ => {}
+        }
+        self.jit.is_some()
+    }
+
+    /// How much translated code has run, if it is in use.
+    pub fn translation_stats(&self) -> Option<kitsune_jit::Stats> {
+        self.jit.as_ref().map(|j| j.stats)
+    }
+
     /// Instructions that were counted without being executed because a thread was repeating
     /// itself (see [`Kernel::skip_spins`]).
     pub fn skipped(&self) -> u64 {
@@ -270,6 +290,7 @@ impl Kernel {
             trace_pc_from_tick: 0,
             quantum: 100_000,
             tick_limit: None,
+            jit: None,
             decode_cache: None,
             threads: Vec::new(),
             services: HashMap::new(),

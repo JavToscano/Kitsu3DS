@@ -140,10 +140,25 @@ const SPIN_PROBE: u64 = 8192;
 /// outside changes within a chunk. Whole repetitions are then counted without being executed,
 /// which leaves the CPU and memory exactly as executing them would. Also returns how many
 /// instructions were counted that way, if a repetition was found.
+/// [`Cpu::run_steps`], through translated code when there is a translator.
+fn run_steps(
+    cpu: &mut Cpu,
+    mem: &mut AddressSpace,
+    cache: &mut kitsune_arm::DecodeCache,
+    jit: Option<&mut kitsune_jit::Jit>,
+    limit: u64,
+) -> (u64, Result<Option<u32>>) {
+    match jit {
+        Some(jit) => jit.run_steps(cpu, mem, cache, limit),
+        None => cpu.run_steps(mem, cache, limit),
+    }
+}
+
 fn run_probing(
     cpu: &mut Cpu,
     mem: &mut AddressSpace,
     cache: &mut kitsune_arm::DecodeCache,
+    jit: Option<&mut kitsune_jit::Jit>,
     chunk: u64,
 ) -> (u64, Result<Option<u32>>, Option<u64>) {
     use kitsune_memory::Memory;
@@ -169,7 +184,7 @@ fn run_probing(
     }
     mem.end_journal();
     if done < chunk {
-        let (n, outcome) = cpu.run_steps(mem, cache, chunk - done);
+        let (n, outcome) = run_steps(cpu, mem, cache, jit, chunk - done);
         return (done + n, outcome, skipped);
     }
     (done, Ok(None), skipped)
@@ -604,12 +619,13 @@ impl Kernel {
                     && !mem.is_watching()
                     && self.spins.entry(id).or_default().due();
                 let (done, outcome) = if probe {
-                    let (done, outcome, skipped) = run_probing(&mut cpu, mem, &mut dcache, chunk);
+                    let (done, outcome, skipped) =
+                        run_probing(&mut cpu, mem, &mut dcache, self.jit.as_mut(), chunk);
                     self.spins.entry(id).or_default().probed(skipped.is_some());
                     self.skipped += skipped.unwrap_or(0);
                     (done, outcome)
                 } else {
-                    cpu.run_steps(mem, &mut dcache, chunk)
+                    run_steps(&mut cpu, mem, &mut dcache, self.jit.as_mut(), chunk)
                 };
                 let full = done == chunk && matches!(outcome, Ok(None));
                 self.spins.entry(id).or_default().ran(full);
