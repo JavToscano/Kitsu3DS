@@ -297,6 +297,9 @@ impl Kernel {
         if !r.is_empty() {
             return Err(invalid("trailing data"));
         }
+        // The clock in the shared page is part of the snapshot's memory and is left as it was:
+        // moving it under running software (by a century, for snapshots from before the clock
+        // existed) leaves the game unresponsive.
         Ok(())
     }
 }

@@ -140,7 +140,7 @@ pub struct DisplayTransfer {
 ///
 /// Flags (3dbrew): bit 0 vertical flip, bit 1 linear to tiled, bit 2 crop, bit 5 tiled to tiled,
 /// bits 8..=10 input format, bits 12..=14 output format, bit 16 32x32 tiling (not supported),
-/// bits 24..=25 downscale (1 = 2x1, 2 = 2x2).
+/// bits 24..=25 downscale (1 = 2x1, 2 = 2x2), applied to the output size given.
 pub fn display_transfer(mem: &mut AddressSpace, t: DisplayTransfer) -> Result<()> {
     forest_write(
         "display_transfer",
@@ -167,6 +167,9 @@ pub fn display_transfer(mem: &mut AddressSpace, t: DisplayTransfer) -> Result<()
         2 => (2, 2),
         _ => return Err(unsupported("downscale mode 3")),
     };
+    // The output size is given before the downscale: what gets written is that divided by the
+    // scale (software passes the same size for both sides and lets the flag halve it).
+    let (out_w, out_h) = (out_w / sx, out_h / sy);
     if in_w == 0 || in_h == 0 || out_w == 0 || out_h == 0 {
         return Ok(());
     }
@@ -371,7 +374,7 @@ mod tests {
                 src: A,
                 dst: B,
                 in_dim: 16 | (16 << 16),
-                out_dim: 8 | (8 << 16),
+                out_dim: 16 | (16 << 16), // before the downscale: 8x8 is written
                 flags: (1 << 1) | (2 << 24), // linear -> tiled, 2x2 box downscale
             },
         )

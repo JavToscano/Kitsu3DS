@@ -1075,3 +1075,18 @@ fn a_periodic_service_polled_late_keeps_its_period() {
     assert_eq!(next_period(0, 5_000, 100), 5_100);
     assert_eq!(next_period(u64::MAX - 5, u64::MAX - 5, 100), u64::MAX);
 }
+
+#[test]
+fn the_shared_page_carries_the_clock_the_system_started_with() {
+    let (kernel, _, mem) = setup();
+    // Both date-time records: milliseconds since 1900, the tick they were read at, ticks per
+    // second, tick offset.
+    for record in [SHARED_PAGE + 0x20, SHARED_PAGE + 0x40] {
+        let raw = mem.read_bytes(record, 0x20).unwrap();
+        let word = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+        assert_eq!(word(0), kernel.config.boot_time_ms);
+        assert_eq!((word(1), word(2), word(3)), (0, TICKS_PER_SECOND, 0));
+    }
+    // The default is noon, so software that follows the time of day starts in daylight.
+    assert_eq!(DEFAULT_BOOT_TIME_MS % 86_400_000, 12 * 3_600_000);
+}

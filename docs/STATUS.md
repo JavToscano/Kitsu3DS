@@ -19,6 +19,28 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (franjas en la elección, combate nocturno, pantalla inferior centrada)
+
+- **Franjas verticales al seleccionar un Pokémon inicial.** El efecto de brillo copia el destino
+  de 256x512 a una textura con una transferencia de pantalla con reducción 2x2 y el mismo tamaño
+  de entrada y de salida. `display_transfer` tomaba el tamaño de salida tal cual y escribía una
+  imagen de 256x512 con solo un cuadrante lleno, que luego se leía como textura de 128x256. Ahora
+  el tamaño de salida indicado se divide por la escala (`transfer.rs`).
+- **Combate oscuro.** La página compartida no llevaba fecha ni hora, así que el juego contaba
+  desde 1900-01-01 00:00 y usaba el fondo e iluminación de noche. El kernel publica ahora los dos
+  registros de fecha (`KernelConfig::boot_time_ms`, por defecto 2015-06-15 12:00, fijo para que las
+  ejecuciones se repitan). Solo se escribe al arrancar: cambiar la hora al cargar un estado antiguo
+  deja el juego sin responder, así que los estados guardados antes de este cambio siguen de noche.
+  No se usa la hora del equipo.
+- **`play`**: la pantalla inferior se dibuja centrada bajo la superior (y el toque se ajusta).
+
+Verificado en `boot` (no en hardware): recorrido completo desde arranque en frío hasta el combate
+con el binario nuevo (`chain.sh`, estados `tests/local/n0`…`n7.state`); el combate sale de día y
+la pantalla de elección sin franjas. `play` centrado no se ha probado de forma interactiva.
+
+Pendiente, reportado por el usuario: guardar la partida cierra el emulador; hierba alta negra y
+roja en la Ruta 101.
+
 ## Actualización 2026-12-04 (cierre al elegir el Pokémon inicial)
 
 Síntoma: en la Ruta 101, al abrir la bolsa del profesor, `play` se cerraba con

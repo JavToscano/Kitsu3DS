@@ -63,7 +63,16 @@ pub struct KernelConfig {
     pub kernel_version: (u8, u8, u8),
     /// Process ID reported to the guest. **Arbitrary.**
     pub process_id: u32,
+    /// The console's clock when the system starts, in milliseconds since 1900-01-01 00:00 (local
+    /// time). Fixed by default so runs repeat exactly.
+    pub boot_time_ms: u64,
 }
+
+/// Default clock at start: 2015-06-15 12:00, so software that follows the time of day sees
+/// daylight. (42168 days after 1900-01-01, plus twelve hours.)
+pub const DEFAULT_BOOT_TIME_MS: u64 = (42_168 * 24 + 12) * 3_600_000;
+/// Virtual ticks per second (the ARM11's 268 MHz clock).
+pub const TICKS_PER_SECOND: u64 = 268_111_856;
 
 impl KernelConfig {
     /// Configuration for an Old 3DS system mode. Only mode 0 (64 MiB application memory, 44 MiB
@@ -83,6 +92,7 @@ impl KernelConfig {
             base_mem_alloc: 0x0140_0000,
             kernel_version: (2, 50, 11),
             process_id: 0x20,
+            boot_time_ms: DEFAULT_BOOT_TIME_MS,
         })
     }
 }
@@ -317,7 +327,21 @@ impl Kernel {
         if std::env::var_os("KITSUNE_3D_LED").is_some() {
             mem.kernel_write(SHARED_PAGE + 0x84, &[1])?;
         }
-        Ok(())
+        self.write_clock(mem)
+    }
+
+    /// Publishes the clock in the shared page: both date-time records (selected by the counter
+    /// at offset 0, left at zero) say "`boot_time_ms` at tick 0", and software adds the ticks
+    /// elapsed since. Layout per 3dbrew: milliseconds since 1900, the tick of that reading,
+    /// ticks per second and a tick offset.
+    pub fn write_clock(&self, mem: &mut AddressSpace) -> Result<()> {
+        let mut record = Vec::with_capacity(0x20);
+        record.extend(self.config.boot_time_ms.to_le_bytes());
+        record.extend(0u64.to_le_bytes());
+        record.extend(TICKS_PER_SECOND.to_le_bytes());
+        record.extend(0u64.to_le_bytes());
+        mem.kernel_write(SHARED_PAGE + 0x20, &record)?;
+        mem.kernel_write(SHARED_PAGE + 0x40, &record)
     }
 }
 

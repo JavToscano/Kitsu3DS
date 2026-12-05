@@ -38,6 +38,8 @@ use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOption
 
 /// Window width: the top screen is 400 wide.
 const WIDTH: usize = 400;
+/// Left edge of the 320-wide bottom screen, centred under the top one.
+const BOTTOM_X: usize = (WIDTH - 320) / 2;
 /// Window height: the two 240-pixel screens stacked.
 const HEIGHT: usize = 480;
 
@@ -126,9 +128,9 @@ fn main() {
                 let bottom_top = 240;
                 if window.get_mouse_down(MouseButton::Left)
                     && (bottom_top..HEIGHT as i32).contains(&my)
-                    && (0..320).contains(&mx)
+                    && (BOTTOM_X as i32..BOTTOM_X as i32 + 320).contains(&mx)
                 {
-                    Some((mx as u16, (my - bottom_top) as u16))
+                    Some(((mx - BOTTOM_X as i32) as u16, (my - bottom_top) as u16))
                 } else {
                     None
                 }
@@ -146,7 +148,7 @@ fn main() {
                 blit(&mut buffer, top, 0, 0);
             }
             if let Some(bottom) = &sink.bottom {
-                blit(&mut buffer, bottom, 0, 240);
+                blit(&mut buffer, bottom, BOTTOM_X, 240);
             }
         }
         if window.update_with_buffer(&buffer, WIDTH, HEIGHT).is_err() {
