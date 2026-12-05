@@ -1,0 +1,36 @@
+[package]
+name = "kitsune-android"
+description = "What the Kitsu3DS Android app calls: generating a port from a game dump and running it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kitsune-arm = { path = "../kitsune-arm" }
+kitsune-formats = { path = "../kitsune-formats" }
+kitsune-gl = { path = "../kitsune-gl" }
+kitsune-gpu = { path = "../kitsune-gpu" }
+kitsune-hle = { path = "../kitsune-hle" }
+kitsune-kernel = { path = "../kitsune-kernel" }
+kitsune-memory = { path = "../kitsune-memory" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+
+[dev-dependencies]
+kitsune-formats = { path = "../kitsune-formats", features = ["fixtures"] }
+
+# The functions the Java virtual machine calls are foreign functions with exported names, so this
+# crate is the second place where `unsafe` is allowed (docs/adr/ADR-015-android-bridge.md); it
+# is confined to `src/jni.rs`. Every block states why it is sound.
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

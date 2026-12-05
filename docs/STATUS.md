@@ -19,6 +19,60 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (app de Android: generar ports y biblioteca)
+
+- **Qué hay.** Una app de Android (`android/`, Kotlin + Compose, paquete `org.kitsu3ds.app`)
+  y el crate `kitsune-android`, que es lo que la app llama del núcleo (ADR-015). La app sigue
+  el diseño entregado (fondo gris con dibujos blancos, tarjetas blancas, tres pestañas):
+  - *Biblioteca*: los ports generados, con búsqueda, recientes y favoritos, y «Continuar».
+  - *Ports*: elegir la copia propia del juego (`.3ds` descifrado) con el selector de archivos
+    del sistema; la app la comprueba, copia los datos, saca el icono y escribe el manifiesto,
+    mostrando cada paso. Los errores se muestran tal cual (probado: almacenamiento lleno).
+  - *Detalle*: diseño de pantallas (apiladas, lado a lado, solo superior, dos pantallas
+    físicas), resolución interna (software, o OpenGL ES de 1x a 4x), controles táctiles y
+    diez ranuras de estado más la automática que se guarda al salir.
+  - *Jugando*: en un teléfono, las dos pantallas con los controles táctiles (en vertical y en
+    horizontal); en un dispositivo de dos pantallas, la superior en un display y la táctil
+    con la barra de herramientas en el otro. Mando físico: botones y cruceta.
+  - *Ajustes*: importar la fuente compartida de la consola, intercambiar qué display es el
+    superior, estado del mando.
+- **Qué es un «port» hoy.** Una carpeta en el almacenamiento privado de la app con la copia
+  comprobada del juego (hasta el final de su última partición), su icono y `port.json`
+  (`"execution": "interpreter"`). **El código del juego se ejecuta con el intérprete**: la
+  compilación a código nativo en el dispositivo (ADR-005) no existe todavía, y la app lo dice
+  en la pestaña Ports y en Ajustes. El número `format` del manifiesto permite pedir que se
+  genere de nuevo cuando eso cambie.
+- **Probado en el emulador de Android del Mac** (imagen arm64, API 37; local, con la copia
+  local de Pokémon Omega Ruby): generar el port desde el selector de archivos (unos 15 s, 1,8 GB
+  ocupados), importar la fuente, arrancar el juego con OpenGL ES a 2x hasta la elección de
+  idioma, cruceta y botón A táctiles, guardar y cargar un estado en una ranura, salir y
+  reanudar desde el estado automático, pantalla en horizontal, y el modo de dos pantallas con
+  un segundo display simulado (`overlay_display_devices`), incluido arrancar la app desde el
+  segundo display. La velocidad que mostró la app en ese emulador rondó el 90 % en la elección
+  de idioma; es un emulador sobre el Mac, **no dice nada de un dispositivo**.
+- **Errores encontrados y corregidos al probar:** «Reanudar» tomaba el estado anterior al
+  automático recién guardado (la lista de estados no se recalculaba); la vista de una pantalla
+  del juego pintaba de negro toda la ventana en el modo de dos pantallas; la cabecera del
+  juego seleccionado no cabía en un display vertical; al arrancar la app en el display
+  secundario el sistema rechazaba la segunda ventana (ahora la actividad se pasa al display
+  principal y reintenta).
+- **Pendiente / sin probar:**
+  - Todo en un dispositivo real y en el Thor: velocidad, latencia del sonido, mando físico
+    (el código existe, no se pulsó ningún mando), las dos pantallas físicas. **Pendiente.**
+  - Cuál de los dos displays del Thor es el «principal» para Android no se sabe: si salen
+    al revés, Ajustes → «Intercambiar las pantallas».
+  - La palanca analógica se envía como cruceta (el servicio HID no modela el circle pad).
+  - Los fotogramas pasan por memoria (de la tarjeta gráfica a un mapa de bits); en un
+    dispositivo puede costar, es lo primero a cambiar si la velocidad no alcanza.
+  - La fuente del diseño (Nunito) no está incluida: se usa la sans-serif del sistema.
+  - Solo arm64, firmada como depuración; sin configuración de publicación.
+  - El sonido no se escuchó en estas pruebas (el Mac estaba silenciado); el hilo de sonido
+    corre, pero su resultado en Android queda sin verificar de oído.
+  - Diseños «Lado a lado» y «Solo superior», resolución por software y 3x/4x, avance rápido
+    y borrar un port: implementados, no ejercitados en esta tanda.
+- **Tests:** `kitsune-android` añade 3 (rechazo de un archivo que no es un juego, rechazo de
+  una imagen cifrada, y con la copia local, que el port generado arranca y dibuja).
+
 ## Actualización 2026-12-05 (OpenGL ES 3.0 y contexto para Android)
 
 - **Qué cambia.** El renderizador `kitsune-gl` ya no usa nada que OpenGL ES 3.0 no tenga, y

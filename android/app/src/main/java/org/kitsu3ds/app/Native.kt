@@ -1,0 +1,41 @@
+package org.kitsu3ds.app
+
+import java.nio.ByteBuffer
+
+/** Progress of a port being generated; called on the thread that called [Native.generatePort]. */
+fun interface PortListener {
+    fun onProgress(stage: Int, fraction: Float)
+}
+
+/**
+ * The Rust core (`crates/kitsune-android`). Every function documents itself there, in
+ * `src/jni.rs`; results that can fail come back as JSON with an `ok` field.
+ */
+object Native {
+    init {
+        System.loadLibrary("kitsune_android")
+    }
+
+    external fun generatePort(fd: Int, library: String, listener: PortListener): String
+
+    external fun sessionStart(
+        rom: String,
+        sharedFont: String,
+        saveFile: String,
+        state: String,
+        scale: Int,
+        audioRate: Int,
+    ): String
+
+    external fun sessionInput(id: Long, pad: Int, touchX: Int, touchY: Int)
+
+    external fun sessionFrame(id: Long, screen: Int, pixels: ByteBuffer): Int
+
+    external fun sessionAudio(id: Long, samples: ShortArray, count: Int): Boolean
+
+    external fun sessionCommand(id: Long, command: Int, argument: String)
+
+    external fun sessionStatus(id: Long): String
+
+    external fun sessionStop(id: Long)
+}

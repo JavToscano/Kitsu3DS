@@ -1,0 +1,232 @@
+package org.kitsu3ds.app
+
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import org.json.JSONObject
+import java.io.File
+import kotlin.concurrent.thread
+
+enum class Tab(val label: String) { Library("Biblioteca"), Ports("Ports"), Settings("Ajustes") }
+
+/** The stages of generating a port, as the core numbers them. */
+val GENERATION_STAGES = listOf(
+    "Comprobar la copia del juego",
+    "Preparar el ejecutable",
+    "Copiar los datos del juego",
+    "Escribir el icono y el manifiesto",
+)
+
+/** A port being generated, or how the last one ended. */
+data class Generation(
+    val stage: Int = 0,
+    val fraction: Float = 0f,
+    val error: String? = null,
+    val finished: Boolean = false,
+)
+
+/** A question the user has to answer before something is deleted. */
+data class Question(val title: String, val text: String, val confirm: String, val action: () -> Unit)
+
+/**
+ * Everything the screens show, in one place, so that the activity's window and the second
+ * display's window draw the same state.
+ */
+class AppState(private val context: Context) {
+    val library = Library(context)
+    private val main = Handler(Looper.getMainLooper())
+    private val prefs = context.getSharedPreferences("kitsu", Context.MODE_PRIVATE)
+
+    var ports by mutableStateOf(library.ports())
+
+    /** Counts refreshes: what is read from files (saved states) is recomputed when it changes. */
+    var revision by mutableStateOf(0)
+        private set
+    var tab by mutableStateOf(Tab.Library)
+    /** The port whose detail screen is open. */
+    var detail by mutableStateOf<File?>(null)
+    /** The port highlighted in the library of a two-screen device. */
+    var selected by mutableStateOf<File?>(null)
+    var session by mutableStateOf<GameSession?>(null)
+        private set
+    var starting by mutableStateOf(false)
+        private set
+    var generation by mutableStateOf<Generation?>(null)
+    var message by mutableStateOf<String?>(null)
+    var question by mutableStateOf<Question?>(null)
+    var fontPresent by mutableStateOf(library.sharedFont.exists())
+        private set
+    /** Whether a second display is showing the other half of the interface. */
+    var secondDisplay by mutableStateOf(false)
+    var swapDisplays by mutableStateOf(prefs.getBoolean("swap", false))
+        private set
+    /** In one window, whether the game's bottom screen is shown above the top one. */
+    var swapScreens by mutableStateOf(false)
+    var controllerConnected by mutableStateOf(hasController())
+        private set
+
+    fun port(dir: File?): Port? = ports.firstOrNull { it.dir == dir }
+
+    fun refresh() {
+        ports = library.ports()
+        revision++
+        fontPresent = library.sharedFont.exists()
+        controllerConnected = hasController()
+    }
+
+    fun update(port: Port, settings: PortSettings) {
+        library.save(port, settings)
+        refresh()
+    }
+
+    fun toggleSwapDisplays() {
+        swapDisplays = !swapDisplays
+        prefs.edit().putBoolean("swap", swapDisplays).apply()
+    }
+
+    /** Asks before deleting a port with everything saved in it. */
+    fun askDelete(port: Port) {
+        question = Question(
+            "Borrar ${port.title}",
+            "Se borran el port, la partida guardada del juego y sus estados guardados. No se puede deshacer.",
+            "Borrar",
+        ) {
+            library.delete(port)
+            if (detail == port.dir) detail = null
+            if (selected == port.dir) selected = null
+            refresh()
+        }
+    }
+
+    /** Generates a port from the file the user picked. */
+    fun generate(uri: Uri) {
+        if (generation?.let { !it.finished && it.error == null } == true) return
+        generation = Generation()
+        thread(name = "kitsu-port") {
+            val result = runCatching {
+                val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
+                    ?: error("no se pudo abrir el archivo")
+                // The core takes the descriptor over and closes it.
+                val answer = Native.generatePort(descriptor.detachFd(), library.portsDir.path) { stage, fraction ->
+                    main.post { generation = Generation(stage, fraction) }
+                }
+                JSONObject(answer)
+            }
+            main.post {
+                val answer = result.getOrNull()
+                generation = when {
+                    answer?.optBoolean("ok") == true -> Generation(stage = GENERATION_STAGES.size, fraction = 1f, finished = true)
+                    else -> Generation(
+                        stage = generation?.stage ?: 0,
+                        error = explain(answer?.optString("error") ?: result.exceptionOrNull()?.message ?: "error desconocido"),
+                    )
+                }
+                refresh()
+                if (answer?.optBoolean("ok") == true) selected = File(answer.optString("dir"))
+            }
+        }
+    }
+
+    /** The core's reasons, said for the person holding the device. */
+    private fun explain(error: String): String = when {
+        error.contains("encrypt", ignoreCase = true) ->
+            "La copia está cifrada. Kitsu3DS necesita una copia descifrada de tu propio cartucho. ($error)"
+        error.contains("unrecognised", ignoreCase = true) || error.contains("cartridge images", ignoreCase = true) ->
+            "El archivo no es una imagen de cartucho (.3ds/.cci). ($error)"
+        else -> error
+    }
+
+    /** Copies the console's shared font the user picked into the app's storage. */
+    fun importFont(uri: Uri) {
+        thread(name = "kitsu-font") {
+            val result = runCatching {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: error("no se pudo abrir el archivo")
+                if (bytes.size < 0x100000 || bytes.size > 0x800000) {
+                    error("el archivo no tiene el tamaño de una fuente compartida (${megabytes(bytes.size.toLong())})")
+                }
+                library.sharedFont.writeBytes(bytes)
+            }
+            main.post {
+                result.exceptionOrNull()?.let { message = "No se importó la fuente: ${it.message}" }
+                refresh()
+            }
+        }
+    }
+
+    /** Starts a port, from a saved state if one is given. */
+    fun play(port: Port, resume: SaveSlot?) {
+        if (starting || session != null) return
+        if (port.needsRegeneration) {
+            message = "Este port se generó con otra versión de Kitsu3DS. Genéralo de nuevo desde Ports."
+            return
+        }
+        starting = true
+        val played = library.save(port, port.settings.copy(lastPlayed = System.currentTimeMillis()))
+        thread(name = "kitsu-start") {
+            val result = GameSession.start(played, library.sharedFont, resume)
+            main.post {
+                starting = false
+                result.onSuccess { session = it }
+                result.onFailure { message = "No se pudo iniciar ${port.title}: ${it.message}" }
+                refresh()
+            }
+        }
+    }
+
+    /** Leaves the game, saving the automatic state to resume from. */
+    fun stop(saveAutomatic: Boolean = true) {
+        val running = session ?: return
+        session = null
+        thread(name = "kitsu-stop") {
+            running.close(saveAutomatic)
+            main.post { refresh() }
+        }
+    }
+
+    /** Whether the on-screen controls should show for this port now. */
+    fun showTouchControls(port: Port): Boolean = when (port.settings.touchControls) {
+        TouchControls.Always -> true
+        TouchControls.Never -> false
+        TouchControls.Auto -> !controllerConnected
+    }
+
+    private fun hasController(): Boolean = InputDevice.getDeviceIds().any { id ->
+        val device = InputDevice.getDevice(id) ?: return@any false
+        !device.isVirtual && device.sources and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD
+    }
+
+    /** A key of a controller while a game runs. Returns whether it was the game's. */
+    fun onKey(event: KeyEvent): Boolean {
+        val running = session ?: return false
+        val bit = Pad.ofKey(event.keyCode)
+        if (bit == 0) return false
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> running.key(bit, true)
+            KeyEvent.ACTION_UP -> running.key(bit, false)
+        }
+        return true
+    }
+
+    /** A stick or a hat of a controller while a game runs: both move like the D-pad. */
+    fun onMotion(event: MotionEvent): Boolean {
+        val running = session ?: return false
+        if (event.source and InputDevice.SOURCE_JOYSTICK != InputDevice.SOURCE_JOYSTICK) return false
+        val x = event.getAxisValue(MotionEvent.AXIS_X) + event.getAxisValue(MotionEvent.AXIS_HAT_X)
+        val y = event.getAxisValue(MotionEvent.AXIS_Y) + event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        var bits = 0
+        if (x < -0.5f) bits = bits or Pad.LEFT
+        if (x > 0.5f) bits = bits or Pad.RIGHT
+        if (y < -0.5f) bits = bits or Pad.UP
+        if (y > 0.5f) bits = bits or Pad.DOWN
+        running.setStick(bits)
+        return true
+    }
+}

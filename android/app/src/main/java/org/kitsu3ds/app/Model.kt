@@ -1,0 +1,154 @@
+package org.kitsu3ds.app
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import org.json.JSONObject
+import java.io.File
+
+/** The layout of ports this build runs; another number means "generate again". */
+const val PORT_FORMAT = 1
+
+/** How the two screens of the game are arranged. */
+enum class ScreenLayout(val label: String) {
+    Stacked("Apiladas"),
+    SideBySide("Lado a lado"),
+    TopOnly("Solo superior"),
+    TwoDisplays("Dos pantallas físicas"),
+}
+
+/** When the on-screen controls show. */
+enum class TouchControls(val label: String) {
+    Auto("Automático"),
+    Always("Siempre"),
+    Never("Nunca"),
+}
+
+/** What the user chose for one game; kept in the port's `settings.json`. */
+data class PortSettings(
+    val layout: ScreenLayout = ScreenLayout.Stacked,
+    /** 0 draws in software; 1..4 is the OpenGL internal resolution. */
+    val scale: Int = 2,
+    val touchControls: TouchControls = TouchControls.Auto,
+    val favorite: Boolean = false,
+    /** Milliseconds since the epoch; 0 if never played. */
+    val lastPlayed: Long = 0,
+)
+
+/** A saved state of a game. Slot 0 is the one saved when leaving the game. */
+data class SaveSlot(val slot: Int, val file: File, val savedAt: Long) {
+    val thumbnail: File get() = File(file.parentFile, file.nameWithoutExtension + ".png")
+}
+
+/** A port in the library. */
+data class Port(
+    val dir: File,
+    val title: String,
+    val publisher: String?,
+    val region: String?,
+    val productCode: String,
+    val programId: String,
+    val format: Int,
+    val romSize: Long,
+    val hasIcon: Boolean,
+    val settings: PortSettings,
+) {
+    val rom: File get() = File(dir, "rom.3ds")
+    val saveFile: File get() = File(dir, "save.bin")
+    val statesDir: File get() = File(dir, "states")
+    val needsRegeneration: Boolean get() = format != PORT_FORMAT || !rom.exists()
+
+    /** Two letters for the cover when the title has no icon. */
+    val initials: String
+        get() = title.split(' ', '-', ':').filter { it.isNotBlank() }.take(2)
+            .joinToString("") { it.first().uppercase() }.ifEmpty { "?" }
+
+    fun icon(): Bitmap? =
+        if (hasIcon) BitmapFactory.decodeFile(File(dir, "icon.png").path) else null
+
+    fun slotFile(slot: Int): File = File(statesDir, if (slot == 0) "auto.state" else "slot$slot.state")
+
+    fun slots(): List<SaveSlot> = (0..SLOTS).mapNotNull { slot ->
+        slotFile(slot).takeIf { it.exists() }?.let { SaveSlot(slot, it, it.lastModified()) }
+    }
+
+    /** The most recent state, which "Reanudar" resumes from. */
+    fun latestSlot(): SaveSlot? = slots().maxByOrNull { it.savedAt }
+
+    companion object {
+        /** Numbered slots the user saves to (besides the automatic one). */
+        const val SLOTS = 10
+    }
+}
+
+/** The library: the ports under the app's private `ports` folder, and the system files. */
+class Library(context: Context) {
+    val portsDir = File(context.filesDir, "ports").apply { mkdirs() }
+    private val systemDir = File(context.filesDir, "system").apply { mkdirs() }
+
+    /** The console's shared font, which the user imports from their own console. */
+    val sharedFont: File get() = File(systemDir, "shared_font.bin")
+
+    fun ports(): List<Port> = portsDir.listFiles().orEmpty()
+        .filter { it.isDirectory && !it.name.startsWith(".") }
+        .mapNotNull(::read)
+        .sortedBy { it.title.lowercase() }
+
+    private fun read(dir: File): Port? = runCatching {
+        val json = JSONObject(File(dir, "port.json").readText())
+        Port(
+            dir = dir,
+            title = json.getString("title"),
+            publisher = json.optString("publisher").takeIf { !json.isNull("publisher") },
+            region = json.optString("region").takeIf { !json.isNull("region") },
+            productCode = json.optString("product_code"),
+            programId = json.optString("program_id"),
+            format = json.optInt("format"),
+            romSize = json.optLong("rom_size"),
+            hasIcon = json.optBoolean("has_icon"),
+            settings = readSettings(dir),
+        )
+    }.getOrNull()
+
+    private fun readSettings(dir: File): PortSettings = runCatching {
+        val json = JSONObject(File(dir, "settings.json").readText())
+        PortSettings(
+            layout = ScreenLayout.entries.getOrElse(json.optInt("layout")) { ScreenLayout.Stacked },
+            scale = json.optInt("scale", 2).coerceIn(0, 4),
+            touchControls = TouchControls.entries.getOrElse(json.optInt("touch")) { TouchControls.Auto },
+            favorite = json.optBoolean("favorite"),
+            lastPlayed = json.optLong("last_played"),
+        )
+    }.getOrDefault(PortSettings())
+
+    fun save(port: Port, settings: PortSettings): Port {
+        val json = JSONObject()
+            .put("layout", settings.layout.ordinal)
+            .put("scale", settings.scale)
+            .put("touch", settings.touchControls.ordinal)
+            .put("favorite", settings.favorite)
+            .put("last_played", settings.lastPlayed)
+        runCatching { File(port.dir, "settings.json").writeText(json.toString()) }
+        return port.copy(settings = settings)
+    }
+
+    fun delete(port: Port) {
+        port.dir.deleteRecursively()
+    }
+}
+
+/** "hace 2 h", "hace 3 días", for a time in milliseconds since the epoch. */
+fun ago(time: Long, now: Long = System.currentTimeMillis()): String {
+    val minutes = (now - time) / 60_000
+    return when {
+        minutes < 1 -> "ahora mismo"
+        minutes < 60 -> "hace $minutes min"
+        minutes < 60 * 24 -> "hace ${minutes / 60} h"
+        else -> "hace ${minutes / (60 * 24)} días"
+    }
+}
+
+/** A size in bytes for people. */
+fun megabytes(bytes: Long): String =
+    if (bytes >= 1L shl 30) "%.1f GB".format(bytes / (1L shl 30).toDouble())
+    else "${bytes / (1L shl 20)} MB"

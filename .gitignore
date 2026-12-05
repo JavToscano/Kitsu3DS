@@ -11,3 +11,10 @@ local.properties
 
 # Private local test dumps, never committed
 /tests/local/
+
+# Android build output (the native library is built by scripts/build-android-core.sh)
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/app/src/main/jniLibs/

@@ -1,0 +1,80 @@
+# ADR-015: The Android app and its bridge to the Rust core
+
+## Status
+Proposed (built and run on the Android emulator of the development Mac, as a phone and with a
+simulated second display; nothing run on an Android device or the Thor yet)
+
+## Context
+The core is Rust; the Android interface is Kotlin with Compose (AGENTS.md). The app has to do
+on the device what the development tools do on the Mac: take the user's own game dump, prepare
+it, keep a library of what was prepared, and run it, on phones and on consoles with two
+screens (ADR-006).
+
+Two workspace rules get in the way:
+
+- `unsafe_code` is forbidden workspace-wide. A function the Java virtual machine calls is a
+  foreign function with an exported name, which Rust 2024 only accepts as `unsafe`.
+- Third-party crates need a justification and a notices entry.
+
+"Port" also needs a definition. ADR-005 plans compiling the game's code ahead of time on the
+device. That compiler does not exist; today the game's code runs in the interpreter.
+
+## Decision
+- A new crate, `kitsune-android`, is what the app calls. It is the second crate that overrides
+  the workspace lint (after `kitsune-gl`, ADR-014): `unsafe_code = "allow"`, with
+  `unsafe_op_in_unsafe_fn` and Clippy's `undocumented_unsafe_blocks` denied. The `unsafe` is
+  confined to `src/jni.rs` (the exported functions and the direct byte buffers the app hands
+  over for frames and sound); the rest of the crate is safe Rust and builds and is tested on
+  the host.
+- Every exported function runs inside `catch_unwind`: a panic becomes an error value (or a
+  stopped session with a message), never an unwind into the virtual machine.
+- A **port** is a folder in the app's private storage, made on the device from the user's dump:
+  the dump checked (a decrypted cartridge image whose executable loads) and
+  copied up to the end of its last partition, its icon, and a manifest (`port.json`: format
+  version, title, product code, SHA-256 of the source, `"execution": "interpreter"`). The
+  manifest's `format` number lets a later version of the app ask for a port to be generated
+  again; that is where compiled code will go when ADR-005 is implemented. The app says plainly
+  that today a port runs in the interpreter.
+- A game runs in a **session**: one thread owns the kernel, the interpreter and the renderer
+  (OpenGL ES through `kitsune-gl`, or the software rasteriser); the app sends input and
+  commands (pause, speed, save and load state) and copies out finished frames and sound.
+  Frames go through memory (RGBA into a bitmap the app draws); see Consequences.
+- The app (`android/`, package `org.kitsu3ds.app`) is one activity drawn with Compose
+  (foundation only, no Material). On a device with a second display it opens a second window
+  on it (`android.app.Presentation`) and splits itself: upper screen and lower, touch screen.
+  A setting swaps which physical display is which, because nothing tells the app which of the
+  two is above the other.
+- The dependency is `jni` (MIT OR Apache-2.0), only for Android targets: typed wrappers for the
+  virtual machine's function table (strings, byte arrays, direct buffers, exceptions). Writing
+  that table by hand would be a few hundred lines of `unsafe` declarations with no benefit.
+  The app's own dependencies are AndroidX and Compose (Apache-2.0), resolved by Gradle.
+
+## Alternatives
+- A native activity drawn entirely from Rust: no library, settings or file-picker interface
+  without writing a user-interface toolkit.
+- UniFFI or another binding generator: a build-time code generator and a larger dependency
+  tree for eight functions.
+- Rendering straight to an Android surface (EGL window surface per display): faster, but two
+  displays means two surfaces shared with the emulation thread's context; left for when the
+  cost of going through memory is measured on a device.
+- Keeping only a reference to the user's file instead of copying it: the permission to read
+  it can be revoked and the file can move; a port must keep working.
+
+## Consequences
+- A second crate needs review for memory safety; its unsafe surface is one file.
+- A port takes as much storage as the dump's used part (about 1.8 GB for the test game).
+- Frames are read back from the graphics card and copied twice (core to app, app to screen).
+  Fine on the emulator; on a device it may cost frames, and it is the first thing to change.
+- The analog stick is sent as the directional pad: the HID service does not model the circle
+  pad yet.
+
+## Validation
+- Tests in `kitsune-android` (host): a file that is not a game is refused and leaves nothing
+  behind; an encrypted image is refused with its reason; and, when the local test dump is
+  present, it becomes a port that starts and draws (skipped without the dump).
+- On the Android emulator (arm64 image on the development Mac, local): port generated from the
+  dump through the system file picker, shared font imported, the game started with OpenGL ES at
+  2x, on-screen controls, save and load of a state, leaving and resuming, sideways layout,
+  and two-display mode with a simulated second display.
+- Android device / Thor (speed, sound latency, a real controller, the two physical screens):
+  Pending.

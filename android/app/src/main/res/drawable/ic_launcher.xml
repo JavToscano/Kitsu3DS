@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The fox mark of the design, on the app's ground colour. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#EBEBEB" />
+        </shape>
+    </item>
+    <item android:bottom="20dp" android:left="20dp" android:right="20dp" android:top="20dp">
+        <vector
+            android:width="108dp"
+            android:height="108dp"
+            android:viewportWidth="32"
+            android:viewportHeight="32">
+            <path
+                android:fillColor="#2D2D2D"
+                android:pathData="M4,5l7,5h10l7,-5v13c0,6 -5,10 -12,10S4,24 4,18z" />
+            <path
+                android:fillColor="#FFFFFF"
+                android:pathData="M12,18m-1.8,0a1.8,1.8 0,1 1,3.6 0a1.8,1.8 0,1 1,-3.6 0M20,18m-1.8,0a1.8,1.8 0,1 1,3.6 0a1.8,1.8 0,1 1,-3.6 0M14.5,22.5h3L16,24z" />
+        </vector>
+    </item>
+</layer-list>

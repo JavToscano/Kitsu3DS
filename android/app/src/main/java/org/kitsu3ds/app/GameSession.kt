@@ -1,0 +1,220 @@
+package org.kitsu3ds.app
+
+import android.graphics.Bitmap
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.view.KeyEvent
+import org.json.JSONObject
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.concurrent.thread
+
+/** The console's buttons, as the core's pad bits. */
+object Pad {
+    const val A = 1 shl 0
+    const val B = 1 shl 1
+    const val SELECT = 1 shl 2
+    const val START = 1 shl 3
+    const val RIGHT = 1 shl 4
+    const val LEFT = 1 shl 5
+    const val UP = 1 shl 6
+    const val DOWN = 1 shl 7
+    const val R = 1 shl 8
+    const val L = 1 shl 9
+    const val X = 1 shl 10
+    const val Y = 1 shl 11
+
+    /**
+     * The pad bit of a key of a game controller or keyboard, or 0. The face buttons follow the
+     * position Nintendo prints them at: Android's "A" is the bottom button, the console's B.
+     */
+    fun ofKey(keyCode: Int): Int = when (keyCode) {
+        KeyEvent.KEYCODE_BUTTON_A -> B
+        KeyEvent.KEYCODE_BUTTON_B -> A
+        KeyEvent.KEYCODE_BUTTON_X -> Y
+        KeyEvent.KEYCODE_BUTTON_Y -> X
+        KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_L2 -> L
+        KeyEvent.KEYCODE_BUTTON_R1, KeyEvent.KEYCODE_BUTTON_R2 -> R
+        KeyEvent.KEYCODE_BUTTON_START -> START
+        KeyEvent.KEYCODE_BUTTON_SELECT -> SELECT
+        KeyEvent.KEYCODE_DPAD_UP -> UP
+        KeyEvent.KEYCODE_DPAD_DOWN -> DOWN
+        KeyEvent.KEYCODE_DPAD_LEFT -> LEFT
+        KeyEvent.KEYCODE_DPAD_RIGHT -> RIGHT
+        else -> 0
+    }
+}
+
+/** How a session is doing, as the core reports it. */
+data class SessionStatus(
+    val running: Boolean = true,
+    val stopped: String? = null,
+    val speed: Float = 0f,
+    val renderer: String = "",
+    val notice: String? = null,
+)
+
+/**
+ * A running port: owns the core's session, the bitmaps its screens are copied into and the
+ * thread that plays its sound.
+ */
+class GameSession private constructor(val port: Port, private val id: Long, scale: Int) {
+    private val factor = scale.coerceAtLeast(1)
+    private val buffers = arrayOf(direct(400 * 240 * 4 * factor * factor), direct(320 * 240 * 4 * factor * factor))
+    private val bitmaps = arrayOfNulls<Bitmap>(2)
+
+    // Buttons held on the touch controls and on a controller, kept apart so that releasing one
+    // does not release the other.
+    @Volatile private var touchPad = 0
+    @Volatile private var keyPad = 0
+    @Volatile private var stickPad = 0
+    @Volatile private var touch: Pair<Int, Int>? = null
+    @Volatile private var alive = true
+
+    private val audio = thread(name = "kitsu-audio") { playSound() }
+
+    /** The latest image of a screen (0 top, 1 bottom); the same bitmap is reused between calls. */
+    @Synchronized
+    fun frame(screen: Int): Bitmap? {
+        if (!alive) return bitmaps[screen]
+        val buffer = buffers[screen]
+        buffer.rewind()
+        val size = Native.sessionFrame(id, screen, buffer)
+        if (size == 0) return bitmaps[screen]
+        val (width, height) = (size ushr 16) to (size and 0xFFFF)
+        var bitmap = bitmaps[screen]
+        if (bitmap == null || bitmap.width != width || bitmap.height != height) {
+            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply { setHasAlpha(false) }
+            bitmaps[screen] = bitmap
+        }
+        buffer.rewind()
+        buffer.limit(width * height * 4)
+        bitmap.copyPixelsFromBuffer(buffer)
+        buffer.clear()
+        return bitmap
+    }
+
+    fun setTouchPad(bits: Int) { touchPad = bits; push() }
+    fun setStick(bits: Int) { stickPad = bits; push() }
+    fun key(bit: Int, down: Boolean) {
+        keyPad = if (down) keyPad or bit else keyPad and bit.inv()
+        push()
+    }
+
+    /** A touch on the bottom screen in its 320x240 pixels, or null when lifted. */
+    fun setTouch(point: Pair<Int, Int>?) { touch = point; push() }
+
+    private fun push() {
+        if (!alive) return
+        val point = touch
+        Native.sessionInput(id, touchPad or keyPad or stickPad, point?.first ?: -1, point?.second ?: -1)
+    }
+
+    fun setPaused(paused: Boolean) { if (alive) Native.sessionCommand(id, if (paused) 0 else 1, "") }
+    fun setSpeed(speed: Int) { if (alive) Native.sessionCommand(id, 2, speed.toString()) }
+
+    /** Asks for the state to be saved to a slot, with what the top screen shows as its picture. */
+    fun saveState(slot: Int) {
+        if (!alive) return
+        val file = port.slotFile(slot)
+        file.parentFile?.mkdirs()
+        Native.sessionCommand(id, 3, file.path)
+        frame(0)?.let { top ->
+            runCatching {
+                File(file.parentFile, file.nameWithoutExtension + ".png").outputStream().use {
+                    Bitmap.createScaledBitmap(top, 200, 120, true).compress(Bitmap.CompressFormat.PNG, 90, it)
+                }
+            }
+        }
+    }
+
+    fun loadState(slot: Int) { if (alive) Native.sessionCommand(id, 4, port.slotFile(slot).path) }
+
+    fun status(): SessionStatus {
+        if (!alive) return SessionStatus(running = false, stopped = "stopped")
+        return runCatching {
+            val json = JSONObject(Native.sessionStatus(id))
+            SessionStatus(
+                running = json.getBoolean("running"),
+                stopped = json.optString("stopped").takeIf { !json.isNull("stopped") },
+                speed = json.optDouble("speed", 0.0).toFloat(),
+                renderer = json.optString("renderer"),
+                notice = json.optString("notice").takeIf { !json.isNull("notice") },
+            )
+        }.getOrDefault(SessionStatus())
+    }
+
+    /**
+     * Saves the automatic state, waits briefly for it to be written, and ends the session. Call
+     * from a background thread.
+     */
+    fun close(saveAutomatic: Boolean) {
+        if (!alive) return
+        if (saveAutomatic && status().running) {
+            saveState(0)
+            // The state is written between two frames; a paused or stuck game answers late.
+            var tries = 0
+            while (tries++ < 60 && status().notice == null) Thread.sleep(50)
+        }
+        alive = false
+        audio.join(500)
+        synchronized(this) { Native.sessionStop(id) }
+    }
+
+    private fun playSound() {
+        val frames = 480
+        val format = AudioFormat.Builder()
+            .setSampleRate(RATE)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+            .build()
+        val minimum = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(maxOf(minimum, frames * 4 * 4))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }.getOrNull() ?: return
+        val samples = ShortArray(frames * 2)
+        track.play()
+        while (alive) {
+            if (!Native.sessionAudio(id, samples, samples.size)) samples.fill(0)
+            track.write(samples, 0, samples.size)
+        }
+        runCatching { track.stop() }
+        track.release()
+    }
+
+    companion object {
+        private const val RATE = 48_000
+
+        private fun direct(bytes: Int): ByteBuffer =
+            ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder())
+
+        /** Starts a port; call from a background thread (loading takes a moment). */
+        fun start(port: Port, sharedFont: File, resume: SaveSlot?): Result<GameSession> = runCatching {
+            val scale = port.settings.scale
+            val answer = JSONObject(
+                Native.sessionStart(
+                    port.rom.path,
+                    if (sharedFont.exists()) sharedFont.path else "",
+                    port.saveFile.path,
+                    resume?.file?.path ?: "",
+                    scale,
+                    RATE,
+                )
+            )
+            if (!answer.optBoolean("ok")) error(answer.optString("error", "no se pudo iniciar el juego"))
+            GameSession(port, answer.getLong("id"), scale)
+        }
+    }
+}

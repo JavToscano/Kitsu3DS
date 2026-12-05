@@ -1,0 +1,429 @@
+//! Running a port: the emulation on a thread of its own, at the console's pace, with the
+//! screens, the sound and the input passed through shared state.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use kitsune_formats::SeekSource;
+use kitsune_hle::RomImage;
+use kitsune_hle::audio::{Playback, SharedAudio};
+use kitsune_hle::gsp::{SharedFrames, TICKS_PER_FRAME};
+use kitsune_hle::hid::InputScript;
+use kitsune_kernel::{Kernel, KernelConfig, RunOutcome};
+
+/// The console's clock, in ticks per second.
+const TICKS_PER_SECOND: f64 = 268_111_856.0;
+/// Interpreter steps a frame may take before the emulation is considered stuck.
+const STEP_BUDGET: u64 = 120_000_000;
+
+/// What a session is started with.
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    /// The port's game data (`rom.3ds`).
+    pub rom: PathBuf,
+    /// The console's shared font, which the user supplies; titles that draw text with it need it.
+    pub shared_font: Option<PathBuf>,
+    /// Where the game's own save data is kept.
+    pub save_file: Option<PathBuf>,
+    /// A saved state to resume from.
+    pub state: Option<PathBuf>,
+    /// Internal resolution as a multiple of the console's, drawn with OpenGL; 0 draws in
+    /// software at the console's resolution.
+    pub scale: usize,
+}
+
+/// A screen of the console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    /// The upper, 400 pixels wide.
+    Top,
+    /// The lower, touch-sensitive, 320 pixels wide.
+    Bottom,
+}
+
+/// How a session is doing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Status {
+    /// Why the emulation stopped, once it has.
+    pub stopped: Option<String>,
+    /// Emulated time over real time during the last few seconds (1.0 is the console's pace).
+    pub speed: f32,
+    /// Frames run.
+    pub frame: u64,
+    /// How 3D is drawn, for showing to the user.
+    pub renderer: String,
+    /// The outcome of the last state saved or loaded, until the next one.
+    pub notice: Option<String>,
+}
+
+/// What the app tells the emulation thread.
+#[derive(Default)]
+struct Control {
+    pad: u32,
+    touch: Option<(u16, u16)>,
+    paused: bool,
+    /// Frames to run per frame of real time (1 is normal).
+    speed: u32,
+    save: Option<PathBuf>,
+    load: Option<PathBuf>,
+    quit: bool,
+}
+
+/// A running port.
+pub struct Session {
+    control: Arc<Mutex<Control>>,
+    frames: SharedFrames,
+    audio: SharedAudio,
+    playback: Mutex<(Playback, Vec<f32>)>,
+    status: Arc<Mutex<Status>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Session {
+    /// Loads the port and starts running it. Sound is produced for a device playing
+    /// `audio_rate` frames per second.
+    pub fn start(config: Config, audio_rate: u32) -> Result<Self, String> {
+        let control = Arc::new(Mutex::new(Control {
+            speed: 1,
+            ..Control::default()
+        }));
+        let frames = SharedFrames::default();
+        let audio = SharedAudio::default();
+        let status = Arc::new(Mutex::new(Status::default()));
+        let (loaded, wait) = mpsc::channel();
+        let thread = {
+            let (control, frames, audio, status) = (
+                control.clone(),
+                frames.clone(),
+                audio.clone(),
+                status.clone(),
+            );
+            std::thread::Builder::new()
+                .name("emulation".into())
+                // The interpreter and the services recurse little, but debug builds are hungry.
+                .stack_size(16 << 20)
+                .spawn(move || {
+                    // Everything is built here: the kernel and the OpenGL context stay on the
+                    // thread that uses them.
+                    let machine = match Machine::load(&config, &frames, audio) {
+                        Ok(machine) => {
+                            if let Ok(mut s) = status.lock() {
+                                s.renderer = machine.renderer.clone();
+                            }
+                            let _ = loaded.send(Ok(()));
+                            machine
+                        }
+                        Err(e) => {
+                            let _ = loaded.send(Err(e));
+                            return;
+                        }
+                    };
+                    let reason = machine.run(&control, &status);
+                    if let Ok(mut s) = status.lock() {
+                        s.stopped = Some(reason);
+                    }
+                })
+                .map_err(|e| format!("cannot start the emulation thread: {e}"))?
+        };
+        match wait.recv() {
+            Ok(Ok(())) => Ok(Self {
+                control,
+                frames,
+                audio,
+                playback: Mutex::new((Playback::new(audio_rate), Vec::new())),
+                status,
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("the emulation thread ended while loading the game".to_string()),
+        }
+    }
+
+    /// Sets the buttons held (bits of [`kitsune_hle::hid::button`]) and the touch on the bottom
+    /// screen, in its 320x240 pixels.
+    pub fn set_input(&self, pad: u32, touch: Option<(u16, u16)>) {
+        if let Ok(mut c) = self.control.lock() {
+            c.pad = pad;
+            c.touch = touch.map(|(x, y)| (x.min(319), y.min(239)));
+        }
+    }
+
+    /// Pauses or resumes the emulation.
+    pub fn set_paused(&self, paused: bool) {
+        if let Ok(mut c) = self.control.lock() {
+            c.paused = paused;
+        }
+    }
+
+    /// Sets how many frames run per frame of real time (1 to 4).
+    pub fn set_speed(&self, speed: u32) {
+        if let Ok(mut c) = self.control.lock() {
+            c.speed = speed.clamp(1, 4);
+        }
+    }
+
+    /// Asks for the state to be saved to `file` between two frames.
+    pub fn save_state(&self, file: &Path) {
+        if let Ok(mut c) = self.control.lock() {
+            c.save = Some(file.to_path_buf());
+        }
+    }
+
+    /// Asks for the state in `file` to be loaded between two frames.
+    pub fn load_state(&self, file: &Path) {
+        if let Ok(mut c) = self.control.lock() {
+            c.load = Some(file.to_path_buf());
+        }
+    }
+
+    /// Copies the latest image of `screen` into `out` as RGBA and returns its size; `None` when
+    /// there is no image yet or `out` is too small for it.
+    pub fn copy_frame(&self, screen: Screen, out: &mut [u8]) -> Option<(usize, usize)> {
+        let sink = self.frames.lock().ok()?;
+        let image = match screen {
+            Screen::Top => sink.top.as_ref(),
+            Screen::Bottom => sink.bottom.as_ref(),
+        }?;
+        let bytes = out.get_mut(..image.rgba.len())?;
+        bytes.copy_from_slice(&image.rgba);
+        Some((image.width, image.height))
+    }
+
+    /// Fills `out` with interleaved stereo sound for the device.
+    pub fn render_audio(&self, out: &mut [i16]) {
+        let (Ok(mut playback), Ok(mut queue)) = (self.playback.lock(), self.audio.lock()) else {
+            out.fill(0);
+            return;
+        };
+        let (playback, mixed) = &mut *playback;
+        mixed.resize(out.len(), 0.0);
+        playback.render(&mut queue, mixed, 2);
+        for (sample, value) in out.iter_mut().zip(mixed.iter()) {
+            *sample = (value.clamp(-1.0, 1.0) * 32767.0) as i16;
+        }
+    }
+
+    /// How the session is doing. Reading it takes the notice of the last saved or loaded state.
+    pub fn status(&self) -> Status {
+        match self.status.lock() {
+            Ok(mut status) => {
+                let now = status.clone();
+                status.notice = None;
+                now
+            }
+            Err(_) => Status {
+                stopped: Some("the emulation thread panicked".to_string()),
+                ..Status::default()
+            },
+        }
+    }
+
+    /// Stops the emulation and waits for its thread.
+    pub fn stop(&mut self) {
+        if let Ok(mut c) = self.control.lock() {
+            c.quit = true;
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The kernel, the game's memory and what feeds them.
+struct Machine {
+    kernel: Kernel,
+    memory: kitsune_memory::AddressSpace,
+    input: Arc<Mutex<InputScript>>,
+    frame: u64,
+    renderer: String,
+}
+
+impl Machine {
+    fn load(config: &Config, frames: &SharedFrames, audio: SharedAudio) -> Result<Self, String> {
+        let open = || {
+            std::fs::File::open(&config.rom)
+                .map_err(|e| format!("cannot open the game data: {e}"))
+                .and_then(|f| SeekSource::new(f).map_err(|e| e.to_string()))
+        };
+        let process = crate::loader::load(&open()?)?;
+        let source = Arc::new(open()?);
+        let ncch = crate::loader::executable(&*source)?;
+        let romfs = ncch.romfs(&*source).map_err(|e| e.to_string())?;
+        let mut rom = RomImage::new(source.clone(), romfs.level3_offset, romfs.level3_size);
+        if let Some((offset, size)) = ncch.exefs(&*source).ok().and_then(|e| e.file_range("icon")) {
+            rom = rom.with_icon(offset, size);
+        }
+        let shared_font = match &config.shared_font {
+            Some(file) => {
+                Some(std::fs::read(file).map_err(|e| format!("cannot read the shared font: {e}"))?)
+            }
+            None => None,
+        };
+        let mut kernel =
+            Kernel::new(KernelConfig::old3ds(process.system_mode).map_err(|e| e.to_string())?);
+        let input = Arc::new(Mutex::new(InputScript::default()));
+        let (backend, renderer) = match config.scale {
+            0 => (None, "software".to_string()),
+            scale => match kitsune_gl::Renderer::headless(scale) {
+                Ok(r) => {
+                    let name = format!("OpenGL {scale}x · {}", r.description());
+                    (
+                        Some(Box::new(r) as Box<dyn kitsune_gpu::pica::hw::Backend>),
+                        name,
+                    )
+                }
+                Err(e) => (None, format!("software (OpenGL: {e})")),
+            },
+        };
+        kitsune_hle::register_all_with_renderer(
+            &mut kernel,
+            Some(rom),
+            shared_font,
+            Some(frames.clone()),
+            Some(input.clone()),
+            Some(audio),
+            config.save_file.clone(),
+            backend,
+        );
+        let mut memory = process.memory;
+        kernel.install(&mut memory).map_err(|e| e.to_string())?;
+        kernel
+            .create_main_thread(
+                &mut memory,
+                process.entry,
+                crate::loader::STACK_TOP,
+                process.priority,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut machine = Self {
+            kernel,
+            memory,
+            input,
+            frame: 0,
+            renderer,
+        };
+        if let Some(state) = &config.state {
+            machine.load_state(state)?;
+        }
+        Ok(machine)
+    }
+
+    fn save_state(&mut self, file: &Path) -> Result<(), String> {
+        let data = self
+            .kernel
+            .save_state(&mut self.memory)
+            .map_err(|e| e.to_string())?;
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        // Written beside the file and renamed, so a failed write keeps the earlier state.
+        let partial = file.with_extension("partial");
+        std::fs::write(&partial, data).map_err(|e| e.to_string())?;
+        std::fs::rename(&partial, file).map_err(|e| e.to_string())
+    }
+
+    fn load_state(&mut self, file: &Path) -> Result<(), String> {
+        let data = std::fs::read(file).map_err(|e| format!("cannot read the saved state: {e}"))?;
+        self.kernel
+            .load_state(&mut self.memory, &data)
+            .map_err(|e| format!("cannot load the saved state: {e}"))?;
+        self.frame = self.kernel.ticks() / TICKS_PER_FRAME;
+        Ok(())
+    }
+
+    /// Runs frames until told to quit or until the emulation stops; returns why.
+    fn run(mut self, control: &Mutex<Control>, status: &Mutex<Status>) -> String {
+        let frame_time = Duration::from_secs_f64(TICKS_PER_FRAME as f64 / TICKS_PER_SECOND);
+        let mut deadline = Instant::now();
+        let (mut counted, mut since) = (0u32, Instant::now());
+        loop {
+            let (pad, touch, paused, speed, save, load) = {
+                let Ok(mut c) = control.lock() else {
+                    return "the app's side of the session panicked".to_string();
+                };
+                if c.quit {
+                    return "stopped".to_string();
+                }
+                (
+                    c.pad,
+                    c.touch,
+                    c.paused,
+                    c.speed.max(1),
+                    c.save.take(),
+                    c.load.take(),
+                )
+            };
+            let mut notice = None;
+            if let Some(file) = save {
+                notice = Some(match self.save_state(&file) {
+                    Ok(()) => "saved".to_string(),
+                    Err(e) => format!("error: {e}"),
+                });
+            }
+            if let Some(file) = load {
+                match self.load_state(&file) {
+                    Ok(()) => notice = Some("loaded".to_string()),
+                    // A state that fails half-way leaves the machine unusable.
+                    Err(e) if e.starts_with("cannot load") => return e,
+                    Err(e) => notice = Some(format!("error: {e}")),
+                }
+            }
+            if let Some(notice) = notice
+                && let Ok(mut s) = status.lock()
+            {
+                s.notice = Some(notice);
+            }
+            if paused {
+                std::thread::sleep(Duration::from_millis(20));
+                (deadline, counted, since) = (Instant::now(), 0, Instant::now());
+                continue;
+            }
+
+            if let Ok(mut script) = self.input.lock() {
+                script.presses.clear();
+                script.touches.clear();
+                if pad != 0 {
+                    script.presses.push((self.frame, 6, pad));
+                }
+                if let Some((x, y)) = touch {
+                    script.touches.push((self.frame, 6, x, y));
+                }
+            }
+            self.kernel.tick_limit = Some((self.frame + 1) * TICKS_PER_FRAME);
+            match self.kernel.run(&mut self.memory, STEP_BUDGET) {
+                Ok(RunOutcome::TickLimit) => {}
+                Ok(outcome) => return format!("the game stopped: {outcome:?}"),
+                Err(e) => return format!("the game stopped: {e}"),
+            }
+            self.frame += 1;
+
+            counted += 1;
+            let elapsed = since.elapsed();
+            if elapsed >= Duration::from_secs(2) {
+                if let Ok(mut s) = status.lock() {
+                    s.speed = (f64::from(counted) * frame_time.as_secs_f64()
+                        / elapsed.as_secs_f64()) as f32;
+                    s.frame = self.frame;
+                }
+                (counted, since) = (0, Instant::now());
+            }
+
+            // Keep the console's pace; after falling far behind, do not try to catch up.
+            deadline += frame_time / speed;
+            let now = Instant::now();
+            if deadline > now {
+                std::thread::sleep(deadline - now);
+            } else if now - deadline > Duration::from_millis(100) {
+                deadline = now;
+            }
+        }
+    }
+}

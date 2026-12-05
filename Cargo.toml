@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kitsune-errors", "crates/kitsune-types", "crates/kitsune-formats", "crates/kitsune-arm", "crates/kitsune-memory", "crates/kitsune-kernel", "crates/kitsune-hle", "crates/kitsune-gpu", "crates/kitsune-gl"]
+members = ["crates/kitsune-errors", "crates/kitsune-types", "crates/kitsune-formats", "crates/kitsune-arm", "crates/kitsune-memory", "crates/kitsune-kernel", "crates/kitsune-hle", "crates/kitsune-gpu", "crates/kitsune-gl", "crates/kitsune-android"]
 
 [workspace.package]
 version = "0.0.1"

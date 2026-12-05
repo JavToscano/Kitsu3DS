@@ -1,0 +1,342 @@
+//! The functions Kotlin's `org.kitsu3ds.app.Native` object declares as `external`.
+//!
+//! Rules kept by every function here:
+//! - No panic crosses into the Java virtual machine: the body runs inside
+//!   [`std::panic::catch_unwind`] and a panic becomes the function's failure value.
+//! - Sessions are named by numbers handed to Kotlin, looked up in a table; no pointer to Rust
+//!   data ever leaves this module.
+//! - `unsafe` appears in three places only: the exported names, taking ownership of a file
+//!   descriptor, and viewing a direct byte buffer as a slice.
+
+use std::collections::HashMap;
+use std::os::fd::FromRawFd;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use jni::JNIEnv;
+use jni::objects::{JByteBuffer, JObject, JShortArray, JString, JValue};
+use jni::sys::{jboolean, jint, jlong, jstring};
+
+use crate::port::{self, json_string};
+use crate::session::{Config, Screen, Session};
+
+/// The running sessions by the number Kotlin knows them by.
+fn sessions() -> &'static Mutex<HashMap<i64, Arc<Mutex<Session>>>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<i64, Arc<Mutex<Session>>>>> = OnceLock::new();
+    SESSIONS.get_or_init(Mutex::default)
+}
+
+fn session(id: jlong) -> Option<Arc<Mutex<Session>>> {
+    sessions().lock().ok()?.get(&id).cloned()
+}
+
+/// A Java string as a Rust one; empty when it is null or cannot be read.
+fn text(env: &mut JNIEnv, value: &JString) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+    env.get_string(value).map(Into::into).unwrap_or_default()
+}
+
+/// A path argument, where the empty string means "none".
+fn path(env: &mut JNIEnv, value: &JString) -> Option<PathBuf> {
+    Some(text(env, value))
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// A Rust string as a Java one (null if the virtual machine cannot make it).
+fn java_string(env: &mut JNIEnv, value: &str) -> jstring {
+    env.new_string(value)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+fn failure(message: &str) -> String {
+    format!("{{\"ok\":false,\"error\":{}}}", json_string(message))
+}
+
+/// `generatePort(fd: Int, library: String, listener: PortListener): String`
+///
+/// Generates a port from the open file `fd`, which this call takes over and closes. Calls
+/// `listener.onProgress(stage: Int, fraction: Float)` on the calling thread. Returns JSON:
+/// `{"ok":true,"dir":...}` or `{"ok":false,"error":...}`.
+// SAFETY: the exported name is the one the Java virtual machine looks up for
+// `org.kitsu3ds.app.Native.generatePort`; nothing else in the process defines it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_kitsu3ds_app_Native_generatePort<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    fd: jint,
+    library: JString<'local>,
+    listener: JObject<'local>,
+) -> jstring {
+    let library = text(&mut env, &library);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if fd < 0 {
+            return failure("the file could not be opened");
+        }
+        // SAFETY: Kotlin opened this descriptor for this call and detached it from its
+        // ParcelFileDescriptor, so it is open, owned by nobody else, and ours to close; the
+        // `File` closes it when dropped.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut last = (-1, -1);
+        let mut progress = |stage: port::Stage, fraction: f32| {
+            // One call per percent at most: crossing into Java a million times would cost
+            // more than the copy.
+            let step = (stage as i32, (fraction * 100.0) as i32);
+            if step == last {
+                return;
+            }
+            last = step;
+            let call = env.call_method(
+                &listener,
+                "onProgress",
+                "(IF)V",
+                &[JValue::Int(stage as i32), JValue::Float(fraction)],
+            );
+            if call.is_err() {
+                // The listener threw: forget it and carry on, the result still reports.
+                let _ = env.exception_clear();
+            }
+        };
+        match port::generate(file, std::path::Path::new(&library), &mut progress) {
+            Ok((dir, _)) => format!(
+                "{{\"ok\":true,\"dir\":{}}}",
+                json_string(&dir.to_string_lossy())
+            ),
+            Err(e) => failure(&e),
+        }
+    }))
+    .unwrap_or_else(|_| failure("generating the port failed unexpectedly"));
+    java_string(&mut env, &result)
+}
+
+/// `sessionStart(rom, sharedFont, saveFile, state: String, scale: Int, audioRate: Int): String`
+///
+/// Starts running a port. Empty strings mean "none". Returns JSON: `{"ok":true,"id":N}` or
+/// `{"ok":false,"error":...}`.
+// SAFETY: the exported name is the one the Java virtual machine looks up for
+// `org.kitsu3ds.app.Native.sessionStart`; nothing else in the process defines it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionStart<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    rom: JString<'local>,
+    shared_font: JString<'local>,
+    save_file: JString<'local>,
+    state: JString<'local>,
+    scale: jint,
+    audio_rate: jint,
+) -> jstring {
+    static NEXT: AtomicI64 = AtomicI64::new(1);
+    let config = Config {
+        rom: PathBuf::from(text(&mut env, &rom)),
+        shared_font: path(&mut env, &shared_font),
+        save_file: path(&mut env, &save_file),
+        state: path(&mut env, &state),
+        scale: usize::try_from(scale).unwrap_or(0).min(4),
+    };
+    let rate = u32::try_from(audio_rate).unwrap_or(48_000);
+    let result = catch_unwind(|| match Session::start(config, rate) {
+        Ok(session) => {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            match sessions().lock() {
+                Ok(mut table) => {
+                    table.insert(id, Arc::new(Mutex::new(session)));
+                    format!("{{\"ok\":true,\"id\":{id}}}")
+                }
+                Err(_) => failure("the session table is unusable"),
+            }
+        }
+        Err(e) => failure(&e),
+    })
+    .unwrap_or_else(|_| failure("starting the game failed unexpectedly"));
+    java_string(&mut env, &result)
+}
+
+/// `sessionInput(id: Long, pad: Int, touchX: Int, touchY: Int)`
+///
+/// Sets the buttons held and the touch on the bottom screen (negative: no touch).
+// SAFETY: the exported name is the one the Java virtual machine looks up for
+// `org.kitsu3ds.app.Native.sessionInput`; nothing else in the process defines it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionInput<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    id: jlong,
+    pad: jint,
+    touch_x: jint,
+    touch_y: jint,
+) {
+    let _ = catch_unwind(|| {
+        let touch = u16::try_from(touch_x).ok().zip(u16::try_from(touch_y).ok());
+        if let Some(session) = session(id)
+            && let Ok(session) = session.lock()
+        {
+            session.set_input(pad as u32, touch);
+        }
+    });
+}
+
+/// `sessionFrame(id: Long, screen: Int, pixels: ByteBuffer): Int`
+///
+/// Copies the latest image of a screen (0 top, 1 bottom) into the direct buffer `pixels` as
+/// RGBA. Returns `width << 16 | height`, or 0 when there is no image or it does not fit.
+// SAFETY: the exported name is the one the Java virtual machine looks up for
+// `org.kitsu3ds.app.Native.sessionFrame`; nothing else in the process defines it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionFrame<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    id: jlong,
+    screen: jint,
+    pixels: JByteBuffer<'local>,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Ok(address), Ok(capacity)) = (
+            env.get_direct_buffer_address(&pixels),
+            env.get_direct_buffer_capacity(&pixels),
+        ) else {
+            return 0;
+        };
+        if address.is_null() {
+            return 0;
+        }
+        // SAFETY: the virtual machine reports `capacity` bytes at `address` for this direct
+        // buffer, which Kotlin allocated and keeps alive (and does not touch from another
+        // thread) for the duration of this call; bytes have no alignment or validity
+        // requirements.
+        let out = unsafe { std::slice::from_raw_parts_mut(address, capacity) };
+        let screen = if screen == 0 {
+            Screen::Top
+        } else {
+            Screen::Bottom
+        };
+        let Some(session) = session(id) else { return 0 };
+        let Ok(session) = session.lock() else {
+            return 0;
+        };
+        match session.copy_frame(screen, out) {
+            Some((width, height)) if width < 0x8000 && height < 0x1_0000 => {
+                ((width << 16) | height) as jint
+            }
+            _ => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// `sessionAudio(id: Long, samples: ShortArray, count: Int): Boolean`
+///
+/// Fills the first `count` entries of `samples` with interleaved stereo sound.
+// SAFETY: the exported name is the one the Java virtual machine looks up for
+// `org.kitsu3ds.app.Native.sessionAudio`; nothing else in the process defines it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionAudio<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    id: jlong,
+    samples: JShortArray<'local>,
+    count: jint,
+) -> jboolean {
+    let done = catch_unwind(AssertUnwindSafe(|| {
+        let count = usize::try_from(count).unwrap_or(0).min(1 << 16);
+        let mut mixed = vec![0i16; count];
+        let Some(session) = session(id) else {
+            return false;
+        };
+        match session.lock() {
+            Ok(session) => session.render_audio(&mut mixed),
+            Err(_) => return false,
+        }
+        env.set_short_array_region(&samples, 0, &mixed).is_ok()
+    }))
+    .unwrap_or(false);
+    jboolean::from(done)
+}
+
+/// `sessionCommand(id: Long, command: Int, argument: String)`
+///
+/// 0 pause, 1 resume, 2 speed (argument: "1".."4"), 3 save the state to the file `argument`,
+/// 4 load the state in the file `argument`.
+// SAFETY: the exported name is the one the Java virtual machine looks up for
+// `org.kitsu3ds.app.Native.sessionCommand`; nothing else in the process defines it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionCommand<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    id: jlong,
+    command: jint,
+    argument: JString<'local>,
+) {
+    let argument = text(&mut env, &argument);
+    let _ = catch_unwind(|| {
+        let Some(session) = session(id) else { return };
+        let Ok(session) = session.lock() else { return };
+        match command {
+            0 => session.set_paused(true),
+            1 => session.set_paused(false),
+            2 => session.set_speed(argument.parse().unwrap_or(1)),
+            3 => session.save_state(std::path::Path::new(&argument)),
+            4 => session.load_state(std::path::Path::new(&argument)),
+            _ => {}
+        }
+    });
+}
+
+/// `sessionStatus(id: Long): String`
+///
+/// JSON: `{"running":bool,"stopped":string|null,"speed":number,"frame":number,
+/// "renderer":string,"notice":string|null}`.
+// SAFETY: the exported name is the one the Java virtual machine looks up for
+// `org.kitsu3ds.app.Native.sessionStatus`; nothing else in the process defines it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionStatus<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    id: jlong,
+) -> jstring {
+    let result = catch_unwind(|| {
+        let status = session(id).and_then(|s| s.lock().ok().map(|s| s.status()));
+        let optional = |s: &Option<String>| s.as_deref().map_or("null".to_string(), json_string);
+        match status {
+            Some(s) => format!(
+                "{{\"running\":{},\"stopped\":{},\"speed\":{:.3},\"frame\":{},\"renderer\":{},\"notice\":{}}}",
+                s.stopped.is_none(),
+                optional(&s.stopped),
+                s.speed,
+                s.frame,
+                json_string(&s.renderer),
+                optional(&s.notice)
+            ),
+            None => "{\"running\":false,\"stopped\":\"no such session\",\"speed\":0,\"frame\":0,\"renderer\":\"\",\"notice\":null}".to_string(),
+        }
+    })
+    .unwrap_or_default();
+    java_string(&mut env, &result)
+}
+
+/// `sessionStop(id: Long)`
+///
+/// Stops a session and frees it. The game's own save data is already on disk; nothing else is
+/// kept.
+// SAFETY: the exported name is the one the Java virtual machine looks up for
+// `org.kitsu3ds.app.Native.sessionStop`; nothing else in the process defines it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionStop<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    id: jlong,
+) {
+    let _ = catch_unwind(|| {
+        let removed = sessions().lock().ok().and_then(|mut t| t.remove(&id));
+        if let Some(session) = removed
+            && let Ok(mut session) = session.lock()
+        {
+            session.stop();
+        }
+    });
+}
