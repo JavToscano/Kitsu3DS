@@ -1665,12 +1665,17 @@ impl Pica {
             })
             .collect();
         self.note(format!(
-            "  tev {} upd {:#x} buf {:#x} alphatest {:#x} lighting {:#x}",
+            "  tev {} upd {:#x} buf {:#x} alphatest {:#x} lighting {:#x} stencil {:#x} {:#x} \
+             write {:#x} read {:#x}",
             tev.join(" "),
             r[0xE0],
             r[0xFD],
             r[0x104],
-            r[0x8F]
+            r[0x8F],
+            r[0x105],
+            r[0x106],
+            r[0x115],
+            r[0x114]
         ));
         if self.regs[0x8F] & 1 != 0 {
             let first = tris.first().map(|t| t[0].attr);
