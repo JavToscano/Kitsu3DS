@@ -225,4 +225,36 @@ pub trait HleService {
     fn poll(&mut self, _now: u64, _ctx: &mut ServiceContext<'_>) -> Result<()> {
         Ok(())
     }
+
+    /// Writes the service's state to a snapshot. `mem` is there for services that must first
+    /// settle work held outside guest memory. Stateless services write nothing.
+    fn save_state(
+        &mut self,
+        _w: &mut kitsune_memory::state::Writer,
+        _mem: &mut AddressSpace,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Restores what [`save_state`](Self::save_state) wrote. Host-side connections (the game
+    /// image, input, screen sinks) are kept as they are.
+    fn load_state(&mut self, _r: &mut kitsune_memory::state::Reader<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    /// For a session created at run time through [`ServiceContext::open_session`]: the name of
+    /// the registered service that can recreate it and the kind it should be asked for.
+    fn session_owner(&self) -> Option<(&str, &str)> {
+        None
+    }
+
+    /// Recreates a session of `kind` that named this service as its owner, from the state its
+    /// [`save_state`](Self::save_state) wrote. `None` if the kind is not known.
+    fn restore_session(
+        &mut self,
+        _kind: &str,
+        _r: &mut kitsune_memory::state::Reader<'_>,
+    ) -> Result<Option<Box<dyn HleService>>> {
+        Ok(None)
+    }
 }

@@ -6,6 +6,28 @@
 //! [`ServiceContext::unsupported_command`](kitsune_kernel::ServiceContext::unsupported_command)
 //! and answered with a failure, never a fabricated success.
 
+/// Implements the snapshot methods of `HleService` by writing the listed fields in order.
+macro_rules! service_state {
+    ($($f:ident),* $(,)?) => {
+        fn save_state(
+            &mut self,
+            w: &mut kitsune_memory::state::Writer,
+            _mem: &mut kitsune_memory::AddressSpace,
+        ) -> kitsune_errors::Result<()> {
+            $(w.put(&self.$f);)*
+            Ok(())
+        }
+
+        fn load_state(
+            &mut self,
+            r: &mut kitsune_memory::state::Reader<'_>,
+        ) -> kitsune_errors::Result<()> {
+            $(self.$f = r.get()?;)*
+            Ok(())
+        }
+    };
+}
+
 pub mod apt;
 pub mod cfg;
 pub mod dsp;

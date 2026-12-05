@@ -379,12 +379,14 @@ impl Kernel {
     /// Polls every service whose time has come.
     fn poll_services(&mut self, mem: &mut AddressSpace) -> Result<()> {
         let now = self.ticks;
-        let due: Vec<String> = self
+        let mut due: Vec<String> = self
             .services
             .iter()
             .filter(|(_, s)| s.next_poll().is_some_and(|t| t <= now))
             .map(|(name, _)| name.clone())
             .collect();
+        // Poll in name order so a run does not depend on the hash map's iteration order.
+        due.sort();
         let tls = self.threads.get(self.current).map_or(0, |t| t.tls);
         for name in due {
             let Some(mut service) = self.services.remove(&name) else {

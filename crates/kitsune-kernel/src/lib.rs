@@ -11,6 +11,7 @@ mod handles;
 mod ipc;
 mod result;
 mod sched;
+mod state;
 mod svc;
 
 pub use handles::{CURRENT_PROCESS, CURRENT_THREAD, HandleTable, ObjId, Object, ResetType};

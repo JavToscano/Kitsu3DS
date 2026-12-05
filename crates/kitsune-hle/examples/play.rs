@@ -1,7 +1,10 @@
 //! Real-time desktop frontend for development: opens a window, runs the kernel one 60 Hz frame at
 //! a time and feeds the HID service from the host keyboard and mouse.
 //!
-//! Usage: `play <dump.3ds> [--shared-font <file>]`
+//! Usage: `play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state]`
+//!
+//! `--state` names the snapshot file used by F5/F9 (default `tests/local/kitsu.state`; it holds the
+//! game's memory, so it must stay out of the repository). `--load-state` resumes from it at start.
 //!
 //! Controls:
 //!   Arrows        D-pad
@@ -10,6 +13,7 @@
 //!   Backspace     Select
 //!   Q / E         L / R
 //!   Left mouse    touch on the bottom screen (lower half of the window)
+//!   F5 / F9       save / load the snapshot
 //!   Escape        quit
 
 #[path = "../../kitsune-arm/tests/common/mod.rs"]
@@ -25,7 +29,7 @@ use kitsune_hle::RomImage;
 use kitsune_hle::gsp::{SharedFrames, TICKS_PER_FRAME};
 use kitsune_hle::hid::{InputScript, button};
 use kitsune_kernel::{Kernel, KernelConfig, RunOutcome, ThreadState, Wait};
-use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 /// Window width: the top screen is 400 wide.
 const WIDTH: usize = 400;
@@ -78,9 +82,21 @@ fn main() {
         .create_main_thread(&mut memory, entry, STACK_TOP, priority)
         .unwrap();
 
+    let state_file = args
+        .iter()
+        .position(|a| a == "--state")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| "tests/local/kitsu.state".to_string());
+    let mut frame: u64 = 0;
+    if args.iter().any(|a| a == "--load-state") {
+        load_snapshot(&state_file, &mut kernel, &mut memory, &mut frame);
+    }
+
     println!("{name}, main thread priority {priority:#x}");
     println!("Arrows=DPad  Z/X/C/V=A/B/X/Y  Enter=Start  Backspace=Select  Q/E=L/R");
     println!("Left mouse on the lower half = touch the bottom screen. Escape quits.");
+    println!("F5 saves and F9 loads the snapshot {state_file}.");
 
     let mut window = Window::new(
         "Kitsu3DS (dev)",
@@ -96,12 +112,24 @@ fn main() {
     window.set_target_fps(60);
 
     let mut buffer = vec![0u32; WIDTH * HEIGHT];
-    let mut frame: u64 = 0;
     // A normal frame runs a few million interpreter steps. A guest busy-wait would blow through
     // this budget, so returning `StepLimit` quickly and dumping the state shows which thread spins.
     let step_budget: u64 = 120_000_000;
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
+        if window.is_key_pressed(Key::F5, KeyRepeat::No) {
+            match kernel.save_state(&mut memory) {
+                Ok(data) => match std::fs::write(&state_file, &data) {
+                    Ok(()) => println!("saved {state_file} at frame {frame}"),
+                    Err(e) => println!("cannot write {state_file}: {e}"),
+                },
+                Err(e) => println!("cannot take a snapshot: {e}"),
+            }
+        }
+        if window.is_key_pressed(Key::F9, KeyRepeat::No) {
+            load_snapshot(&state_file, &mut kernel, &mut memory, &mut frame);
+        }
+
         // Host keyboard -> 3DS pad (held state, so holding A/B fast-forwards dialogue).
         let k = |key| window.is_key_down(key);
         let mut pad = 0u32;
@@ -181,6 +209,29 @@ fn main() {
             dump_state(&frames_sink, &kernel, &memory, frame);
         }
     }
+}
+
+/// Loads the snapshot in `file` and moves the frame counter to it. A snapshot that cannot be read
+/// or decoded leaves the emulation unusable, so that ends the program.
+fn load_snapshot(
+    file: &str,
+    kernel: &mut Kernel,
+    memory: &mut kitsune_memory::AddressSpace,
+    frame: &mut u64,
+) {
+    let data = match std::fs::read(file) {
+        Ok(data) => data,
+        Err(e) => {
+            println!("cannot read {file}: {e}");
+            return;
+        }
+    };
+    if let Err(e) = kernel.load_state(memory, &data) {
+        println!("cannot load {file}: {e}");
+        std::process::exit(1);
+    }
+    *frame = kernel.ticks() / TICKS_PER_FRAME;
+    println!("loaded {file} at frame {frame}");
 }
 
 /// Writes the latest screens and the kernel's thread states to `/tmp/kitsu-*` (debugging aid).

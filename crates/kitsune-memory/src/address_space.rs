@@ -143,6 +143,45 @@ impl AddressSpace {
         }
     }
 
+    /// Writes every mapped page (index, permissions and content) to a snapshot. Pages that are
+    /// entirely zero are stored without their content.
+    pub fn save_state(&self, w: &mut crate::state::Writer) {
+        let mapped = self.pages.iter().filter(|p| p.is_some()).count();
+        w.put(&(mapped as u64));
+        for (index, page) in self.pages.iter().enumerate() {
+            let Some(page) = page else { continue };
+            w.put(&(index as u32));
+            w.put(&page.perm.0);
+            let zero = page.data.iter().all(|&b| b == 0);
+            w.put(&zero);
+            if !zero {
+                w.bytes(&page.data[..]);
+            }
+        }
+    }
+
+    /// Replaces every mapping with the ones in a snapshot written by
+    /// [`save_state`](Self::save_state). Watches are kept.
+    pub fn load_state(&mut self, r: &mut crate::state::Reader<'_>) -> Result<()> {
+        let mapped: u64 = r.get()?;
+        let mut pages = Vec::new();
+        pages.resize_with(PAGE_COUNT, || None);
+        for _ in 0..mapped {
+            let index = r.get::<u32>()? as usize;
+            let perm = Perm(r.get::<u8>()? & 7);
+            let mut data = Box::new([0u8; PAGE]);
+            if !r.get::<bool>()? {
+                data.copy_from_slice(r.bytes(PAGE)?);
+            }
+            *pages
+                .get_mut(index)
+                .ok_or_else(|| crate::state::invalid("page index"))? = Some(Page { data, perm });
+        }
+        self.pages = pages;
+        self.code_epoch += 1;
+        Ok(())
+    }
+
     /// Starts recording guest writes that overlap `address` (a debugging aid; see
     /// [`take_watch_hits`](Self::take_watch_hits)).
     pub fn watch(&mut self, address: u32) {

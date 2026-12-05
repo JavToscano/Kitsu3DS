@@ -607,3 +607,10 @@ impl Cpu {
         Ok(())
     }
 }
+
+kitsune_memory::impl_state!(Vfp {
+    s,
+    fpscr,
+    fpexc,
+    fpsid
+});

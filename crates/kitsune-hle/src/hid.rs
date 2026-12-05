@@ -173,6 +173,17 @@ impl HleService for Hid {
         Self::NAME
     }
 
+    service_state!(
+        next_update,
+        last_pad,
+        index,
+        touch_index,
+        started,
+        handles,
+        accelerometer,
+        gyroscope,
+    );
+
     fn next_poll(&self) -> Option<u64> {
         self.handles.map(|_| self.next_update)
     }
@@ -302,6 +313,11 @@ impl HleService for Hid {
         })
     }
 }
+
+kitsune_memory::impl_state!(IpcHandles {
+    shared_memory,
+    events
+});
 
 #[cfg(test)]
 mod tests {

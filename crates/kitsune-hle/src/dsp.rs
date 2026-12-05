@@ -302,6 +302,17 @@ impl HleService for Dsp {
         Self::NAME
     }
 
+    service_state!(
+        semaphore_event,
+        loaded,
+        semaphore,
+        interrupt_events,
+        pipes,
+        next_frame,
+        frames,
+        sources,
+    );
+
     fn next_poll(&self) -> Option<u64> {
         self.next_frame
     }
@@ -482,6 +493,16 @@ impl HleService for Dsp {
         })
     }
 }
+
+kitsune_memory::impl_state!(SourceState {
+    pos,
+    cur_len,
+    cur_id,
+    last_id,
+    playing,
+    dirty,
+    queue
+});
 
 #[cfg(test)]
 mod tests {

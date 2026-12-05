@@ -19,6 +19,29 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (savestates)
+
+- **Snapshots del emulador** (`Kernel::save_state` / `Kernel::load_state`): guardan kernel (hilos,
+  objetos, handles), todos los servicios HLE (incluidas las sesiones de archivo abiertas y los
+  almacenes de guardado compartidos), el estado del Pica y toda la memoria del proceso. Formato
+  binario propio (`kitsune_memory::state`), sin dependencias nuevas; solo lo lee la build que lo
+  escribió (cabecera con versión: hay que subir `VERSION` en `kitsune-kernel/src/state.rs` si cambia
+  cualquier layout). No guarda diagnósticos, trazas ni watches.
+- **Uso en `boot`:** `--save-state <archivo>` (al terminar la corrida), `--load-state <archivo>`
+  (los fotogramas siguen siendo absolutos: `--frames`, `--press`, etc. cuentan desde el arranque) y
+  `--state-hash` (hash del estado, para comparar corridas). **En `play`:** F5 guarda y F9 carga
+  (`--state <archivo>`, por defecto `tests/local/kitsu.state`; `--load-state` lo carga al iniciar).
+  El camino de `play` compila pero **no se ha probado** con la ventana.
+- Un snapshot contiene la memoria del juego: **nunca se versiona** (usar `tests/local/`, ignorado).
+- **Medido:** llegar al primer diálogo de Birch (fotograma 2600) tarda ~23 s desde el arranque;
+  cargar el snapshot y avanzar 400 fotogramas tarda ~3,6 s. El estado tras cargar y avanzar a 3000
+  es **idéntico byte a byte** (mismo hash) al de una corrida directa a 3000 con los mismos
+  argumentos. Ojo: con y sin `--screens` el estado difiere (el GSP se comporta distinto con sink),
+  así que hay que comparar corridas con las mismas opciones.
+- De paso, los servicios se sondean en orden de nombre (antes dependía del orden del `HashMap`).
+- Snapshot local de ejemplo: `tests/local/birch-2600.state` (generado con las pulsaciones
+  `A@600 A@1100 A@1400 A@1700 A@2000 A@2300`).
+
 ## Actualización 2026-12-04 (diagnóstico del "bloqueo")
 
 - Añadido `KITSUNE_EVENT_TRACE=1` (kernel): imprime por stderr la creación de objetos, `CreateEvent`,

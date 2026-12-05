@@ -157,6 +157,8 @@ impl HleService for Cfg {
         Self::NAME
     }
 
+    service_state!(blocks, region);
+
     fn dispatch(
         &mut self,
         request: &IpcRequest,

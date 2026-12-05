@@ -8,6 +8,7 @@
 
 mod address_space;
 mod flat;
+pub mod state;
 
 pub use address_space::{AddressSpace, Perm, Region, WatchHit};
 pub use flat::FlatMemory;

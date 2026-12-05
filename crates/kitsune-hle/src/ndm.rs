@@ -40,6 +40,8 @@ impl HleService for Ndm {
         Self::NAME
     }
 
+    service_state!(suspend_mask, override_mask);
+
     fn dispatch(
         &mut self,
         request: &IpcRequest,

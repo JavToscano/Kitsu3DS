@@ -15,6 +15,22 @@ pub enum PixelFormat {
     Rgba4,
 }
 
+impl kitsune_memory::state::State for PixelFormat {
+    fn save(&self, w: &mut kitsune_memory::state::Writer) {
+        w.put(&match self {
+            Self::Rgba8 => 0u8,
+            Self::Rgb8 => 1,
+            Self::Rgb565 => 2,
+            Self::Rgb5a1 => 3,
+            Self::Rgba4 => 4,
+        });
+    }
+    fn load(r: &mut kitsune_memory::state::Reader<'_>) -> kitsune_errors::Result<Self> {
+        Self::from_id(u32::from(r.get::<u8>()?))
+            .ok_or_else(|| kitsune_memory::state::invalid("pixel format"))
+    }
+}
+
 impl PixelFormat {
     /// Decodes a format id (0..=4).
     pub fn from_id(id: u32) -> Option<Self> {

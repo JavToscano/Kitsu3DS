@@ -827,6 +827,8 @@ impl HleService for Ro {
         Self::NAME
     }
 
+    service_state!(modules, initialized, pending_log, map_delta);
+
     fn dispatch(
         &mut self,
         request: &IpcRequest,
@@ -912,6 +914,43 @@ impl HleService for Ro {
         })
     }
 }
+
+kitsune_memory::impl_state!(Reloc {
+    tag,
+    kind,
+    last,
+    segment,
+    addend
+});
+kitsune_memory::impl_state!(ImportModule {
+    name,
+    indexed,
+    anonymous
+});
+kitsune_memory::impl_state!(Module {
+    name,
+    base,
+    size,
+    is_crs,
+    segment_base,
+    exports,
+    indexed_exports,
+    import_modules,
+    named_imports,
+    indexed_imports,
+    anonymous_imports,
+    import_relocs,
+    internal_relocs,
+    on_unresolved,
+    named_done,
+    indexed_done,
+    anonymous_done,
+    named_src,
+    indexed_src,
+    anonymous_src,
+    linked,
+    ranges
+});
 
 #[cfg(test)]
 mod tests {

@@ -63,6 +63,19 @@ pub enum Interrupt {
 }
 
 impl Interrupt {
+    fn from_id(id: u8) -> Option<Self> {
+        Some(match id {
+            0 => Interrupt::Psc0,
+            1 => Interrupt::Psc1,
+            2 => Interrupt::Pdc0,
+            3 => Interrupt::Pdc1,
+            4 => Interrupt::Ppf,
+            5 => Interrupt::P3d,
+            6 => Interrupt::Dma,
+            _ => return None,
+        })
+    }
+
     fn is_pdc(self) -> bool {
         matches!(self, Interrupt::Pdc0 | Interrupt::Pdc1)
     }
@@ -495,6 +508,52 @@ impl Gsp {
 impl HleService for Gsp {
     fn name(&self) -> &str {
         Self::NAME
+    }
+
+    fn save_state(
+        &mut self,
+        w: &mut kitsune_memory::state::Writer,
+        mem: &mut kitsune_memory::AddressSpace,
+    ) -> Result<()> {
+        self.pica.save_state(w, mem)?;
+        w.put(&self.dirty);
+        w.put(&self.shared);
+        w.put(&self.clients.iter().map(|c| c.event).collect::<Vec<u32>>());
+        w.put(&self.rights);
+        w.put(&self.next_vblank);
+        w.put(
+            &self
+                .pending
+                .iter()
+                .map(|&(client, interrupt)| (client, interrupt as u8))
+                .collect::<Vec<_>>(),
+        );
+        w.put(&self.lcd_force_black);
+        Ok(())
+    }
+
+    fn load_state(&mut self, r: &mut kitsune_memory::state::Reader<'_>) -> Result<()> {
+        self.pica.load_state(r)?;
+        self.dirty = r.get()?;
+        self.shared = r.get()?;
+        self.clients = r
+            .get::<Vec<u32>>()?
+            .into_iter()
+            .map(|event| Client { event })
+            .collect();
+        self.rights = r.get()?;
+        self.next_vblank = r.get()?;
+        self.pending = r
+            .get::<Vec<(usize, u8)>>()?
+            .into_iter()
+            .map(|(client, id)| {
+                Interrupt::from_id(id)
+                    .map(|interrupt| (client, interrupt))
+                    .ok_or_else(|| kitsune_memory::state::invalid("GSP interrupt"))
+            })
+            .collect::<Result<_>>()?;
+        self.lcd_force_black = r.get()?;
+        Ok(())
     }
 
     fn next_poll(&self) -> Option<u64> {

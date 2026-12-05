@@ -191,3 +191,11 @@ impl HandleTable {
         self.handles.is_empty()
     }
 }
+
+kitsune_memory::impl_state!(HandleTable {
+    objects,
+    refs,
+    handles,
+    next_handle,
+    next_object
+});

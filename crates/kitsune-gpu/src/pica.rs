@@ -417,6 +417,33 @@ impl ShaderUnit {
     }
 }
 
+kitsune_memory::impl_state!(ShaderUnit {
+    shader,
+    float_index,
+    float_words,
+    float_f32,
+    code_index,
+    desc_index
+});
+kitsune_memory::impl_state!(Stats {
+    lists,
+    draws,
+    triangles,
+    fragments,
+    tested,
+    skipped
+});
+kitsune_memory::impl_state!(RenderedColor {
+    addr,
+    width,
+    height,
+    format,
+    fragments,
+    order,
+    top,
+    bottom
+});
+
 /// A PICA breakpoint requested through `KITSUNE_PICA_BREAK` (a debugging aid).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DebugBreak {
@@ -738,6 +765,48 @@ impl Pica {
                 bottom,
             });
         }
+    }
+
+    /// Writes the GPU state to a snapshot. The cached render targets are written back to memory
+    /// first (and reloaded on the next draw), so the snapshot only holds registers, shader
+    /// programs and the per-frame record of rendered colour buffers.
+    pub fn save_state(
+        &mut self,
+        w: &mut kitsune_memory::state::Writer,
+        mem: &mut AddressSpace,
+    ) -> Result<()> {
+        self.sync(mem)?;
+        w.put(&self.regs);
+        w.put(&self.vs);
+        w.put(&self.gs);
+        w.put(&self.fixed_index);
+        w.put(&self.fixed_words);
+        w.put(&self.fixed);
+        w.put(&self.frame_colors);
+        w.put(&self.frame_order);
+        w.put(&self.stats);
+        Ok(())
+    }
+
+    /// Restores what [`Pica::save_state`] wrote. Cached render targets and decoded textures are
+    /// dropped; they are rebuilt from memory on demand.
+    pub fn load_state(&mut self, r: &mut kitsune_memory::state::Reader<'_>) -> Result<()> {
+        // Let the workers finish and discard whatever they were rendering.
+        let _ = self.worker.fetch();
+        self.target = None;
+        self.depth = None;
+        self.textures.clear();
+        self.jump_depth = 0;
+        self.regs = r.get()?;
+        self.vs = r.get()?;
+        self.gs = r.get()?;
+        self.fixed_index = r.get()?;
+        self.fixed_words = r.get()?;
+        self.fixed = r.get()?;
+        self.frame_colors = r.get()?;
+        self.frame_order = r.get()?;
+        self.stats = r.get()?;
+        Ok(())
     }
 
     /// Starts a new frame: forgets which colour buffers the previous frame rendered into.

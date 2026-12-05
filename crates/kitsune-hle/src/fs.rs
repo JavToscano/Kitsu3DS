@@ -155,6 +155,32 @@ pub struct Fs {
     /// Save-data "secure values" (anti-tampering), stored in memory by slot so a title's
     /// set/verify round-trip succeeds within the session.
     secure: HashMap<u32, u64>,
+    /// Stores read from a snapshot, by the identity they had when it was written, so restored
+    /// file sessions share them again.
+    restored: HashMap<u64, SharedSave>,
+    /// Identity given to the most recently created store.
+    next_store: u64,
+}
+
+/// Creates an empty store with the next free identity.
+fn new_store(next: &mut u64) -> SharedSave {
+    *next += 1;
+    let store = SharedSave::default();
+    if let Ok(mut s) = store.lock() {
+        s.id = *next;
+    }
+    store
+}
+
+/// Identity of a shared store (see `SaveStorage::id`).
+fn store_id(store: &SharedSave) -> u64 {
+    store.lock().map_or(u64::MAX, |s| s.id)
+}
+
+fn write_store(w: &mut kitsune_memory::state::Writer, store: &SharedSave) -> Result<()> {
+    w.put(&store_id(store));
+    w.put(&*store.lock().map_err(poisoned)?);
+    Ok(())
 }
 
 impl Fs {
@@ -333,7 +359,7 @@ impl Fs {
                     6..=8 => {
                         // ExtSaveData-style archives exist, empty and formatted, once opened.
                         self.extra.get(&n[0]).cloned().unwrap_or_else(|| {
-                            let s = SharedSave::default();
+                            let s = new_store(&mut self.next_store);
                             if let Ok(mut g) = s.lock() {
                                 g.format(FormatInfo {
                                     block_size: 0x200,
@@ -412,7 +438,7 @@ impl Fs {
                     .extra
                     .entry(n[0])
                     .or_insert_with(|| {
-                        let s = SharedSave::default();
+                        let s = new_store(&mut self.next_store);
                         if let Ok(mut g) = s.lock() {
                             g.format(FormatInfo {
                                 block_size: 0x200,
@@ -454,7 +480,7 @@ impl Fs {
                         n[0], n[2], n[1], n[4], n[5]
                     ),
                 );
-                let store = SharedSave::default();
+                let store = new_store(&mut self.next_store);
                 if let Ok(mut g) = store.lock() {
                     g.format(FormatInfo {
                         block_size: 0x200,
@@ -677,6 +703,12 @@ impl HleService for SaveDirectory {
         "fs:dir"
     }
 
+    service_state!(entries, next);
+
+    fn session_owner(&self) -> Option<(&str, &str)> {
+        Some((Fs::NAME, "save-directory"))
+    }
+
     fn dispatch(
         &mut self,
         request: &IpcRequest,
@@ -724,6 +756,19 @@ struct SaveFile {
 impl HleService for SaveFile {
     fn name(&self) -> &str {
         "fs:file"
+    }
+
+    fn save_state(
+        &mut self,
+        w: &mut kitsune_memory::state::Writer,
+        _mem: &mut kitsune_memory::AddressSpace,
+    ) -> Result<()> {
+        w.put(&self.path);
+        write_store(w, &self.storage)
+    }
+
+    fn session_owner(&self) -> Option<(&str, &str)> {
+        Some((Fs::NAME, "save-file"))
     }
 
     fn dispatch(
@@ -808,6 +853,118 @@ impl HleService for Fs {
         Self::NAME
     }
 
+    fn save_state(
+        &mut self,
+        w: &mut kitsune_memory::state::Writer,
+        _mem: &mut kitsune_memory::AddressSpace,
+    ) -> Result<()> {
+        w.put(&self.sdk_version);
+        w.put(&self.process_id);
+        w.put(&self.priority);
+        w.put(&self.next_archive);
+        w.put(&self.secure);
+        w.put(&self.next_store);
+        // Every distinct store once, then which store each user refers to.
+        let mut pool: Vec<&SharedSave> = vec![&self.save];
+        let mut extra: Vec<_> = self.extra.iter().collect();
+        extra.sort_by_key(|(id, _)| **id);
+        let mut archives: Vec<_> = self.archives.iter().collect();
+        archives.sort_by_key(|(handle, _)| **handle);
+        for store in extra
+            .iter()
+            .map(|(_, s)| *s)
+            .chain(archives.iter().map(|(_, s)| *s))
+        {
+            if !pool.iter().any(|p| Arc::ptr_eq(p, store)) {
+                pool.push(store);
+            }
+        }
+        w.put(&pool.len());
+        for store in pool {
+            write_store(w, store)?;
+        }
+        w.put(&store_id(&self.save));
+        w.put(
+            &extra
+                .iter()
+                .map(|(id, s)| (**id, store_id(s)))
+                .collect::<Vec<_>>(),
+        );
+        w.put(
+            &archives
+                .iter()
+                .map(|(handle, s)| (**handle, store_id(s)))
+                .collect::<Vec<_>>(),
+        );
+        Ok(())
+    }
+
+    fn load_state(&mut self, r: &mut kitsune_memory::state::Reader<'_>) -> Result<()> {
+        use kitsune_memory::state::invalid;
+        self.sdk_version = r.get()?;
+        self.process_id = r.get()?;
+        self.priority = r.get()?;
+        self.next_archive = r.get()?;
+        self.secure = r.get()?;
+        self.next_store = r.get()?;
+        self.restored.clear();
+        for _ in 0..r.get::<usize>()? {
+            let id: u64 = r.get()?;
+            let store: savedata::SaveStorage = r.get()?;
+            self.restored
+                .insert(id, Arc::new(std::sync::Mutex::new(store)));
+        }
+        let restored = &self.restored;
+        let find = |id: u64| {
+            restored
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| invalid("unknown save store"))
+        };
+        self.save = find(r.get()?)?;
+        self.extra = r
+            .get::<Vec<(u32, u64)>>()?
+            .into_iter()
+            .map(|(k, id)| Ok((k, find(id)?)))
+            .collect::<Result<_>>()?;
+        self.archives = r
+            .get::<Vec<(u64, u64)>>()?
+            .into_iter()
+            .map(|(k, id)| Ok((k, find(id)?)))
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
+
+    fn restore_session(
+        &mut self,
+        kind: &str,
+        r: &mut kitsune_memory::state::Reader<'_>,
+    ) -> Result<Option<Box<dyn HleService>>> {
+        Ok(match kind {
+            "save-directory" => Some(Box::new(SaveDirectory {
+                entries: r.get()?,
+                next: r.get()?,
+            })),
+            "save-file" => {
+                let path = r.get()?;
+                let id: u64 = r.get()?;
+                let content: savedata::SaveStorage = r.get()?;
+                // A file can outlive its archive: then the store is known only to its sessions.
+                let storage = self
+                    .restored
+                    .entry(id)
+                    .or_insert_with(|| Arc::new(std::sync::Mutex::new(content)))
+                    .clone();
+                Some(Box::new(SaveFile { storage, path }))
+            }
+            "romfs-file" => self
+                .rom
+                .clone()
+                .map(|image| Box::new(RomFsFile { image }) as Box<dyn HleService>),
+            _ => None,
+        })
+    }
+
     fn dispatch(
         &mut self,
         request: &IpcRequest,
@@ -866,6 +1023,10 @@ struct RomFsFile {
 impl HleService for RomFsFile {
     fn name(&self) -> &str {
         "fs:file"
+    }
+
+    fn session_owner(&self) -> Option<(&str, &str)> {
+        Some((Fs::NAME, "romfs-file"))
     }
 
     fn dispatch(
@@ -1163,6 +1324,63 @@ mod tests {
         assert_eq!(
             bed.call_words(&mut *file, &[0x0809_0000]).words()[1],
             ResultCode::INVALID_COMMAND_HEADER.0
+        );
+    }
+
+    #[test]
+    fn a_snapshot_keeps_file_sessions_sharing_their_store() {
+        use kitsune_memory::state::{Reader, Writer};
+        let mut mem = kitsune_memory::AddressSpace::new();
+        let mut fs = Fs::new(None);
+        fs.save.lock().unwrap().format(FormatInfo {
+            block_size: 0x200,
+            directories: 1,
+            files: 1,
+            duplicate: false,
+        });
+        fs.save.lock().unwrap().create_file("/a", 4).unwrap();
+        fs.archives.insert(7, fs.save.clone());
+        let private = new_store(&mut fs.next_store);
+        let mut shared_file = SaveFile {
+            storage: fs.save.clone(),
+            path: "/a".into(),
+        };
+        // A file whose archive was already closed: only the session knows its store.
+        let mut orphan_file = SaveFile {
+            storage: private,
+            path: "/b".into(),
+        };
+        let (mut fs_blob, mut shared_blob, mut orphan_blob) =
+            (Writer::new(), Writer::new(), Writer::new());
+        fs.save_state(&mut fs_blob, &mut mem).unwrap();
+        shared_file.save_state(&mut shared_blob, &mut mem).unwrap();
+        orphan_file.save_state(&mut orphan_blob, &mut mem).unwrap();
+        assert_eq!(shared_file.session_owner(), Some((Fs::NAME, "save-file")));
+
+        let mut restored = Fs::new(None);
+        restored
+            .load_state(&mut Reader::new(&fs_blob.into_bytes()))
+            .unwrap();
+        assert!(Arc::ptr_eq(&restored.archives[&7], &restored.save));
+        assert_eq!(restored.save.lock().unwrap().size("/a"), Some(4));
+        let before = Arc::strong_count(&restored.save);
+        let mut sessions = Vec::new();
+        for blob in [shared_blob, orphan_blob] {
+            let session = restored
+                .restore_session("save-file", &mut Reader::new(&blob.into_bytes()))
+                .unwrap();
+            sessions.push(session.expect("a save file session"));
+        }
+        assert_eq!(
+            Arc::strong_count(&restored.save),
+            before + 1,
+            "the restored file shares the service's store instead of owning a copy"
+        );
+        assert!(
+            restored
+                .restore_session("unknown", &mut Reader::new(&[]))
+                .unwrap()
+                .is_none()
         );
     }
 }

@@ -48,6 +48,20 @@ pub struct Cpu {
     pub vfp: crate::vfp::Vfp,
 }
 
+kitsune_memory::impl_state!(Cpu {
+    regs,
+    n,
+    z,
+    c,
+    v,
+    thumb,
+    q,
+    ge,
+    tls,
+    exclusive,
+    vfp
+});
+
 fn unsupported(why: &str, pc: u32) -> KitsuneError {
     KitsuneError::new(ErrorKind::UnsupportedInstruction, why.to_string())
         .with_context("pc", format!("{pc:#010x}"))

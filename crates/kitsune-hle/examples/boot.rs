@@ -201,6 +201,22 @@ fn main() {
     println!(
         "{name} ({program_id:016x}), system mode {system_mode}, main thread priority {priority:#x}"
     );
+    // `--load-state <file>` resumes from a snapshot written by `--save-state` (same ROM and
+    // build). Frame numbers stay absolute: `--frames`, `--press` and the rest count from boot.
+    if let Some(file) = args
+        .iter()
+        .position(|a| a == "--load-state")
+        .and_then(|i| args.get(i + 1))
+    {
+        let data = std::fs::read(file).expect("cannot read the snapshot");
+        kernel
+            .load_state(&mut memory, &data)
+            .expect("cannot load the snapshot");
+        println!(
+            "loaded {file} at frame {}",
+            kernel.ticks() / kitsune_hle::gsp::TICKS_PER_FRAME
+        );
+    }
     let mut preliminary_outcome = None;
     if let Some(from) = watch_from {
         let final_limit = kernel.tick_limit;
@@ -363,6 +379,27 @@ fn main() {
         Err(e) => format!("stopped: {e}"),
     };
     println!("{stop}");
+    // `--save-state <file>` writes a snapshot of where the run stopped. It holds the game's
+    // memory, so keep it out of the repository (`tests/local/` is ignored). `--state-hash` prints a
+    // hash of the same bytes, to compare two runs.
+    let save_to = args
+        .iter()
+        .position(|a| a == "--save-state")
+        .and_then(|i| args.get(i + 1));
+    if save_to.is_some() || args.iter().any(|a| a == "--state-hash") {
+        let data = kernel
+            .save_state(&mut memory)
+            .expect("cannot take a snapshot");
+        // FNV-1a, enough to tell two states apart.
+        let hash = data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        println!("state hash {hash:016x} ({} bytes)", data.len());
+        if let Some(file) = save_to {
+            std::fs::write(file, &data).expect("cannot write the snapshot");
+            println!("saved {file}");
+        }
+    }
     if let Some(prefix) = &screens_prefix
         && let Ok(sink) = frames_sink.lock()
     {

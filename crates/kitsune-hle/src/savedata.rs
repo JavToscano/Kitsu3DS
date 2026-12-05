@@ -45,7 +45,23 @@ pub struct SaveStorage {
     format: Option<FormatInfo>,
     files: BTreeMap<String, Vec<u8>>,
     directories: BTreeSet<String>,
+    /// Identity of the store among those of the filesystem service (0 is the title's save
+    /// data); snapshots use it to restore which sessions share a store.
+    pub(crate) id: u64,
 }
+
+kitsune_memory::impl_state!(FormatInfo {
+    block_size,
+    directories,
+    files,
+    duplicate
+});
+kitsune_memory::impl_state!(SaveStorage {
+    format,
+    files,
+    directories,
+    id
+});
 
 /// Shared handle to the storage (file sessions keep one).
 pub type SharedSave = Arc<Mutex<SaveStorage>>;

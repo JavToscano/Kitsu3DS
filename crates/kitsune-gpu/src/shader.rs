@@ -14,6 +14,15 @@ pub const MAX_DESC: usize = 128;
 /// Floating-point constant registers.
 pub const FLOAT_UNIFORMS: usize = 96;
 
+kitsune_memory::impl_state!(Shader {
+    code,
+    desc,
+    float_uniforms,
+    int_uniforms,
+    bool_uniforms,
+    entry
+});
+
 /// Shader program and uniform state.
 #[derive(Clone)]
 pub struct Shader {

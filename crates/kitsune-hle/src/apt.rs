@@ -137,6 +137,18 @@ impl HleService for Apt {
         Self::NAME
     }
 
+    service_state!(
+        lock,
+        events,
+        parameters,
+        shared_font_handle,
+        locked_transition,
+        initialized,
+        enabled,
+        notified_to_wait,
+        screen_capture_post_permission,
+    );
+
     fn dispatch(
         &mut self,
         request: &IpcRequest,
@@ -298,6 +310,12 @@ impl Apt {
         ))
     }
 }
+
+kitsune_memory::impl_state!(Parameter {
+    sender,
+    command,
+    data
+});
 
 #[cfg(test)]
 mod tests {

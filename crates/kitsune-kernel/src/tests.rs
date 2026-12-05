@@ -724,6 +724,20 @@ impl HleService for Ticker {
     fn dispatch(&mut self, req: &IpcRequest, ctx: &mut ServiceContext<'_>) -> Result<IpcResponse> {
         Ok(ctx.unsupported_command("ticker", req))
     }
+    fn save_state(
+        &mut self,
+        w: &mut kitsune_memory::state::Writer,
+        _mem: &mut AddressSpace,
+    ) -> Result<()> {
+        w.put(&self.event);
+        w.put(&self.at);
+        Ok(())
+    }
+    fn load_state(&mut self, r: &mut kitsune_memory::state::Reader<'_>) -> Result<()> {
+        self.event = r.get()?;
+        self.at = r.get()?;
+        Ok(())
+    }
     fn next_poll(&self) -> Option<u64> {
         self.at
     }
@@ -792,4 +806,90 @@ fn exclusive_accesses_stay_atomic_across_preemption() {
             "quantum {quantum}: no increment may be lost"
         );
     }
+}
+
+/// The program of `a_service_event_wakes_threads_even_when_everything_is_blocked`: waits on handle
+/// 0x100, then stores 0x55 at `DATA` and exits.
+const WAIT_THEN_STORE: [u32; 8] = [
+    0xE3E0_2000,
+    0xE3E0_3000,
+    0xE3A0_0C01,
+    0xEF00_0024,
+    0xE3A0_4602,
+    0xE3A0_1055,
+    0xE584_1000,
+    0xEF00_0003,
+];
+
+#[test]
+fn a_snapshot_resumes_exactly_where_it_was_taken() {
+    let (mut k, mut mem) = boot(&WAIT_THEN_STORE);
+    let event = k.handles.insert(Object::Event {
+        signaled: false,
+        reset: ResetType::OneShot,
+    });
+    k.register_service(Box::new(Ticker {
+        event,
+        at: Some(5_000_000),
+        polled_at: vec![],
+    }));
+    // Stop while the thread is blocked and the service has not fired yet.
+    k.tick_limit = Some(1_000);
+    assert_eq!(k.run(&mut mem, 1_000_000).unwrap(), RunOutcome::TickLimit);
+    let snapshot = k.save_state(&mut mem).unwrap();
+    assert_eq!(
+        k.save_state(&mut mem).unwrap(),
+        snapshot,
+        "taking a snapshot does not change the state"
+    );
+
+    // The original run, continued.
+    k.tick_limit = None;
+    assert_eq!(k.run(&mut mem, 1_000_000).unwrap(), RunOutcome::ProcessExit);
+    assert_eq!(mem.read_u32(DATA).unwrap(), 0x55);
+
+    // A fresh kernel with the same services but different state, restored from the snapshot.
+    let (mut k2, mut mem2) = boot(&WAIT_THEN_STORE);
+    k2.register_service(Box::new(Ticker {
+        event: 0,
+        at: None,
+        polled_at: vec![],
+    }));
+    k2.load_state(&mut mem2, &snapshot).unwrap();
+    assert_eq!(mem2.read_u32(DATA).unwrap(), 0, "not stored yet");
+    assert_eq!(
+        k2.run(&mut mem2, 1_000_000).unwrap(),
+        RunOutcome::ProcessExit
+    );
+    assert_eq!(mem2.read_u32(DATA).unwrap(), 0x55);
+    assert_eq!(k2.ticks, k.ticks);
+    assert_eq!(
+        k2.save_state(&mut mem2).unwrap(),
+        k.save_state(&mut mem).unwrap(),
+        "both runs end in the same state"
+    );
+}
+
+#[test]
+fn a_bad_snapshot_is_rejected() {
+    let (mut k, mut mem) = boot(&WAIT_THEN_STORE);
+    let snapshot = k.save_state(&mut mem).unwrap();
+    assert!(k.load_state(&mut mem, b"not a snapshot").is_err());
+    assert!(
+        k.load_state(&mut mem, &snapshot[..snapshot.len() - 1])
+            .is_err(),
+        "truncated"
+    );
+    let mut wrong_version = snapshot.clone();
+    wrong_version[8] ^= 0xFF;
+    assert!(k.load_state(&mut mem, &wrong_version).is_err());
+    // A snapshot naming a service this kernel does not have cannot be restored.
+    let (mut with_service, mut mem2) = boot(&WAIT_THEN_STORE);
+    with_service.register_service(Box::new(Ticker {
+        event: 0,
+        at: None,
+        polled_at: vec![],
+    }));
+    let other = with_service.save_state(&mut mem2).unwrap();
+    assert!(k.load_state(&mut mem, &other).is_err());
 }
