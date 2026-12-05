@@ -20,6 +20,15 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (app: carátulas descargadas)
+
+La biblioteca muestra la carátula del juego en vez del icono de 48 píxeles ampliado. La app la
+pide a GameTDB (`art.gametdb.com`) por el código de producto del juego (lo único que sale del
+dispositivo), la guarda en la carpeta del port (`cover.jpg`) y, si no la hay o el ajuste
+"Descargar carátulas" está desactivado, sigue mostrando el icono. La app pide ahora permiso de
+red solo para esto. Comprobado en el AYN Thor con el juego de prueba. Pendiente: leer las
+condiciones de uso de GameTDB antes de publicar (su web rechaza peticiones automáticas).
+
 ## Actualización 2026-12-05 (código nativo: coma flotante)
 
 El traductor emite ya código propio para la coma flotante de precisión simple: suma, resta,

@@ -49,6 +49,12 @@ device. That compiler does not exist; today the game's code runs in the interpre
   on it (`android.app.Presentation`) and splits itself: upper screen and lower, touch screen.
   A setting swaps which physical display is which, because nothing tells the app which of the
   two is above the other.
+- The library shows a game's box art when it can: the app asks a public database of covers
+  (GameTDB, `art.gametdb.com`) for the picture filed under the game's product code and keeps
+  it in the port's folder (`cover.jpg`). Only the product code leaves the device; a setting
+  turns this off, and without a cover the title's own icon is shown. This is the app's one
+  use of the network (`android.permission.INTERNET`). No cover is part of the repository
+  or of the app.
 - The dependency is `jni` (MIT OR Apache-2.0), only for Android targets: typed wrappers for the
   virtual machine's function table (strings, byte arrays, direct buffers, exceptions). Writing
   that table by hand would be a few hundred lines of `unsafe` declarations with no benefit.
@@ -87,4 +93,7 @@ device. That compiler does not exist; today the game's code runs in the interpre
   state loaded and saved, touch on the lower screen. Speed in an overworld scene: 55-57 % with
   OpenGL ES at 2x, 62 % at 1x, 50 % in software; most of the time goes in reading frames back
   and copying them (see `docs/STATUS.md`), as Consequences expected.
+- AYN Thor: the cover of the test game fetched and shown in the library. The database's
+  terms of use could not be read from here (its site refuses automated requests): to be
+  read before any release.
 - Sound heard, sound latency, physical buttons pressed: Pending.

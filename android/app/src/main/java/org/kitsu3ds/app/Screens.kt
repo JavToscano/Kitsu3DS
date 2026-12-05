@@ -319,6 +319,15 @@ fun SettingsScreen(state: AppState, actions: Actions) {
         }
         Card(Modifier.fillMaxWidth(), padding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Label("Biblioteca", size = 16.sp, weight = FontWeight.SemiBold)
+                SettingRow(
+                    "Descargar carátulas",
+                    "Busca la carátula de cada juego en GameTDB (gametdb.com) por su código de producto, que es lo único que se envía. Sin esto se muestra el icono del propio juego.",
+                ) { OutlineButton(if (state.fetchCovers) "Activado" else "Desactivado", selected = state.fetchCovers, height = 36.dp) { state.toggleFetchCovers() } }
+            }
+        }
+        Card(Modifier.fillMaxWidth(), padding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Label("Pantallas", size = 16.sp, weight = FontWeight.SemiBold)
                 SettingRow(
                     "Segunda pantalla",

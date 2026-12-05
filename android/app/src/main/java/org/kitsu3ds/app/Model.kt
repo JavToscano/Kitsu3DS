@@ -51,8 +51,37 @@ data class Port(
     val format: Int,
     val romSize: Long,
     val hasIcon: Boolean,
+    /** The box art was fetched ([coverFile] exists). */
+    val hasCover: Boolean,
     val settings: PortSettings,
 ) {
+    /** The game's box art, fetched from a public database of covers when the user allows it. */
+    val coverFile: File get() = File(dir, "cover.jpg")
+
+    fun cover(): Bitmap? = if (hasCover) BitmapFactory.decodeFile(coverFile.path) else null
+
+    /**
+     * Where the box art may be, most likely first: the database files covers under the four
+     * characters that end the product code ("CTR-P-ECRE" -> "ECRE"), in a folder per language,
+     * and the last character says which region the game was sold in.
+     */
+    fun coverAddresses(): List<String> {
+        val id = productCode.substringAfterLast('-').uppercase()
+        if (id.length != 4 || !id.all { it.isLetterOrDigit() }) return emptyList()
+        val own = when (id.last()) {
+            'E' -> "US"
+            'J' -> "JA"
+            'K' -> "KO"
+            'D' -> "DE"
+            'F' -> "FR"
+            'S' -> "ES"
+            'I' -> "IT"
+            // One release for every region ('A') and the rest: the cover of where the device is.
+            else -> if (java.util.Locale.getDefault().country in AMERICAS) "US" else "EN"
+        }
+        return listOf(own, "EN", "US", "JA").distinct().map { "https://art.gametdb.com/3ds/coverM/$it/$id.jpg" }
+    }
+
     val rom: File get() = File(dir, "rom.3ds")
     val saveFile: File get() = File(dir, "save.bin")
     val statesDir: File get() = File(dir, "states")
@@ -88,6 +117,9 @@ data class Port(
         /** Numbered slots the user saves to (besides the automatic one). */
         const val SLOTS = 10
 
+        /** Countries whose shops sold the American edition of a game. */
+        private val AMERICAS = setOf("US", "CA", "MX", "BR", "AR", "CL", "CO", "PE", "VE", "EC", "UY", "PY", "BO", "CR", "PA", "GT", "HN", "SV", "NI", "DO", "PR")
+
         /** Side, in pixels, from which an icon is taken to be the enlarged one. */
         const val ENLARGED_ICON = 96
     }
@@ -118,6 +150,7 @@ class Library(context: Context) {
             format = json.optInt("format"),
             romSize = json.optLong("rom_size"),
             hasIcon = json.optBoolean("has_icon"),
+            hasCover = File(dir, "cover.jpg").exists(),
             settings = readSettings(dir),
         )
     }.getOrNull()

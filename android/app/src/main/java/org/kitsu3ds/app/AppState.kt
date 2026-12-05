@@ -1,6 +1,7 @@
 package org.kitsu3ds.app
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -12,6 +13,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.concurrent.thread
 
 enum class Tab(val label: String) { Library("Biblioteca"), Ports("Ports"), Settings("Ajustes") }
@@ -65,6 +68,13 @@ class AppState(private val context: Context) {
         private set
     /** Whether a second display is showing the other half of the interface. */
     var secondDisplay by mutableStateOf(false)
+    /** Whether box art is fetched from the internet for ports that have none. */
+    var fetchCovers by mutableStateOf(prefs.getBoolean("covers", true))
+        private set
+
+    /** Ports whose box art was asked for since the app started, found or not. */
+    private val coversAsked = HashSet<File>()
+
     var swapDisplays by mutableStateOf(prefs.getBoolean("swap", false))
         private set
     /** In one window, whether the game's bottom screen is shown above the top one. */
@@ -79,6 +89,7 @@ class AppState(private val context: Context) {
         revision++
         fontPresent = library.sharedFont.exists()
         controllerConnected = hasController()
+        fetchMissingCovers()
     }
 
     fun update(port: Port, settings: PortSettings) {
@@ -102,6 +113,46 @@ class AppState(private val context: Context) {
             if (detail == port.dir) detail = null
             if (selected == port.dir) selected = null
             refresh()
+        }
+    }
+
+    fun toggleFetchCovers() {
+        fetchCovers = !fetchCovers
+        prefs.edit().putBoolean("covers", fetchCovers).apply()
+        if (fetchCovers) fetchMissingCovers()
+    }
+
+    /**
+     * Fetches the box art of the ports that have none, once each per run of the app. Only the
+     * game's product code leaves the device.
+     */
+    fun fetchMissingCovers() {
+        if (!fetchCovers) return
+        val missing = ports.filter { !it.hasCover && coversAsked.add(it.dir) }
+        if (missing.isEmpty()) return
+        thread(name = "kitsu-covers") {
+            var found = false
+            for (port in missing) {
+                for (address in port.coverAddresses()) {
+                    val bytes = runCatching {
+                        val connection = URL(address).openConnection() as HttpURLConnection
+                        connection.connectTimeout = 8000
+                        connection.readTimeout = 8000
+                        connection.setRequestProperty("User-Agent", "Kitsu3DS")
+                        try {
+                            if (connection.responseCode == 200) connection.inputStream.use { it.readBytes() } else null
+                        } finally {
+                            connection.disconnect()
+                        }
+                    }.getOrNull() ?: continue
+                    // Only what decodes as a picture of a sensible size is kept.
+                    if (bytes.size > 4 shl 20 || BitmapFactory.decodeByteArray(bytes, 0, bytes.size) == null) continue
+                    val partial = File(port.dir, "cover.part")
+                    if (runCatching { partial.writeBytes(bytes) }.isSuccess && partial.renameTo(port.coverFile)) found = true
+                    break
+                }
+            }
+            if (found) main.post { refresh() }
         }
     }
 

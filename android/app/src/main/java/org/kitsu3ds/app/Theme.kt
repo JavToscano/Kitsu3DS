@@ -313,7 +313,7 @@ private fun DrawScope.drawDoodles() {
 /** A cover: the title's icon, or its initials on a colour picked by the title. */
 @Composable
 fun Cover(port: Port, modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(0.dp), textSize: TextUnit = 24.sp) {
-    val icon = remember(port.dir, port.hasIcon) { port.icon() }
+    val icon = remember(port.dir, port.hasIcon, port.hasCover) { port.cover() ?: port.icon() }
     val colour = Ink.Covers[(port.title.hashCode() and 0x7FFFFFFF) % Ink.Covers.size]
     Box(modifier.clip(shape).background(colour), contentAlignment = Alignment.Center) {
         if (icon != null) {
