@@ -1299,11 +1299,36 @@ impl Renderer {
         width: usize,
         height: usize,
         upload: Option<&[[u8; 4]]>,
+        fill: Option<[u8; 4]>,
     ) {
         (self.make_current)();
         let Some((texture, created)) = self.surface(false, addr, width, height) else {
             return;
         };
+        if let Some(pixel) = fill {
+            let [r, g, b, a] = pixel.map(|c| f32::from(c) / 255.0);
+            let gl = &self.gl;
+            // SAFETY: the context is current; the framebuffer and the texture are live objects
+            // of it. Each component is a multiple of 1/255, which an 8-bit surface stores as
+            // the byte it came from.
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, self.color_fbo);
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(texture),
+                    0,
+                );
+                gl.disable(glow::SCISSOR_TEST);
+                gl.color_mask(true, true, true, true);
+                gl.clear_color(r, g, b, a);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            self.check("colour fill");
+        }
+        let upload = if fill.is_some() { None } else { upload };
+        let created = created && fill.is_none();
         let zeroes;
         let pixels = match upload {
             Some(pixels) if pixels.len() == width * height => Some(pixels),
@@ -1345,7 +1370,12 @@ impl Renderer {
         self.attach();
     }
 
-    fn do_bind_depth(&mut self, target: Option<(u32, usize, usize)>, upload: Option<&[u32]>) {
+    fn do_bind_depth(
+        &mut self,
+        target: Option<(u32, usize, usize)>,
+        upload: Option<&[u32]>,
+        fill: Option<u32>,
+    ) {
         (self.make_current)();
         let Some((addr, width, height)) = target else {
             if self.current_depth.take().is_some() {
@@ -1356,6 +1386,36 @@ impl Renderer {
         let Some((texture, created)) = self.surface(true, addr, width, height) else {
             return;
         };
+        // Only the two ends of the depth range are set this way: every depth format stores
+        // them exactly.
+        let fill = fill.filter(|v| matches!(v & 0xFF_FFFF, 0 | 0xFF_FFFF));
+        if let Some(value) = fill {
+            let gl = &self.gl;
+            // SAFETY: the context is current; the framebuffer and the texture are live objects
+            // of it.
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, self.depth_fbo);
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::DEPTH_STENCIL_ATTACHMENT,
+                    glow::TEXTURE_2D,
+                    Some(texture),
+                    0,
+                );
+                gl.disable(glow::SCISSOR_TEST);
+                gl.depth_mask(true);
+                gl.stencil_mask(0xFF);
+                gl.clear_depth_f32(if value & 0xFF_FFFF == 0 { 0.0 } else { 1.0 });
+                gl.clear_stencil((value >> 24) as i32);
+                gl.clear(glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
+            }
+            self.check("depth fill");
+            if let Some(s) = self.depth.get_mut(&addr) {
+                s.version += 1;
+            }
+        }
+        let upload = if fill.is_some() { None } else { upload };
+        let created = created && fill.is_none();
         // OpenGL packs depth above stencil; the console's layout is the other way round.
         let packed: Option<Vec<u32>> = match upload {
             Some(values) if values.len() == width * height => {
@@ -1863,6 +1923,14 @@ impl Backend for Shared {
         self.with((), |r| r.bind_depth(target, upload));
     }
 
+    fn bind_color_filled(&mut self, addr: u32, width: usize, height: usize, pixel: [u8; 4]) {
+        self.with((), |r| r.bind_color_filled(addr, width, height, pixel));
+    }
+
+    fn bind_depth_filled(&mut self, addr: u32, width: usize, height: usize, value: u32) {
+        self.with((), |r| r.bind_depth_filled(addr, width, height, value));
+    }
+
     fn draw(&mut self, draw: &Draw<'_>) {
         self.with((), |r| r.draw(draw));
     }
@@ -1928,13 +1996,30 @@ impl Backend for Renderer {
 
     fn bind_color(&mut self, addr: u32, width: usize, height: usize, upload: Option<&[[u8; 4]]>) {
         let start = std::time::Instant::now();
-        self.do_bind_color(addr, width, height, upload);
+        self.do_bind_color(addr, width, height, upload, None);
+        self.spend(T_BIND, start);
+    }
+
+    fn bind_color_filled(&mut self, addr: u32, width: usize, height: usize, pixel: [u8; 4]) {
+        let start = std::time::Instant::now();
+        self.do_bind_color(addr, width, height, None, Some(pixel));
+        self.spend(T_BIND, start);
+    }
+
+    fn bind_depth_filled(&mut self, addr: u32, width: usize, height: usize, value: u32) {
+        let start = std::time::Instant::now();
+        if matches!(value & 0xFF_FFFF, 0 | 0xFF_FFFF) {
+            self.do_bind_depth(Some((addr, width, height)), None, Some(value));
+        } else {
+            let values = vec![value; width * height];
+            self.do_bind_depth(Some((addr, width, height)), Some(&values), None);
+        }
         self.spend(T_BIND, start);
     }
 
     fn bind_depth(&mut self, target: Option<(u32, usize, usize)>, upload: Option<&[u32]>) {
         let start = std::time::Instant::now();
-        self.do_bind_depth(target, upload);
+        self.do_bind_depth(target, upload, None);
         self.spend(T_BIND, start);
     }
 

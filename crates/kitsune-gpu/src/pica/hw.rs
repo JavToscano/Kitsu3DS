@@ -183,6 +183,20 @@ pub trait Backend: Send {
     /// none at all when `target` is `None`.
     fn bind_depth(&mut self, target: Option<(u32, usize, usize)>, upload: Option<&[u32]>);
 
+    /// Like [`Backend::bind_color`], with every pixel of the surface set to `pixel` first. A
+    /// backend can do that without being sent the pixels.
+    fn bind_color_filled(&mut self, addr: u32, width: usize, height: usize, pixel: [u8; 4]) {
+        self.bind_color(addr, width, height, Some(&vec![pixel; width * height]));
+    }
+
+    /// Like [`Backend::bind_depth`], with every value of the surface set to `value` first.
+    fn bind_depth_filled(&mut self, addr: u32, width: usize, height: usize, value: u32) {
+        self.bind_depth(
+            Some((addr, width, height)),
+            Some(&vec![value; width * height]),
+        );
+    }
+
     /// Draws into the current surfaces.
     fn draw(&mut self, draw: &Draw<'_>);
 
@@ -328,17 +342,20 @@ enum Pending {
         result: mpsc::Receiver<Shaded>,
         sources: [Source; 3],
     },
-    /// Draws go to this colour surface from now on, filled with `upload` first if given.
+    /// Draws go to this colour surface from now on, set first to `upload` or, every pixel of
+    /// it, to `fill`, if either is given.
     Color {
         addr: u32,
         width: usize,
         height: usize,
         upload: Option<Vec<[u8; 4]>>,
+        fill: Option<[u8; 4]>,
     },
     /// The same for the depth surface, or none.
     Depth {
         target: Option<(u32, usize, usize)>,
         upload: Option<Vec<u32>>,
+        fill: Option<u32>,
     },
     /// A display transfer left for later: the backend keeps the screen it makes under `key`
     /// and, as a snapshot, the source surface (address, width, height) as it is now.
@@ -541,6 +558,12 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
     h ^ (h >> 31)
 }
 
+/// The first `unit` bytes of `bytes`, if all of it is those bytes over and over.
+fn uniform(bytes: &[u8], unit: usize) -> Option<&[u8]> {
+    (unit > 0 && bytes.len() >= unit && bytes[unit..] == bytes[..bytes.len() - unit])
+        .then(|| &bytes[..unit])
+}
+
 /// Whether two ranges of memory (address and length) share a byte.
 fn overlap(a: (u32, usize), b: (u32, usize)) -> bool {
     let end = |(start, len): (u32, usize)| u64::from(start) + len as u64;
@@ -586,7 +609,13 @@ impl Pica {
             return;
         }
         let known = (width, height, format.bytes(), hash_bytes(raw));
-        let upload = (self.hw.color.get(&addr) != Some(&known)).then(decode);
+        let stale = self.hw.color.get(&addr) != Some(&known);
+        // Memory that holds one pixel all over (a buffer just cleared) needs no upload.
+        let fill = stale
+            .then(|| uniform(raw, format.bytes()))
+            .flatten()
+            .map(|pixel| format.read(pixel));
+        let upload = (stale && fill.is_none()).then(decode);
         self.hw.color.insert(addr, known);
         // After the draws already queued, which go to the surfaces bound before.
         self.hw.pending.push_back(Pending::Color {
@@ -594,6 +623,7 @@ impl Pica {
             width,
             height,
             upload,
+            fill,
         });
         self.hw.color_dirty = false;
         self.hw_drain(false);
@@ -618,11 +648,24 @@ impl Pica {
             raw.len() / (width * height).max(1),
             hash_bytes(raw),
         );
-        let upload = (self.hw.depth.get(&addr) != Some(&known)).then(decode);
+        let stale = self.hw.depth.get(&addr) != Some(&known);
+        // One value all over, when it is one the backend can set exactly (nearest or
+        // farthest depth, any stencil), needs no upload.
+        let fill = stale
+            .then(|| uniform(raw, known.2))
+            .flatten()
+            .and_then(|v| match *v {
+                [a, b, c] => Some(u32::from_le_bytes([a, b, c, 0])),
+                [a, b, c, d] => Some(u32::from_le_bytes([a, b, c, d])),
+                _ => None,
+            })
+            .filter(|v| matches!(v & 0xFF_FFFF, 0 | 0xFF_FFFF));
+        let upload = (stale && fill.is_none()).then(decode);
         self.hw.depth.insert(addr, known);
         self.hw.pending.push_back(Pending::Depth {
             target: Some((addr, width, height)),
             upload,
+            fill,
         });
         self.hw.depth_dirty = false;
     }
@@ -885,6 +928,7 @@ impl Pica {
             self.hw.pending.push_back(Pending::Depth {
                 target: None,
                 upload: None,
+                fill: None,
             });
         }
     }
@@ -999,14 +1043,27 @@ impl Pica {
                     width,
                     height,
                     upload,
+                    fill,
                 }) => {
                     if let Some(backend) = self.backend.as_mut() {
-                        backend.bind_color(addr, width, height, upload.as_deref());
+                        match fill {
+                            Some(pixel) => backend.bind_color_filled(addr, width, height, pixel),
+                            None => backend.bind_color(addr, width, height, upload.as_deref()),
+                        }
                     }
                 }
-                Some(Pending::Depth { target, upload }) => {
+                Some(Pending::Depth {
+                    target,
+                    upload,
+                    fill,
+                }) => {
                     if let Some(backend) = self.backend.as_mut() {
-                        backend.bind_depth(target, upload.as_deref());
+                        match (target, fill) {
+                            (Some((addr, width, height)), Some(value)) => {
+                                backend.bind_depth_filled(addr, width, height, value);
+                            }
+                            _ => backend.bind_depth(target, upload.as_deref()),
+                        }
                     }
                 }
                 Some(Pending::Keep {
@@ -2254,6 +2311,25 @@ mod tests {
         assert!(FRAGMENT_DEPTH_DEFINE == "KITSUNE_FRAGMENT_DEPTH");
         assert!(program.contains("gl_FragDepth = frag_depth;"), "{program}");
         assert!(VERTEX_SHADER.contains("gl_Position.z = 0.0;"));
+    }
+
+    #[test]
+    fn memory_that_is_one_pixel_all_over_is_recognised() {
+        assert_eq!(uniform(&[1, 2, 1, 2, 1, 2], 2), Some(&[1u8, 2][..]));
+        assert_eq!(uniform(&[1, 2, 3, 4], 4), Some(&[1u8, 2, 3, 4][..]));
+        assert_eq!(uniform(&[1, 2, 1, 3], 2), None);
+        assert_eq!(uniform(&[1, 2, 3], 4), None);
+        assert_eq!(uniform(&[], 0), None);
+        // A buffer that was cleared is bound without its pixels being sent.
+        let (mut pica, mut mem, log) = recorded();
+        mem.kernel_write(0x1F00_0000, &[4, 3, 2, 1].repeat(64))
+            .unwrap();
+        assert!(pica.load_target(&mut mem));
+        assert!(pica.hw.pending.front().is_none());
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["color 0x18000000 8x8 Some([1, 2, 3, 4])"]
+        );
     }
 
     #[test]

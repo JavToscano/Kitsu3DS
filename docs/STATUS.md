@@ -20,6 +20,20 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (Thor: los búferes recién borrados se borran en la tarjeta)
+
+- **Qué se vio.** Tras cada relleno del juego (borra color y profundidad cada fotograma), al
+  enlazar el búfer se decodificaba la memoria entera y se subía a la tarjeta (~7 % del hilo
+  de emulación con avance rápido).
+- **Qué cambió.** Si la memoria del búfer es un mismo píxel repetido, se le pide a la tarjeta
+  que borre la superficie con ese valor en vez de mandarle los píxeles. En profundidad solo
+  para los dos extremos del rango (0 y el máximo, con cualquier stencil), que todo formato
+  guarda exactos; el resto sigue subiéndose.
+- **Comprobado.** Mismas 14 escenas en el Mac a 2x, sin cambios en hash ni imágenes. Prueba
+  nueva en `kitsune-gl`: una superficie borrada así se lee igual que una subida, a escalas 1
+  a 4 y con los dos perfiles (no ejecutada en la consola: Pendiente). 269 pruebas.
+- **Thor, avance rápido 2x** (techo real): de 1,22-1,47 a 1,31-1,58.
+
 ## Actualización 2026-12-05 (Thor: velocidad completa; presentar ya no frena la emulación)
 
 Mediciones locales en la AYN Thor. La velocidad sale ahora del propio núcleo

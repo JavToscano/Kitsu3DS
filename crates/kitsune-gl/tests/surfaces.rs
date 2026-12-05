@@ -50,3 +50,25 @@ fn depth_and_stencil_survive_the_round_trip_at_every_scale() {
         }
     }
 }
+
+#[test]
+fn a_filled_surface_reads_back_as_the_same_uploaded_would() {
+    for portable in [false, true] {
+        for scale in 1..=4 {
+            let mut r = Renderer::headless_with(scale, portable).expect("an OpenGL context");
+            for pixel in [[0, 0, 0, 0], [255, 255, 255, 255], [1, 127, 128, 254]] {
+                // Over something else, so that the fill is what is read.
+                r.bind_color(0x1800_0000, W, H, Some(&vec![[9, 8, 7, 6]; W * H]));
+                r.bind_color_filled(0x1800_0000, W, H, pixel);
+                assert_eq!(r.read_color(), vec![pixel; W * H], "scale {scale}");
+            }
+            // Depth at either end of its range with any stencil is set directly; anything
+            // else goes the long way and must come back the same too.
+            for value in [0, 0x00FF_FFFF, 0xA5FF_FFFF, 0x3C00_0000, 0x1234_5678] {
+                r.bind_depth(Some((0x1810_0000, W, H)), Some(&vec![0x0180_0000; W * H]));
+                r.bind_depth_filled(0x1810_0000, W, H, value);
+                assert_eq!(r.read_depth(), vec![value; W * H], "scale {scale}");
+            }
+        }
+    }
+}
