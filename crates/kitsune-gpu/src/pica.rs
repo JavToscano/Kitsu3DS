@@ -12,7 +12,7 @@
 
 use crate::format::PixelFormat;
 use crate::lighting::{LUT_COUNT, Lighting, Luts, RawLuts, decode_luts};
-use crate::shader::{Registers, Runner, Shader, f24_to_f32};
+use crate::shader::{Native, NativeRunner, Registers, Runner, Shader, f24_to_f32};
 use crate::texture::{Sampler, Texture, TextureFormat, Wrap};
 use kitsune_errors::Result;
 use kitsune_memory::AddressSpace;
@@ -541,7 +541,15 @@ impl RenderPool {
 type VertexRegs = [[f32; 4]; 16];
 
 /// Runs the vertex shader over `inputs`, one fresh register set per vertex.
-fn shade_vertices(shader: &Shader, inputs: &[VertexRegs]) -> Vec<VertexRegs> {
+fn shade_vertices(
+    shader: &Shader,
+    native: Option<&Native>,
+    inputs: &[VertexRegs],
+) -> Vec<VertexRegs> {
+    if let Some(code) = native {
+        let mut runner = NativeRunner::new(code, shader);
+        return inputs.iter().map(|input| runner.shade(input)).collect();
+    }
     // One runner for the whole draw: the program is decoded as it is first walked.
     let mut runner = Runner::new(shader);
     inputs.iter().map(|input| runner.shade(input)).collect()
@@ -593,6 +601,103 @@ impl VertexFetcher {
             regs[a.register] = value;
         }
         regs
+    }
+}
+
+/// What decides the host code of a vertex program: the program and the constants that choose
+/// which of its instructions run.
+#[derive(PartialEq, Eq)]
+struct ProgramKey {
+    code: [u32; crate::shader::MAX_CODE],
+    desc: [u32; crate::shader::MAX_DESC],
+    entry: usize,
+    bools: u16,
+    ints: [[u8; 4]; 4],
+}
+
+impl ProgramKey {
+    fn of(shader: &Shader) -> Self {
+        Self {
+            code: shader.code,
+            desc: shader.desc,
+            entry: shader.entry,
+            bools: shader.bool_uniforms,
+            ints: shader.int_uniforms,
+        }
+    }
+
+    fn is(&self, shader: &Shader) -> bool {
+        self.code == shader.code
+            && self.desc == shader.desc
+            && self.entry == shader.entry
+            && self.bools == shader.bool_uniforms
+            && self.ints == shader.int_uniforms
+    }
+
+    fn hash(shader: &Shader) -> u64 {
+        let mut h = (shader.entry as u64) << 48
+            | u64::from(shader.bool_uniforms) << 32
+            | u64::from(u32::from_le_bytes(shader.int_uniforms[0]));
+        for i in &shader.int_uniforms[1..] {
+            h = (h ^ u64::from(u32::from_le_bytes(*i))).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        for w in shader.code.iter().chain(&shader.desc) {
+            h = (h ^ u64::from(*w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        h
+    }
+}
+
+/// A program and its host code, if it has any.
+type Translated = (Arc<ProgramKey>, Option<Arc<Native>>);
+
+/// Most vertex programs whose host code is kept; past it all are forgotten and made again as
+/// they come.
+const NATIVE_KEPT: usize = 256;
+
+/// The vertex programs seen and their host code (`None` for one the translator refused), so
+/// that a program is translated once and not per draw.
+#[derive(Default)]
+struct NativePrograms {
+    /// The program of the last draw: most draws use the one before's.
+    last: Option<Translated>,
+    known: HashMap<u64, Vec<Translated>>,
+    count: usize,
+}
+
+impl NativePrograms {
+    /// Host code for `shader` as it is now, if it can have any.
+    fn code(&mut self, shader: &Shader) -> Option<Arc<Native>> {
+        if crate::debug_env!("KITSUNE_SHADER_INTERPRET").is_some() {
+            return None;
+        }
+        if let Some((key, code)) = &self.last
+            && key.is(shader)
+        {
+            return code.clone();
+        }
+        let hash = ProgramKey::hash(shader);
+        let found = self
+            .known
+            .get(&hash)
+            .and_then(|same| same.iter().find(|(key, _)| key.is(shader)))
+            .cloned();
+        let entry = found.unwrap_or_else(|| {
+            if self.count >= NATIVE_KEPT {
+                self.known.clear();
+                self.count = 0;
+            }
+            let entry = (
+                Arc::new(ProgramKey::of(shader)),
+                shader.native().map(Arc::new),
+            );
+            self.known.entry(hash).or_default().push(entry.clone());
+            self.count += 1;
+            entry
+        });
+        let code = entry.1.clone();
+        self.last = Some(entry);
+        code
     }
 }
 
@@ -718,6 +823,8 @@ pub struct Pica {
     regs: Box<[u32; REG_COUNT]>,
     vs: ShaderUnit,
     gs: ShaderUnit,
+    /// Host code of the vertex programs drawn with.
+    native: NativePrograms,
     fixed_index: usize,
     fixed_words: Vec<u32>,
     fixed: [[f32; 4]; 12],
@@ -795,6 +902,7 @@ impl Pica {
             regs: Box::new([0; REG_COUNT]),
             vs: ShaderUnit::default(),
             gs: ShaderUnit::default(),
+            native: NativePrograms::default(),
             fixed_index: 0,
             immediate: Vec::new(),
             immediate_vertex: ([[0.0, 0.0, 0.0, 1.0]; 16], 0),
@@ -1692,6 +1800,7 @@ impl Pica {
         let mut output_map = [0u32; 7];
         output_map.copy_from_slice(&self.regs[0x50..0x57]);
         let mut job = GeometryJob {
+            native: self.native.code(&self.vs.shader),
             shader: Arc::new(self.vs.shader.clone()),
             inputs: Arc::new(inputs),
             shading: Vec::new(),
@@ -2129,6 +2238,8 @@ impl GeometryStage {
 /// command list issued it so that the work can happen on another thread.
 struct GeometryJob {
     shader: Arc<Shader>,
+    /// The vertex program as host code, if it has any.
+    native: Option<Arc<Native>>,
     /// Shader input registers of each distinct vertex.
     inputs: Arc<Vec<VertexRegs>>,
     /// Parts of `inputs` being shaded elsewhere, in order and covering all of it (or empty):
@@ -2164,7 +2275,11 @@ impl GeometryJob {
             match wait(&part) {
                 Some(part) => shaded.extend(part),
                 // Whoever had this part is gone: do it here.
-                None => shaded.extend(shade_vertices(&self.shader, &self.inputs[range])),
+                None => shaded.extend(shade_vertices(
+                    &self.shader,
+                    self.native.as_deref(),
+                    &self.inputs[range],
+                )),
             }
         }
         self.shaded = Some(shaded);
@@ -2176,7 +2291,9 @@ impl GeometryJob {
         let inputs = std::mem::take(&mut self.inputs);
         let shaded = match self.shaded.take() {
             Some(shaded) => shaded,
-            None => timed(4, || shade_vertices(&self.shader, &inputs)),
+            None => timed(4, || {
+                shade_vertices(&self.shader, self.native.as_deref(), &inputs)
+            }),
         };
         timed(5, || {
             if let Some(stage) = &self.geometry {

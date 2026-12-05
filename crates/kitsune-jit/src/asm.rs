@@ -56,6 +56,11 @@ impl Asm {
         self.code.len()
     }
 
+    /// Appends an instruction given as its word.
+    pub fn word(&mut self, word: u32) {
+        self.put(word);
+    }
+
     fn put(&mut self, word: u32) {
         self.code.push(word);
     }

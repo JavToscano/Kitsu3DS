@@ -693,6 +693,54 @@ impl<'a> Runner<'a> {
     }
 }
 
+/// A program as host code (`kitsune_jit::shader`), for the constants it had when translated.
+pub type Native = kitsune_jit::shader::ShaderCode;
+
+impl Shader {
+    /// The program as host code, if this host is translated for and the program uses only
+    /// what the translator takes. The code is for the program and its boolean and integer
+    /// constants as they are now; float constants are read when it runs.
+    pub fn native(&self) -> Option<Native> {
+        Native::translate(&kitsune_jit::shader::Program {
+            code: &self.code,
+            desc: &self.desc,
+            entry: self.entry,
+            bools: self.bool_uniforms,
+            ints: self.int_uniforms,
+        })
+    }
+}
+
+/// Runs a program's host code many times, as [`Runner`] runs the program itself.
+pub struct NativeRunner<'a> {
+    code: &'a Native,
+    file: [[f32; 4]; 256],
+}
+
+impl<'a> NativeRunner<'a> {
+    /// A runner of `code`, which is `shader` translated, with the float constants `shader`
+    /// has now.
+    pub fn new(code: &'a Native, shader: &Shader) -> Self {
+        let mut file = [[0.0; 4]; 256];
+        file[0x20..0x20 + FLOAT_UNIFORMS].copy_from_slice(&shader.float_uniforms);
+        for ones in &mut file[0x20 + FLOAT_UNIFORMS..OUTPUTS] {
+            *ones = [1.0; 4];
+        }
+        Self { code, file }
+    }
+
+    /// What [`Runner::shade`] gives.
+    pub fn shade(&mut self, input: &[[f32; 4]; 16]) -> [[f32; 4]; 16] {
+        self.file[..16].copy_from_slice(input);
+        self.file[16..32].fill([0.0; 4]);
+        self.file[OUTPUTS..OUTPUTS + 16].fill([0.0; 4]);
+        self.code.run(&mut self.file);
+        let mut out = [[0.0; 4]; 16];
+        out.copy_from_slice(&self.file[OUTPUTS..OUTPUTS + 16]);
+        out
+    }
+}
+
 impl Registers {
     /// Puts the registers back as a program finds them for a new vertex with these inputs:
     /// outputs, the address registers and the comparison flags cleared. What a geometry
@@ -1240,6 +1288,59 @@ mod tests {
         }
     }
 
+    /// A program of random instructions, with random descriptors and constants that include
+    /// the awkward numbers. Calls, branches and loops only reach forwards, which bounds how
+    /// deep they nest. A `tame` one has none of the instructions the translator to host code
+    /// refuses.
+    fn random_program(rng: &mut Rng, tame: bool) -> Shader {
+        let mut s = Shader::default();
+        let len = 24 + rng.below(40) as usize;
+        for pc in 0..len {
+            let ahead = |rng: &mut Rng| (pc as u32 + 1 + rng.below(6)).min(len as u32);
+            let op = match rng.below(12) {
+                0 => 0x20 + rng.below(16),
+                1 => 0x30 + rng.below(16),
+                _ => rng.below(0x20),
+            };
+            // What the translator leaves to the executor, swapped for what it takes.
+            let op = match op {
+                _ if !tame => op,
+                0x04 | 0x07 | 0x19 => 0x08,
+                0x2A | 0x2B => 0x21,
+                _ => op,
+            };
+            let mut w = (op << 26) | (rng.next() & 0x03FF_FFFF);
+            if (0x23..=0x2D).contains(&op) && op != 0x2A && op != 0x2B {
+                let target = ahead(rng);
+                let num = rng.below(4);
+                w = (w & !0x003F_FCFF) | (target << 10) | num;
+            }
+            s.code[pc] = w;
+        }
+        s.code[len] = END;
+        for d in &mut s.desc {
+            // Identity selectors half the time, as real programs mostly have.
+            *d = if rng.below(2) == 0 {
+                (rng.next() & 0x8040_201F) | IDENT & !0x1F
+            } else {
+                rng.next()
+            };
+        }
+        for c in &mut s.float_uniforms {
+            *c = rng.vec();
+        }
+        for i in &mut s.int_uniforms {
+            *i = [
+                rng.below(4) as u8,
+                rng.below(8) as u8,
+                rng.below(3) as u8,
+                0,
+            ];
+        }
+        s.bool_uniforms = rng.next() as u16;
+        s
+    }
+
     /// Programs of random instructions, with random descriptors and constants that include the
     /// awkward numbers, must leave the same numbers, bit for bit, as the executor that decodes nothing ahead.
     /// Calls, branches and loops only reach forwards, which bounds how deep they nest.
@@ -1247,44 +1348,7 @@ mod tests {
     fn decoding_ahead_changes_no_result() {
         let mut rng = Rng(0x3D5);
         for round in 0..400 {
-            let mut s = Shader::default();
-            let len = 24 + rng.below(40) as usize;
-            for pc in 0..len {
-                let ahead = |rng: &mut Rng| (pc as u32 + 1 + rng.below(6)).min(len as u32);
-                let op = match rng.below(12) {
-                    0 => 0x20 + rng.below(16),
-                    1 => 0x30 + rng.below(16),
-                    _ => rng.below(0x20),
-                };
-                let mut w = (op << 26) | (rng.next() & 0x03FF_FFFF);
-                if (0x23..=0x2D).contains(&op) && op != 0x2A && op != 0x2B {
-                    let target = ahead(&mut rng);
-                    let num = rng.below(4);
-                    w = (w & !0x003F_FCFF) | (target << 10) | num;
-                }
-                s.code[pc] = w;
-            }
-            s.code[len] = END;
-            for d in &mut s.desc {
-                // Identity selectors half the time, as real programs mostly have.
-                *d = if rng.below(2) == 0 {
-                    (rng.next() & 0x8040_201F) | IDENT & !0x1F
-                } else {
-                    rng.next()
-                };
-            }
-            for c in &mut s.float_uniforms {
-                *c = rng.vec();
-            }
-            for i in &mut s.int_uniforms {
-                *i = [
-                    rng.below(4) as u8,
-                    rng.below(8) as u8,
-                    rng.below(3) as u8,
-                    0,
-                ];
-            }
-            s.bool_uniforms = rng.next() as u16;
+            let s = random_program(&mut rng, false);
             let mut runner = Runner::new(&s);
             for vertex in 0..6 {
                 let mut input = [[0.0; 4]; 16];
@@ -1308,5 +1372,44 @@ mod tests {
                 assert_eq!(new.emitted.len(), old.emitted.len());
             }
         }
+    }
+
+    /// Host code for a program must leave the outputs the executor leaves, bit for bit (a
+    /// NaN is a NaN), for the programs the translator takes; and it must take most programs
+    /// that have nothing it refuses by design.
+    #[test]
+    fn host_code_changes_no_result() {
+        if !cfg!(all(unix, target_arch = "aarch64")) {
+            return;
+        }
+        let mut rng = Rng(0x7A1);
+        let (mut taken, mut tame_taken) = (0, 0);
+        for round in 0..3000 {
+            let tame = round % 4 != 0;
+            let s = random_program(&mut rng, tame);
+            let Some(code) = s.native() else { continue };
+            taken += 1;
+            tame_taken += u32::from(tame);
+            let mut runner = Runner::new(&s);
+            let mut native = NativeRunner::new(&code, &s);
+            for vertex in 0..6 {
+                let mut input = [[0.0; 4]; 16];
+                for v in &mut input {
+                    *v = rng.vec();
+                }
+                let bits = |regs: &[[f32; 4]; 16]| {
+                    regs.map(|v| v.map(|c| if c.is_nan() { u32::MAX } else { c.to_bits() }))
+                };
+                assert_eq!(
+                    bits(&native.shade(&input)),
+                    bits(&runner.shade(&input)),
+                    "{round}/{vertex}"
+                );
+            }
+        }
+        assert!(
+            tame_taken > 1500,
+            "{tame_taken} of 2250 tame programs, {taken} in all"
+        );
     }
 }

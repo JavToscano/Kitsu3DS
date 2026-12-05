@@ -20,6 +20,29 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (calor: los sombreadores de vértices se traducen a código nativo)
+
+Cada programa de vértices del juego se convierte en una función de código ARM64
+(`kitsune-jit`, módulo `shader`; ADR-018). Las llamadas, los saltos por constantes booleanas
+y los bucles se resuelven al traducir; solo quedan como saltos las comparaciones de números.
+Lo que no se traduce (sombreadores de geometría, `DST`/`LIT`, saltos hacia atrás) lo sigue
+ejecutando el ejecutor vectorial, que es la definición de referencia.
+
+- Prueba aleatoria (`host_code_changes_no_result`): 3000 programas, unos 2200 traducidos,
+  mismas salidas bit a bit que el ejecutor.
+- Mac, volcado local: hashes de estado e imágenes idénticos a los de antes (2 estados a 600
+  fotogramas, 12 estados a 400, 24 imágenes). Tiempo de procesador para 600 fotogramas, una
+  ejecución, sin y con traducción: 3.97 s → 2.95 s (mundo), 7.28 s → 4.73 s (combate).
+- En el juego de prueba, antes de traducir `LG2` se rechazaban 2 de 16 variantes de programa
+  en combate y 6 de 20 en el mundo (entre el 18 % y el 40 % de los vértices); todas por
+  `LG2`, que ya se traduce. En la pantalla de título se rechazan además 3 con `EMIT`. No se
+  ha vuelto a contar después.
+- AYN Thor, combate, 5 s, `simpleperf stat`, una ejecución: hilos de geometría de 46.2 a
+  14.3 miles de millones de instrucciones y de 22.1 a 14.0 de ciclos; la app entera de 31.5
+  a 23.8 miles de millones de ciclos, a velocidad 1.0.
+- Temperatura en sesiones largas: Pendiente.
+- `KITSUNE_SHADER_INTERPRET=1` desactiva la traducción (para comparar).
+
 ## Actualización 2026-12-05 (calor: sombreado de vértices vectorial)
 
 El ejecutor de sombreadores de vértices decodifica cada instrucción una vez por dibujo y opera

@@ -40,8 +40,9 @@ feature. `unsafe_code` is forbidden workspace-wide (AGENTS.md).
   to the calls into the loop, and the attribute has to be on a dozen functions that have
   nothing to do with vectors.
 - `std::simd`: not stable.
-- Translating shaders to host code (as `kitsune-jit` does for the game's code), or running
-  them on the graphics card: larger pieces of work, not ruled out. The executor still pays
+- Translating shaders to host code (as `kitsune-jit` does for the game's code): done after
+  this, see ADR-018; this executor stays for what is not translated. Running them on the
+  graphics card: a larger piece of work, not ruled out. The executor still pays
   for finding out what each instruction is every time it runs one (see Consequences).
 
 ## Consequences

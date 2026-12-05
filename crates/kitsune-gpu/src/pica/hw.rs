@@ -960,13 +960,15 @@ impl Pica {
             for start in (0..job.inputs.len()).step_by(SHADE_PART) {
                 let range = start..(start + SHADE_PART).min(job.inputs.len());
                 let (shader, inputs) = (job.shader.clone(), job.inputs.clone());
+                let native = job.native.clone();
                 let (sender, part) = mpsc::channel();
                 let vertices = range.clone();
                 workers.send(
                     true,
                     Box::new(move || {
-                        let shaded =
-                            super::timed(4, || super::shade_vertices(&shader, &inputs[vertices]));
+                        let shaded = super::timed(4, || {
+                            super::shade_vertices(&shader, native.as_deref(), &inputs[vertices])
+                        });
                         let _ = sender.send(shaded);
                     }),
                 );

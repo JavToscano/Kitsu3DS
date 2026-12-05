@@ -13,6 +13,7 @@
 
 mod arena;
 mod asm;
+pub mod shader;
 mod translate;
 
 #[cfg(test)]

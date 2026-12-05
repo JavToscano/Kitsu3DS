@@ -523,6 +523,7 @@ name = "kitsune-gpu"
 version = "0.0.1"
 dependencies = [
  "kitsune-errors",
+ "kitsune-jit",
  "kitsune-memory",
 ]
 

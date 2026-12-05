@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 kitsune-errors = { path = "../kitsune-errors" }
 kitsune-memory = { path = "../kitsune-memory" }
+kitsune-jit = { path = "../kitsune-jit" }
 
 # `unsafe` is allowed in one module, `src/lanes.rs`, for the processor's vector instructions
 # (docs/adr/ADR-017-vector-shader.md); the crate denies it everywhere else.
