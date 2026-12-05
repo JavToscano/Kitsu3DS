@@ -390,7 +390,12 @@ impl Fs {
             cmd::GET_FORMAT_INFO if n.len() == 3 && t.len() == 2 => {
                 let store = match n[0] {
                     ARCHIVE_SAVE_DATA => self.save.clone(),
-                    6..=8 => {
+                    // A title's own ExtSaveData does not exist until the title creates it.
+                    6 => match self.extra.get(&6) {
+                        Some(store) => store.clone(),
+                        None => return Ok(result(NOT_FOUND)),
+                    },
+                    7..=8 => {
                         // ExtSaveData-style archives exist, empty and formatted, once opened.
                         self.extra.get(&n[0]).cloned().unwrap_or_else(|| {
                             let s = new_store(&mut self.next_store);
@@ -532,7 +537,11 @@ impl Fs {
             // ExtSaveData (6), shared ExtSaveData (7) and SystemSaveData (8): empty, already
             // formatted stores, one per archive id (the path selecting a particular save is
             // ignored).
-            cmd::OPEN_ARCHIVE if n.len() == 3 && t.len() == 2 && matches!(n[0], 6..=8) => {
+            cmd::OPEN_ARCHIVE
+                if n.len() == 3
+                    && t.len() == 2
+                    && (matches!(n[0], 7..=8) || (n[0] == 6 && self.extra.contains_key(&6))) =>
+            {
                 let store = self
                     .extra
                     .entry(n[0])
@@ -1416,6 +1425,34 @@ mod tests {
             "Close"
         );
         assert!(bed.events.is_empty());
+    }
+
+    #[test]
+    fn a_title_s_extdata_does_not_exist_until_it_is_created() {
+        let (mut fs, mut bed) = (Fs::new(Some(image(100))), bed());
+        let open = [0x080C_00C2, 6, PATH_BINARY, 12, (12 << 14) | 2, PATHS];
+        let info = [0x0845_00C2, 6, PATH_BINARY, 12, (12 << 14) | 2, PATHS];
+        assert_eq!(bed.call_words(&mut fs, &open).words()[1], NOT_FOUND.0);
+        assert_eq!(bed.call_words(&mut fs, &info).words()[1], NOT_FOUND.0);
+        // CreateExtSaveData(info, 15 directories, 817 files, size limit, SMDH).
+        let create = [
+            0x0851_0242,
+            1,
+            0x11C5,
+            0,
+            0,
+            15,
+            817,
+            u32::MAX,
+            u32::MAX,
+            0,
+            0xA,
+            OUT,
+        ];
+        assert_eq!(bed.call_words(&mut fs, &create).words()[1], 0);
+        assert_eq!(bed.call_words(&mut fs, &open).words()[1], 0);
+        let r = bed.call_words(&mut fs, &info);
+        assert_eq!(&r.words()[1..5], &[0, 0, 15, 817]);
     }
 
     #[test]

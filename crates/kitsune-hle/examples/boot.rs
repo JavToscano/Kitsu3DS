@@ -343,14 +343,32 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .and_then(|v| v.parse().ok());
         match (snap, &screens_prefix) {
-            (Some(every), Some(prefix)) => {
-                let end = frames * kitsune_hle::gsp::TICKS_PER_FRAME;
-                let mut next = every * kitsune_hle::gsp::TICKS_PER_FRAME;
+            // Snapshots and/or audio: stop at every snapshot frame, and at least every half
+            // second to collect what was mixed, since the sink only keeps the most recent samples.
+            (snap, prefix) if (snap.is_some() && prefix.is_some()) || wav_path.is_some() => {
+                let tick = kitsune_hle::gsp::TICKS_PER_FRAME;
+                let end = frames * tick;
+                let every = snap.filter(|_| prefix.is_some()).map(|n| n.max(1) * tick);
+                let mut next_snap = every.map(|e| (kernel.ticks() / e + 1) * e);
                 loop {
-                    kernel.tick_limit = Some(next.min(end));
+                    let mut next = (kernel.ticks() + 30 * tick).min(end);
+                    if let Some(at) = next_snap {
+                        next = next.min(at);
+                    }
+                    kernel.tick_limit = Some(next);
                     let r = kernel.run(&mut memory, max_steps);
-                    if let Ok(sink) = frames_sink.lock() {
-                        let at = next.min(end) / kitsune_hle::gsp::TICKS_PER_FRAME;
+                    if wav_path.is_some()
+                        && let Ok(mut queue) = audio_sink.lock()
+                    {
+                        recorded.extend(queue.drain(..));
+                    }
+                    let stopped = !matches!(r, Ok(RunOutcome::TickLimit));
+                    if let (Some(prefix), true) =
+                        (prefix, stopped || Some(next) == next_snap || next == end)
+                        && next_snap.is_some()
+                        && let Ok(sink) = frames_sink.lock()
+                    {
+                        let at = next / tick;
                         for (name, img) in [("top", &sink.top), ("bottom", &sink.bottom)] {
                             if let Some(img) = img {
                                 let png = kitsune_formats::png::encode_rgba(
@@ -363,29 +381,11 @@ fn main() {
                             }
                         }
                     }
-                    match r {
-                        Ok(RunOutcome::TickLimit) if next < end => {
-                            next += every * kitsune_hle::gsp::TICKS_PER_FRAME
-                        }
-                        other => break other,
+                    if Some(next) == next_snap {
+                        next_snap = every.map(|e| next + e);
                     }
-                }
-            }
-            // Recording audio: run half a second at a time and collect what was mixed, since the
-            // sink only keeps the most recent samples.
-            _ if wav_path.is_some() => {
-                let end = frames * kitsune_hle::gsp::TICKS_PER_FRAME;
-                let step = 30 * kitsune_hle::gsp::TICKS_PER_FRAME;
-                let mut next = (kernel.ticks() + step).min(end);
-                loop {
-                    kernel.tick_limit = Some(next);
-                    let r = kernel.run(&mut memory, max_steps);
-                    if let Ok(mut queue) = audio_sink.lock() {
-                        recorded.extend(queue.drain(..));
-                    }
-                    match r {
-                        Ok(RunOutcome::TickLimit) if next < end => next = (next + step).min(end),
-                        other => break other,
+                    if stopped || next >= end {
+                        break r;
                     }
                 }
             }

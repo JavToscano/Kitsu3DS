@@ -23,6 +23,8 @@ use kitsune_memory::{AddressSpace, Perm};
 use crate::audio::{self, AdpcmState, Decoder, Format, SharedAudio};
 
 mod cmd {
+    pub const RECV_DATA: u16 = 0x0001;
+    pub const RECV_DATA_IS_READY: u16 = 0x0002;
     pub const CONVERT_PROCESS_ADDRESS_FROM_DSP_DRAM: u16 = 0x000C;
     pub const WRITE_PROCESS_PIPE: u16 = 0x000D;
     pub const READ_PIPE: u16 = 0x000E;
@@ -156,6 +158,8 @@ pub struct Dsp {
     pub interrupt_events: Vec<(u32, u32, u32)>,
     /// Bytes the "firmware" has queued for software, per pipe channel.
     pipes: HashMap<u32, VecDeque<u8>>,
+    /// The application asked the firmware to shut down and has not started it again.
+    shut_down: bool,
     /// Virtual tick of the next audio frame, once the pipe has been set up.
     next_frame: Option<u64>,
     /// Audio frames "processed" so far.
@@ -622,6 +626,9 @@ impl HleService for Dsp {
             }
             cmd::UNLOAD_COMPONENT if request.normal.is_empty() => {
                 self.loaded = false;
+                // The application closes the semaphore event along with the session; the next
+                // one gets a new event instead of the stale handle.
+                self.semaphore_event = None;
                 IpcResponse::result(cmd::UNLOAD_COMPONENT, ResultCode::SUCCESS)
             }
             // FlushDataCache / InvalidateDCache(address, size, process handle): nothing to do.
@@ -639,11 +646,15 @@ impl HleService for Dsp {
                         request.normal[0], request.normal[1], request.translate[1]
                     ),
                 );
-                self.interrupt_events.push((
-                    request.normal[0],
-                    request.normal[1],
-                    request.translate[1],
-                ));
+                // One event per interrupt and channel: registering again replaces it, and a null
+                // handle only removes it.
+                let (interrupt, channel, event) =
+                    (request.normal[0], request.normal[1], request.translate[1]);
+                self.interrupt_events
+                    .retain(|e| (e.0, e.1) != (interrupt, channel));
+                if event != 0 {
+                    self.interrupt_events.push((interrupt, channel, event));
+                }
                 IpcResponse::result(cmd::REGISTER_INTERRUPT_EVENTS, ResultCode::SUCCESS)
             }
             // GetSemaphoreEventHandle() -> event handle.
@@ -672,10 +683,36 @@ impl HleService for Dsp {
                 let (channel, size) = (request.normal[0], request.normal[1]);
                 let data = ctx.mem.read_bytes(request.translate[1], size as usize)?;
                 ctx.log(Self::NAME, format!("pipe {channel} write {data:02x?}"));
-                if channel == 2 {
-                    self.answer_pipe_2(ctx)?;
+                // The first byte written to the audio pipe is the state the application asks
+                // for: 0 starts the firmware (it answers with the structure addresses), 1 shuts
+                // it down before the component is unloaded.
+                match (channel, data.first()) {
+                    (2, Some(1)) => {
+                        self.next_frame = None;
+                        self.pipes.remove(&2);
+                        self.sources.clear();
+                        self.voices.clear();
+                        self.shut_down = true;
+                        self.semaphore_event = None;
+                    }
+                    (2, _) => {
+                        self.shut_down = false;
+                        self.answer_pipe_2(ctx)?;
+                    }
+                    _ => {}
                 }
                 IpcResponse::result(cmd::WRITE_PROCESS_PIPE, ResultCode::SUCCESS)
+            }
+            // RecvDataIsReady(register) -> flag, RecvData(register) -> value. The application
+            // polls register 0 after asking for a shutdown and waits for it to read 1. (The
+            // value comes from how homebrew audio libraries are documented to end a session;
+            // not verified against hardware.)
+            cmd::RECV_DATA_IS_READY if request.normal.len() == 1 => {
+                IpcResponse::new(request.command_id, &[ok, 1], &[])
+            }
+            cmd::RECV_DATA if request.normal.len() == 1 => {
+                let value = u32::from(request.normal[0] == 0 && self.shut_down);
+                IpcResponse::new(request.command_id, &[ok, value], &[])
             }
             // GetPipeReadableSize(channel, peer) -> bytes queued.
             cmd::GET_PIPE_READABLE_SIZE if request.normal.len() == 2 => {
@@ -909,9 +946,41 @@ mod tests {
     }
 
     #[test]
+    fn a_shutdown_is_acknowledged_and_the_next_session_gets_a_new_semaphore_event() {
+        let (mut dsp, mut bed) = (Dsp::new(), TestBed::new());
+        let ev = event(&mut bed);
+        bed.call_words(&mut dsp, &[0x0015_0082, 2, 2, 0, ev]);
+        let first = bed.call(&mut dsp, 0x0016_0000, &[]).words()[3];
+        bed.mem.map_zeroed(0x0030_0000, 0x1000, Perm::RW).unwrap();
+        bed.call_words(&mut dsp, &[0x000D_0082, 2, 4, 0x4A, 0x0030_0000]);
+        assert!(dsp.next_frame.is_some());
+        assert_eq!(bed.call(&mut dsp, 0x0001_0040, &[0]).words()[2], 0);
+        // State 1 on the audio pipe: frames stop and register 0 reads 1.
+        bed.mem.write_bytes(0x0030_0000, &[1, 0, 0, 0]).unwrap();
+        bed.call_words(&mut dsp, &[0x000D_0082, 2, 4, 0x4A, 0x0030_0000]);
+        assert!(dsp.next_frame.is_none());
+        assert_eq!(
+            bed.call(&mut dsp, 0x0002_0040, &[0]).words(),
+            &[0x0002_0080, 0, 1]
+        );
+        assert_eq!(
+            bed.call(&mut dsp, 0x0001_0040, &[0]).words(),
+            &[0x0001_0080, 0, 1]
+        );
+        // Unregistering with a null handle, then a new session.
+        bed.call_words(&mut dsp, &[0x0015_0082, 2, 2, 0, 0]);
+        assert!(dsp.interrupt_events.is_empty());
+        let second = bed.call(&mut dsp, 0x0016_0000, &[]).words()[3];
+        assert_ne!(first, second);
+        bed.mem.write_bytes(0x0030_0000, &[0, 0, 0, 0]).unwrap();
+        bed.call_words(&mut dsp, &[0x000D_0082, 2, 4, 0x4A, 0x0030_0000]);
+        assert!(dsp.next_frame.is_some());
+    }
+
+    #[test]
     fn unknown_commands_are_reported() {
         let (mut dsp, mut bed) = (Dsp::new(), TestBed::new());
-        let r = bed.call(&mut dsp, 0x0001_0040, &[0]);
+        let r = bed.call(&mut dsp, 0x0003_0040, &[0]);
         assert_eq!(r.words()[1], ResultCode::INVALID_COMMAND_HEADER.0);
         assert!(matches!(
             bed.events[0],

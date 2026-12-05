@@ -19,6 +19,34 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (aviso de SD corrupta y reinicio del DSP)
+
+- **"The data in the SD Card is corrupted" al arrancar: corregido.** `fs:USER` daba por
+  existente el ExtSaveData del título (archivo 6), vacío y con un formato inventado; el juego
+  comparaba ese formato con el suyo y lo declaraba corrupto. Ahora `OpenArchive` y `GetFormatInfo`
+  responden "no encontrado" (0xC8804478) hasta que el título lo crea con `CreateExtSaveData`, que
+  es lo que hace por su cuenta (15 directorios, 817 archivos) y sigue a la selección de idioma sin
+  avisos. Los archivos 7 y 8 siguen abriéndose a demanda. Nada se guarda en disco todavía: cada
+  arranque en frío vuelve a formatear la partida y a crear el extdata.
+- **Apagado y reinicio del DSP.** Si se deja terminar la intro sin pulsar nada, el juego apaga el
+  DSP (estado 1 por la tubería 2), espera con `RecvDataIsReady`/`RecvData` (registro 0) y lo
+  vuelve a cargar. Esas dos órdenes no existían y el juego se quedaba en negro y en silencio.
+  Ahora el apagado detiene los fotogramas de audio y se confirma, el registro de eventos acepta
+  reemplazos y bajas (manejador nulo) y la sesión siguiente recibe un evento de semáforo nuevo
+  (el anterior lo cierra el juego; reutilizarlo acababa en `err:f` por manejador inválido). El
+  valor 1 de `RecvData` sale de documentación pública de homebrew, no de hardware.
+- **Pendiente, encontrado al seguir ese camino:** tras reiniciar el DSP el juego pide `y2r:u`
+  (conversión YUV a RGB, para el vídeo de apertura), que no existe: el juego termina con
+  `svcBreak` en el fotograma ~4560 de un arranque en frío sin pulsar nada. Saltando la intro con
+  A se llega al título con normalidad.
+- **Música del título:** medida en `boot` desde un arranque en frío (intro saltada con A en el
+  fotograma 3000): el flujo estéreo (fuentes 0 y 1) encadena sus búferes en orden, sin huecos ni
+  reinicios, y `play` va al 100 % ahí. No se ha escuchado; si suena mal, no está localizado.
+- **`boot --snap` con `--wav`:** antes, con `--snap`, el WAV salía vacío. Ahora ambas opciones
+  funcionan juntas. Consecuencia: la comparación "WAV idéntico" de las cinco escenas de la tanda
+  anterior no comparaba audio (eran archivos de 44 bytes); la de la salida del camión sí (8,7 MB)
+  y las capturas también.
+
 ## Actualización 2026-12-04 (velocidad, tercera tanda: fragmentos por lotes)
 
 El bucle de fragmentos del rasterizador está reescrito. Antes cada píxel recorría entero el
