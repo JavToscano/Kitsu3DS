@@ -2,7 +2,11 @@
 //! a time on its own thread, plays its sound and feeds the HID service from the host keyboard and
 //! mouse.
 //!
-//! Usage: `play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state]`
+//! Usage: `play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state] [--save <file>]`
+//!
+//! `--save` names the file the game's own save data is kept in (default `tests/local/kitsu.sav`;
+//! game data, so it must stay out of the repository): saving in the game writes it, and the next
+//! start without `--load-state` finds the saved game.
 //!
 //! `--state` names the snapshot file used by F5/F9 (default `tests/local/kitsu.state`; it holds the
 //! game's memory, so it must stay out of the repository). `--load-state` resumes from it at start.
@@ -60,7 +64,9 @@ struct Control {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        println!("usage: play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state]");
+        println!(
+            "usage: play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state] [--save <file>]"
+        );
         return;
     }
     let frames_sink: SharedFrames = SharedFrames::default();
@@ -198,13 +204,21 @@ fn emulate(
 
     let mut kernel = Kernel::new(KernelConfig::old3ds(system_mode).expect("system mode"));
     let input = Arc::new(Mutex::new(InputScript::default()));
-    kitsune_hle::register_all_with_av(
+    let save_file = args
+        .iter()
+        .position(|a| a == "--save")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| "tests/local/kitsu.sav".to_string());
+    println!("The game's save data is kept in {save_file}.");
+    kitsune_hle::register_all_with_save(
         &mut kernel,
         rom,
         shared_font,
         Some(frames_sink.clone()),
         Some(input.clone()),
         Some(audio_sink),
+        Some(save_file.into()),
     );
     kernel.install(&mut memory).unwrap();
     kernel

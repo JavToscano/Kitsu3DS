@@ -19,6 +19,33 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (partida guardada en disco, stencil, niebla por tabla)
+
+- **Partida guardada en disco.** `Fs::with_save_file` (y `register_all_with_save`) mantiene los
+  datos de guardado del título y sus «secure values» en un archivo del equipo: se lee al arrancar
+  y se reescribe (archivo temporal + renombrado) cuando el juego formatea, confirma
+  (`ControlArchive`) o cierra su archivo de guardado. `play` usa `--save <archivo>` (por defecto
+  `tests/local/kitsu.sav`); `boot`, `--save-file <archivo>`. Es contenido del juego: fuera del
+  repositorio. No se guardan los ExtSaveData. Cargar un estado (F9 o `--load-state`) sustituye
+  los datos de guardado en memoria por los del estado; el archivo no cambia hasta el siguiente
+  guardado en el juego.
+- **Stencil** (`pica.rs`): prueba y operaciones de GPUREG_STENCIL_TEST/OP sobre el byte de
+  stencil del búfer de profundidad de 24+8 bits (se guarda junto a la profundidad en el hilo de
+  render). Con stencil activo la prueba de profundidad se hace después, porque un fragmento
+  rechazado también actualiza el stencil. De paso, la escritura de profundidad mira el bit 1 de
+  GPUREG_DEPTHBUFFER_WRITE (antes, cualquier bit). Efecto visible: aparecen los contornos negros
+  de personajes y Pokémon, y la hierba alta de la Ruta 102 de noche sale oscura como el suelo
+  (antes, verde claro).
+- **Niebla por tabla** (modo 5): se guarda la tabla de 128 entradas (GPUREG_FOG_LUT_*) y se
+  aplica con interpolación. La documentación usada no detalla cómo se pasa de profundidad a
+  entrada; se toma lineal sobre 0..1. En las escenas probadas la tabla vale 1 (sin niebla), así
+  que **no se ha visto actuar**.
+
+Verificado en `boot` (no en hardware): guardar en la Ruta 101 con `--save-file`, arrancar en frío
+con ese archivo y pulsar A en el título continúa la partida en la Ruta 101. Escenas revisadas a
+ojo con stencil: Ruta 101, combate, Ascuas, elección de inicial, casa, camión, Ruta 102 de noche.
+300 fotogramas del mapa en 3,8 s. Los contornos no se han comparado con una consola.
+
 ## Actualización 2026-12-05 (puntitos oscuros en la diagonal de la pantalla)
 
 Síntoma (reportado como «al lanzar un ataque va dejando puntitos en su trayectoria»): durante

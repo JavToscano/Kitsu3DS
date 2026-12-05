@@ -182,7 +182,12 @@ pub struct Fs {
     restored: HashMap<u64, SharedSave>,
     /// Identity given to the most recently created store.
     next_store: u64,
+    /// Host file the title's save data and secure values are kept in, when there is one.
+    save_file: Option<std::path::PathBuf>,
 }
+
+/// First bytes of a save file written by [`Fs::persist`].
+const SAVE_FILE_MAGIC: &[u8; 8] = b"K3DSSAV1";
 
 /// Creates an empty store with the next free identity.
 fn new_store(next: &mut u64) -> SharedSave {
@@ -226,6 +231,66 @@ impl Fs {
             });
         }
         fs
+    }
+
+    /// Keeps the title's save data in the host file `path`: what the file holds, if it exists,
+    /// becomes the save data now, and the file is rewritten whenever the title commits, formats
+    /// or closes its save archive. A file that cannot be read is reported and left alone until
+    /// the title saves again.
+    pub fn with_save_file(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        let path = path.into();
+        match std::fs::read(&path) {
+            Ok(data) => match Self::parse_save_file(&data) {
+                Ok((mut storage, secure)) => {
+                    storage.id = 0;
+                    self.save = Arc::new(std::sync::Mutex::new(storage));
+                    self.secure = secure;
+                }
+                Err(e) => eprintln!("save file {} is not usable: {e}", path.display()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("cannot read save file {}: {e}", path.display()),
+        }
+        self.save_file = Some(path);
+        self
+    }
+
+    fn parse_save_file(data: &[u8]) -> Result<(savedata::SaveStorage, HashMap<u32, u64>)> {
+        let mut r = kitsune_memory::state::Reader::new(data);
+        if r.bytes(SAVE_FILE_MAGIC.len())? != SAVE_FILE_MAGIC {
+            return Err(kitsune_memory::state::invalid("save file header"));
+        }
+        Ok((r.get()?, r.get()?))
+    }
+
+    /// Writes the title's save data to the save file, if there is one. The file is replaced in
+    /// one step so an interrupted write leaves the previous save. Failures are reported, not
+    /// returned: the title's save succeeded as far as it can tell either way.
+    fn persist(&self) {
+        let Some(path) = &self.save_file else {
+            return;
+        };
+        let Ok(storage) = self.save.lock() else {
+            return;
+        };
+        let mut w = kitsune_memory::state::Writer::new();
+        w.bytes(SAVE_FILE_MAGIC);
+        w.put(&*storage);
+        w.put(&self.secure);
+        drop(storage);
+        let tmp = path.with_extension("tmp");
+        if let Err(e) =
+            std::fs::write(&tmp, w.into_bytes()).and_then(|()| std::fs::rename(&tmp, path))
+        {
+            eprintln!("cannot write save file {}: {e}", path.display());
+        }
+    }
+
+    /// Whether archive handle `h` is the title's save data.
+    fn is_title_save(&self, h: u64) -> bool {
+        self.archives
+            .get(&h)
+            .is_some_and(|store| Arc::ptr_eq(store, &self.save))
     }
 
     /// `OpenFileDirectly(transaction, archive id, archive path type/size, file path type/size,
@@ -453,6 +518,7 @@ impl Fs {
                     files: n[5],
                     duplicate: n[8] & 0xFF != 0,
                 });
+                self.persist();
                 result(ResultCode::SUCCESS)
             }
             // OpenArchive(SelfNCCH, empty path): the running title's own content. Every open gets
@@ -625,6 +691,9 @@ impl Fs {
             cmd::CLOSE_ARCHIVE if n.len() == 2 && t.is_empty() => {
                 match self.archive_handle(request, 0) {
                     Some(h) => {
+                        if self.is_title_save(h) {
+                            self.persist();
+                        }
                         self.archives.remove(&h);
                         result(ResultCode::SUCCESS)
                     }
@@ -632,10 +701,15 @@ impl Fs {
                 }
             }
             // ControlArchive(handle, action, in size, out size, buffers): commit and friends are
-            // accepted; there is no storage to flush.
+            // accepted; on the title's save data they flush it to the save file.
             cmd::CONTROL_ARCHIVE if n.len() == 5 && t.len() == 4 => {
                 match self.archive_handle(request, 0) {
-                    Some(_) => result(ResultCode::SUCCESS),
+                    Some(h) => {
+                        if self.is_title_save(h) {
+                            self.persist();
+                        }
+                        result(ResultCode::SUCCESS)
+                    }
                     None => return Ok(None),
                 }
             }
@@ -1223,6 +1297,40 @@ mod tests {
 
     const PATHS: u32 = 0x0030_0000;
     const OUT: u32 = 0x0031_0000;
+
+    #[test]
+    fn save_data_written_to_the_save_file_is_found_by_the_next_start() {
+        let path = std::env::temp_dir().join(format!("kitsune-save-{}.sav", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // No file yet: the save data starts empty and unformatted.
+        let mut fs = Fs::new(None).with_save_file(&path);
+        assert!(fs.save.lock().unwrap().format_info().is_none());
+        {
+            let mut save = fs.save.lock().unwrap();
+            save.format(FormatInfo {
+                block_size: 0x200,
+                directories: 1,
+                files: 2,
+                duplicate: true,
+            });
+            save.create_file("/main", 8).unwrap();
+            save.write("/main", 0, b"progress").unwrap();
+        }
+        fs.secure.insert(0, 0x1234_5678_9ABC);
+        fs.persist();
+        let again = Fs::new(None).with_save_file(&path);
+        let save = again.save.lock().unwrap();
+        assert!(save.format_info().is_some());
+        assert_eq!(save.read("/main", 0, 8).unwrap(), b"progress");
+        assert_eq!(again.secure.get(&0), Some(&0x1234_5678_9ABC));
+        drop(save);
+        // A file that is not a save file is left alone and the save data starts empty.
+        std::fs::write(&path, b"not a save").unwrap();
+        let broken = Fs::new(None).with_save_file(&path);
+        assert!(broken.save.lock().unwrap().format_info().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a save");
+        let _ = std::fs::remove_file(&path);
+    }
 
     /// A fake game file: byte `i` of the level-3 image (at offset 0x100) is `i as u8`.
     fn image(len: usize) -> RomImage {

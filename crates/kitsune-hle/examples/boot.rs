@@ -195,13 +195,21 @@ fn main() {
         .cloned();
     let audio_sink = kitsune_hle::audio::SharedAudio::default();
     let mut recorded: Vec<i16> = Vec::new();
-    kitsune_hle::register_all_with_av(
+    // `--save-file <file>` keeps the game's save data in that host file (it is game data: keep
+    // it out of the repository).
+    let save_file = args
+        .iter()
+        .position(|a| a == "--save-file")
+        .and_then(|i| args.get(i + 1))
+        .map(std::path::PathBuf::from);
+    kitsune_hle::register_all_with_save(
         &mut kernel,
         rom,
         shared_font,
         screens_prefix.as_ref().map(|_| frames_sink.clone()),
         Some(input),
         wav_path.as_ref().map(|_| audio_sink.clone()),
+        save_file,
     );
     kernel.install(&mut memory).unwrap();
     kernel

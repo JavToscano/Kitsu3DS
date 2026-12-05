@@ -4,9 +4,8 @@
 //! The command-list format and the registers listed under "GPU/Internal Registers" on 3dbrew are
 //! implemented; fields on parts of that page that could not be read (framebuffer and geometry
 //! register bit layouts) follow commonly documented layouts and are checked by rendering, not
-//! against a reference. Not implemented yet: fragment lighting, procedural textures, gas,
-//! shadows, stencil, the geometry shader, LOD selection (level 0 is always sampled). Linear fog
-//! (GPUREG_TEXENV_UPDATE_BUFFER fog mode 1) is implemented; exponential fog through the LUT is not.
+//! against a reference. Not implemented yet: procedural textures, gas, shadows, LOD selection
+//! (level 0 is always sampled).
 
 // Register and attribute handling indexes several parallel arrays by one component index.
 #![allow(clippy::needless_range_loop)]
@@ -104,7 +103,8 @@ pub struct RenderedColor {
     pub bottom: usize,
 }
 
-/// Where the depth buffer lives; its depth values are held by the render thread.
+/// Where the depth buffer lives; its values are held by the render thread, one word per pixel:
+/// 24 bits of depth and, above them, the stencil byte (zero in formats without stencil).
 #[derive(Clone)]
 struct DepthTarget {
     addr: u32,
@@ -112,8 +112,6 @@ struct DepthTarget {
     stencil: bool,
     width: usize,
     height: usize,
-    /// Stencil bytes (not used by rendering yet; written back unchanged).
-    stencil_data: Vec<u8>,
 }
 
 /// The render buffers, owned by the render thread while draws are in flight.
@@ -721,6 +719,8 @@ pub struct Pica {
     /// The epoch at which each decoded texture was last compared with its source bytes.
     texture_checked: HashMap<(u32, usize, usize, u32), u64>,
     worker: RenderPool,
+    /// The fog look-up table as written: 128 entries of 24 bits.
+    fog_lut: Box<[u32; 128]>,
     /// Fragment lighting look-up tables as written, and decoded (until one is written again).
     lut_raw: Box<RawLuts>,
     luts: Mutex<Option<Arc<Luts>>>,
@@ -785,6 +785,7 @@ impl Pica {
             texture_epoch: 0,
             texture_checked: HashMap::new(),
             worker: RenderPool::spawn(),
+            fog_lut: Box::new([0; 128]),
             lut_raw: Box::new([[0; 256]; LUT_COUNT]),
             luts: Mutex::new(None),
             stats: Stats::default(),
@@ -1027,10 +1028,7 @@ impl Pica {
                     match bytes {
                         2 => o.copy_from_slice(&((z >> 8) as u16).to_le_bytes()),
                         3 => o.copy_from_slice(&z.to_le_bytes()[..3]),
-                        _ => {
-                            let v = z | (u32::from(d.stencil_data[i]) << 24);
-                            o.copy_from_slice(&v.to_le_bytes());
-                        }
+                        _ => o.copy_from_slice(&z.to_le_bytes()),
                     }
                 }
             }
@@ -1099,6 +1097,7 @@ impl Pica {
     /// the end of the owner's state, so snapshots older than fragment lighting still load.
     pub fn save_lighting(&self, w: &mut kitsune_memory::state::Writer) {
         w.put(&self.lut_raw);
+        w.put(&self.fog_lut);
     }
 
     /// Restores what [`Pica::save_lighting`] wrote, or clears the tables when `r` has nothing
@@ -1110,6 +1109,12 @@ impl Pica {
             r.get()?
         };
         *self.luts.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        // The fog table came later still.
+        self.fog_lut = if r.is_empty() {
+            Box::new([0; 128])
+        } else {
+            r.get()?
+        };
         Ok(())
     }
 
@@ -1204,6 +1209,12 @@ impl Pica {
                 self.flush(mem)?;
                 self.target = None;
                 self.depth = None;
+            }
+            // Fog table data goes to the entry GPUREG_FOG_LUT_INDEX names, which moves on by one.
+            0xE8..=0xEF => {
+                let index = self.regs[0xE6] as usize & 0x7F;
+                self.fog_lut[index] = value & 0xFF_FFFF;
+                self.regs[0xE6] = (index as u32 + 1) & 0x7F;
             }
             // Lighting look-up table data goes to the entry GPUREG_LIGHTING_LUT_INDEX names
             // (table in bits 8..=12, entry in bits 0..=7), which then moves on by one.
@@ -1357,7 +1368,6 @@ impl Pica {
             return;
         };
         let mut depth = vec![0u32; width * height];
-        let mut st = vec![0u8; width * height];
         // Tile by tile (8x8 pixels in Morton order), which is how the buffer is laid out.
         let tiles_per_row = width / 8;
         for (t, tile) in raw
@@ -1371,11 +1381,7 @@ impl Pica {
                 match bytes {
                     2 => depth[i] = u32::from(u16::from_le_bytes([r[0], r[1]])) << 8,
                     3 => depth[i] = u32::from_le_bytes([r[0], r[1], r[2], 0]),
-                    _ => {
-                        let v = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-                        depth[i] = v & 0xFF_FFFF;
-                        st[i] = (v >> 24) as u8;
-                    }
+                    _ => depth[i] = u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
                 }
             }
         }
@@ -1386,7 +1392,6 @@ impl Pica {
             stencil,
             width,
             height,
-            stencil_data: st,
         });
     }
 
@@ -1925,7 +1930,8 @@ impl Pica {
             uses_tex,
             alpha_test: r[0x104],
             depth_ctl: r[0x107],
-            depth_write: r[0x115] != 0,
+            depth_write: r[0x115] & 2 != 0,
+            stencil: Stencil::from_regs(&r[..]),
             color_write: r[0x113] & 0xF != 0,
             // Adding the source times one to the destination times zero is the source itself:
             // such a "blend" needs neither the destination pixel nor the arithmetic.
@@ -1946,6 +1952,7 @@ impl Pica {
             th: th as i32,
             units,
             fog_mode: r[0xE0] & 7,
+            fog_lut: (r[0xE0] & 7 == 5).then(|| Arc::new(decode_fog_lut(&self.fog_lut))),
             fog_zflip: r[0xE0] & (1 << 16) != 0,
             fog_color: [
                 (r[0xE1] & 0xFF) as f32 / 255.0,
@@ -2577,11 +2584,14 @@ fn raster_band(st: &DrawState, prepared: &[Prepared], band: &mut Band<'_>, fb: &
                     // test before anything else: hidden surfaces then cost one comparison.
                     let index = row_base + x as usize;
                     let d24 = (clamp01(depth) * 16_777_215.0) as u32;
+                    // (With a stencil test the rejected fragment still updates the stencil,
+                    // so the depth test waits for it.)
                     let hidden = depth_enabled
+                        && st.stencil.is_none()
                         && band
                             .depth
                             .as_deref()
-                            .is_some_and(|d| !compare((dm >> 4) & 7, d24, d[index]));
+                            .is_some_and(|d| !compare((dm >> 4) & 7, d24, d[index] & DEPTH_BITS));
                     if !hidden {
                         let mut attr = cur;
                         if !p.affine {
@@ -2739,6 +2749,7 @@ struct DrawState {
     alpha_test: u32,
     depth_ctl: u32,
     depth_write: bool,
+    stencil: Option<Stencil>,
     color_write: bool,
     blend: bool,
     blend_func: u32,
@@ -2756,8 +2767,10 @@ struct DrawState {
     tw: i32,
     th: i32,
     units: [Option<(Arc<Texture>, Sampler)>; 3],
-    /// Fog mode (GPUREG_TEXENV_UPDATE_BUFFER bits 0..=2): 0 disabled, 1 linear.
+    /// Fog mode (GPUREG_TEXENV_UPDATE_BUFFER bits 0..=2): 0 disabled, 1 linear, 5 by table.
     fog_mode: u32,
+    /// The fog table of mode 5: `[value, difference to the next entry]`.
+    fog_lut: Option<Arc<[[f32; 2]; 128]>>,
     /// Whether the fog depth is flipped (bit 16 of the same register).
     fog_zflip: bool,
     /// Linear fog RGB colour (GPUREG_FOG_COLOR), in 0..=1.
@@ -2765,6 +2778,27 @@ struct DrawState {
     /// Linear fog slope and offset (GPUREG_FOG_LINEAR_SLOPE/OFFSET, fixed1.4.11).
     fog_slope: f32,
     fog_offset: f32,
+}
+
+/// Decodes the fog table: each entry holds an unsigned 11-bit value (bits 13..=23, in units of
+/// 1/2048) and the signed 13-bit difference to the next entry (bits 0..=12, same units).
+fn decode_fog_lut(raw: &[u32; 128]) -> [[f32; 2]; 128] {
+    raw.map(|word| {
+        let value = ((word >> 13) & 0x7FF) as f32 / 2048.0;
+        let diff = (((word & 0x1FFF) as i32) << 19 >> 19) as f32 / 2048.0;
+        [value, diff]
+    })
+}
+
+/// Fog factor from the table: `depth` (flipped when the Z flip bit is set) spans the 128 entries,
+/// interpolated with each entry's difference. How depth maps to an entry is not spelled out in
+/// the documentation used; this takes it linearly over 0..=1, as linear fog takes its depth.
+fn fog_table_factor(lut: &[[f32; 2]; 128], depth: f32, zflip: bool) -> f32 {
+    let depth = clamp01(depth);
+    let pos = (if zflip { 1.0 - depth } else { depth }) * 128.0;
+    let index = (pos as usize).min(127);
+    let [value, diff] = lut[index];
+    (value + diff * (pos - index as f32)).clamp(0.0, 1.0)
 }
 
 /// Linear fog factor: `clamp(slope * depth + offset, 0, 1)`, with the depth map output used as
@@ -2817,6 +2851,14 @@ fn shade(st: &DrawState, band: &mut Band<'_>, fb: &mut FragBatch) {
             }
         }
     }
+    if let Some(lut) = &st.fog_lut {
+        for (color, &depth) in colors.iter_mut().zip(&fb.depth[..n]) {
+            let f = fog_table_factor(lut, depth, st.fog_zflip);
+            for i in 0..3 {
+                color[i] = f * color[i] + (1.0 - f) * st.fog_color[i];
+            }
+        }
+    }
     let (at, dm) = (st.alpha_test, st.depth_ctl);
     let depth_write = dm & 1 != 0 && dm & (1 << 12) != 0 && st.depth_write;
     let mask = (dm >> 8) & 0xF;
@@ -2828,8 +2870,29 @@ fn shade(st: &DrawState, band: &mut Band<'_>, fb: &mut FragBatch) {
         if at & 1 != 0 && !compare((at >> 4) & 7, a8, (at >> 8) & 0xFF) {
             continue;
         }
+        if let (Some(stencil), Some(d)) = (&st.stencil, band.depth.as_deref_mut()) {
+            let stored = d[index];
+            let value = stored >> 24;
+            let stencil_pass = compare(
+                stencil.func,
+                stencil.reference & stencil.mask,
+                value & stencil.mask,
+            );
+            let depth_pass = stencil_pass
+                && (dm & 1 == 0 || compare((dm >> 4) & 7, fb.d24[j], stored & DEPTH_BITS));
+            let op = stencil.ops[usize::from(stencil_pass) + usize::from(depth_pass)];
+            let new = stencil_op(op, value, stencil.reference);
+            let new = (value & !stencil.write_mask) | (new & stencil.write_mask);
+            if new != value {
+                d[index] = (stored & DEPTH_BITS) | (new << 24);
+                band.depth_dirty = true;
+            }
+            if !depth_pass {
+                continue;
+            }
+        }
         if depth_write && let Some(d) = band.depth.as_deref_mut() {
-            d[index] = fb.d24[j];
+            d[index] = (d[index] & !DEPTH_BITS) | fb.d24[j];
             band.depth_dirty = true;
         }
         // Colour write with blending.
@@ -2853,6 +2916,57 @@ fn shade(st: &DrawState, band: &mut Band<'_>, fb: &mut FragBatch) {
         band.pixels[index] = px;
         band.color_dirty = true;
         band.fragments += 1;
+    }
+}
+
+/// The depth part of a depth buffer word; the stencil byte is above it.
+const DEPTH_BITS: u32 = 0xFF_FFFF;
+
+/// The stencil test of a draw (GPUREG_STENCIL_TEST and GPUREG_STENCIL_OP).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Stencil {
+    /// Comparison of the reference with the stored value, both under `mask`.
+    func: u32,
+    reference: u32,
+    mask: u32,
+    /// Bits of the stored value the operations may change.
+    write_mask: u32,
+    /// Operations when the stencil test fails, when it passes and the depth test fails, and
+    /// when both pass.
+    ops: [u32; 3],
+}
+
+impl Stencil {
+    /// Reads the stencil test from the registers, or `None` when it is disabled or the depth
+    /// buffer format has no stencil.
+    fn from_regs(r: &[u32]) -> Option<Self> {
+        let (test, op) = (r[0x105], r[0x106]);
+        (test & 1 != 0 && r[0x116] & 3 == 3).then_some(Self {
+            func: (test >> 4) & 7,
+            reference: (test >> 16) & 0xFF,
+            mask: test >> 24,
+            // Writes also need GPUREG_DEPTHBUFFER_WRITE to allow stencil writes.
+            write_mask: if r[0x115] & 1 != 0 {
+                (test >> 8) & 0xFF
+            } else {
+                0
+            },
+            ops: [op & 7, (op >> 4) & 7, (op >> 8) & 7],
+        })
+    }
+}
+
+/// Applies a stencil operation to the stored `value`.
+fn stencil_op(op: u32, value: u32, reference: u32) -> u32 {
+    match op {
+        1 => 0,
+        2 => reference,
+        3 => (value + 1).min(0xFF),
+        4 => value.saturating_sub(1),
+        5 => !value & 0xFF,
+        6 => (value + 1) & 0xFF,
+        7 => value.wrapping_sub(1) & 0xFF,
+        _ => value,
     }
 }
 
@@ -3281,6 +3395,55 @@ mod bench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fog_table_is_decoded_and_interpolated() {
+        let mut raw = [0u32; 128];
+        // Entry 0: value 1 falling by 1/2 to the next; entry 64: value 1/2, flat.
+        raw[0] = (0x7FF << 13) | (0x1FFF & (-1024i32 as u32));
+        raw[64] = 0x400 << 13;
+        let lut = decode_fog_lut(&raw);
+        assert!((lut[0][0] - 2047.0 / 2048.0).abs() < 1e-6);
+        assert_eq!(lut[0][1], -0.5);
+        assert_eq!(fog_table_factor(&lut, 0.5, false), 0.5);
+        assert_eq!(fog_table_factor(&lut, 0.5, true), 0.5);
+        // Half way through entry 0.
+        let f = fog_table_factor(&lut, 0.5 / 128.0, false);
+        assert!((f - (2047.0 / 2048.0 - 0.25)).abs() < 1e-6, "{f}");
+        // Depth 1 flipped reads entry 0.
+        assert!((fog_table_factor(&lut, 1.0, true) - 2047.0 / 2048.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stencil_operations_and_register_fields() {
+        assert_eq!(stencil_op(0, 7, 3), 7);
+        assert_eq!(stencil_op(1, 7, 3), 0);
+        assert_eq!(stencil_op(2, 7, 3), 3);
+        assert_eq!(stencil_op(3, 0xFF, 3), 0xFF);
+        assert_eq!(stencil_op(4, 0, 3), 0);
+        assert_eq!(stencil_op(5, 0x0F, 3), 0xF0);
+        assert_eq!(stencil_op(6, 0xFF, 3), 0);
+        assert_eq!(stencil_op(7, 0, 3), 0xFF);
+        let mut r = vec![0u32; 0x300];
+        r[0x105] = 1 | (2 << 4) | (0xF0 << 8) | (0x12 << 16) | (0x3C << 24);
+        r[0x106] = 1 | (2 << 4) | (5 << 8);
+        r[0x115] = 1;
+        // Without a stencil byte in the depth buffer there is no stencil test.
+        r[0x116] = 2;
+        assert_eq!(Stencil::from_regs(&r), None);
+        r[0x116] = 3;
+        let s = Stencil::from_regs(&r).unwrap();
+        assert_eq!(
+            (s.func, s.reference, s.mask, s.write_mask),
+            (2, 0x12, 0x3C, 0xF0)
+        );
+        assert_eq!(s.ops, [1, 2, 5]);
+        // Stencil writes not allowed: the test still runs, nothing is stored.
+        r[0x115] = 2;
+        assert_eq!(Stencil::from_regs(&r).unwrap().write_mask, 0);
+        r[0x105] &= !1;
+        assert_eq!(Stencil::from_regs(&r), None);
+    }
 
     #[test]
     fn linear_fog_factor_is_clamped_and_respects_z_flip() {

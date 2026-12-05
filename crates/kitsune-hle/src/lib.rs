@@ -91,6 +91,20 @@ pub fn register_all_with_av(
     input: Option<hid::SharedInput>,
     audio: Option<audio::SharedAudio>,
 ) {
+    register_all_with_save(kernel, rom, shared_font, screens, input, audio, None);
+}
+
+/// Like [`register_all_with_av`], and keeps the title's save data in the host file `save_file`
+/// (see [`Fs::with_save_file`]).
+pub fn register_all_with_save(
+    kernel: &mut Kernel,
+    rom: Option<RomImage>,
+    shared_font: Option<Vec<u8>>,
+    screens: Option<gsp::SharedFrames>,
+    input: Option<hid::SharedInput>,
+    audio: Option<audio::SharedAudio>,
+    save_file: Option<std::path::PathBuf>,
+) {
     let mut apt = Apt::new();
     if let Some(font) = shared_font {
         apt.set_shared_font(font);
@@ -101,7 +115,10 @@ pub fn register_all_with_av(
     kernel.register_service(Box::new(Ndm::new()));
     kernel.register_service(Box::new(Cfg::new()));
     kernel.register_service(Box::new(Ptm));
-    kernel.register_service(Box::new(Fs::new(rom)));
+    kernel.register_service(Box::new(match save_file {
+        Some(path) => Fs::new(rom).with_save_file(path),
+        None => Fs::new(rom),
+    }));
     kernel.register_service(Box::new(match input {
         Some(i) => Hid::with_input(i),
         None => Hid::new(),
