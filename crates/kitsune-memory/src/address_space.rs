@@ -284,6 +284,31 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Moves the fully mapped range at `from` to the unmapped range at `to`, giving it `perm`.
+    /// The source range is left unmapped. Nothing changes on error.
+    pub fn move_range(&mut self, from: u32, to: u32, size: u32, perm: Perm) -> Result<()> {
+        let (src, src_end) = Self::check_range(from, size)?;
+        let (dst, dst_end) = Self::check_range(to, size)?;
+        if src < dst_end && dst < src_end {
+            return Err(api_error("source and destination ranges overlap"));
+        }
+        if self.pages[src..src_end].iter().any(Option::is_none) {
+            return Err(api_error("source range is not fully mapped"));
+        }
+        if self.pages[dst..dst_end].iter().any(Option::is_some) {
+            return Err(api_error("destination range overlaps an existing mapping"));
+        }
+        self.code_epoch += 1;
+        for i in 0..src_end - src {
+            let mut page = self.pages[src + i].take();
+            if let Some(p) = &mut page {
+                p.perm = perm;
+            }
+            self.pages[dst + i] = page;
+        }
+        Ok(())
+    }
+
     /// Changes permissions on a fully mapped range.
     pub fn protect(&mut self, address: u32, size: u32, perm: Perm) -> Result<()> {
         self.code_epoch += 1;

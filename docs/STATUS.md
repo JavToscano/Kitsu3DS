@@ -19,6 +19,26 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (resuelto el bloqueo tras el nombre)
+
+- **Causa real del "no avanza" tras confirmar el nombre:** el juego lanzaba un **error fatal**. Al
+  confirmar, llama a `ControlMemory` con la operación **MAP** (`op 4`, destino `0x0E000000`, origen
+  un bloque del heap, 0x2000 bytes: una pila de hilo) y el kernel devolvía `0xE0E01BF5`; el juego
+  intentaba entonces conectar al puerto `err:f` (`ConnectToPort`), que también fallaba, y se quedaba
+  parado. No era una divergencia de CPU/FPU/timing.
+- **Arreglos:** `ControlMemory` implementa MAP (4), UNMAP (5) y PROTECT (6). MAP **mueve** las
+  páginas a la región espejo `0x0E000000..0x10000000` (el espacio de direcciones no soporta alias);
+  en hardware el origen sigue reservado, así que `QueryMemory` sobre el origen difiere (**no
+  verificado en hardware**). El juego hace después PROTECT del origen con permiso 0, que se acepta
+  como no-op. `ConnectToPort` entrega ahora una sesión a cualquier servicio registrado con ese
+  nombre, así que los `Throw` de `err:f` se ven en el log (`[err:f] Throw [...]`: la segunda palabra
+  es el código de resultado y la tercera el `pc`).
+- **Resultado (headless, desde snapshot):** tras tocar la tecla de confirmar aparece "Así que eres
+  JAV..." con Sí/No; con A sigue a "¡Ah, claro!" y espera entrada. Lo siguiente está sin explorar.
+- Snapshots locales: `tests/local/kitsu.state` (teclado del nombre, fotograma 10231) y
+  `tests/local/name-confirm.state` (pregunta Sí/No, fotograma 11000).
+- Truco de diagnóstico: `--trace-svcs` + `grep returned` muestra las SVC que devuelven error.
+
 ## Actualización 2026-12-04 (savestates)
 
 - **Snapshots del emulador** (`Kernel::save_state` / `Kernel::load_state`): guardan kernel (hilos,
@@ -535,8 +555,6 @@ init `0x80340`) y no depender de la display-transfer del juego (que lee un orige
 
 ## Otros problemas conocidos
 
-- Tras confirmar el nombre con Enter en el teclado, la partida no avanza (causa sin
-  investigar).
 - Sin iluminación por fragmento, niebla, stencil, selección de LOD ni texturas procedurales.
 - Sin audio (DSP simulado); faltan `frd:u` y `boss:U`.
 - Los datos de guardado no se guardan en disco.

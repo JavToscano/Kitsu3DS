@@ -5,8 +5,8 @@ use crate::ipc::{COMMAND_BUFFER_OFFSET, COMMAND_WORDS, IpcRequest, IpcResponse, 
 use crate::result::ResultCode;
 use crate::sched::{MAX_PRIORITY, ThreadState, Wait, ns_to_ticks};
 use crate::{
-    HEAP_BASE, HEAP_END, Kernel, KernelEvent, LINEAR_BASE, LINEAR_END, SHARED_BASE, SHARED_END,
-    SvcOutcome,
+    HEAP_BASE, HEAP_END, Kernel, KernelEvent, LINEAR_BASE, LINEAR_END, MIRROR_BASE, MIRROR_END,
+    SHARED_BASE, SHARED_END, SvcOutcome,
 };
 use kitsune_arm::Cpu;
 use kitsune_errors::{ErrorKind, KitsuneError, Result};
@@ -628,6 +628,44 @@ impl Kernel {
                 set_result(cpu, ResultCode::SUCCESS);
                 cpu.regs[1] = addr0;
             }
+            // MAP: make the memory at `addr1` appear at `addr0`. On hardware the source stays
+            // allocated but loses its permissions while mirrored; since it cannot be accessed, the
+            // pages are simply moved (so `QueryMemory` on the source reports it free, which is
+            // **not** what hardware does). Software uses this to place thread stacks in the
+            // 0x0E000000 region. UNMAP moves them back.
+            4 | 5 if aligned && size > 0 && cpu.regs[2].is_multiple_of(0x1000) => {
+                let (mirror, source) = (addr0, cpu.regs[2]);
+                let in_mirror_region = mirror >= MIRROR_BASE
+                    && u64::from(mirror) + u64::from(size) <= u64::from(MIRROR_END);
+                let moved = if !in_mirror_region {
+                    false
+                } else if op & 0xFF == 4 {
+                    mem.move_range(source, mirror, size, perm_from_bits(perm))
+                        .is_ok()
+                } else {
+                    mem.move_range(mirror, source, size, Perm::RW).is_ok()
+                };
+                if !moved {
+                    return set_result(cpu, ResultCode::INVALID_ADDRESS);
+                }
+                set_result(cpu, ResultCode::SUCCESS);
+                cpu.regs[1] = addr0;
+            }
+            // PROTECT: change the permissions of a mapped range.
+            6 if aligned && size > 0 => {
+                // Software removes all access from memory it has just mirrored elsewhere. Those
+                // pages were moved by MAP, so there is nothing left here to protect.
+                let (start, free, mapped) = mem.query(addr0);
+                let mirrored_away = mapped.is_none()
+                    && perm & 7 == 0
+                    && addr0 >= HEAP_BASE
+                    && u64::from(addr0) + u64::from(size) <= u64::from(start) + free;
+                if !mirrored_away && mem.protect(addr0, size, perm_from_bits(perm)).is_err() {
+                    return set_result(cpu, ResultCode::INVALID_ADDRESS);
+                }
+                set_result(cpu, ResultCode::SUCCESS);
+                cpu.regs[1] = addr0;
+            }
             _ => set_result(cpu, ResultCode::INVALID_ADDRESS),
         }
     }
@@ -662,7 +700,9 @@ impl Kernel {
             name.push(b);
         }
         let name = String::from_utf8_lossy(&name).into_owned();
-        if name == "srv:" {
+        // `srv:` is built in; other ports (`err:f`) are served by a registered service of that
+        // name, if there is one.
+        if name == "srv:" || self.services.contains_key(&name) {
             let h = self.handles.insert(Object::Session { service: name });
             set_result(cpu, ResultCode::SUCCESS);
             cpu.regs[1] = h;

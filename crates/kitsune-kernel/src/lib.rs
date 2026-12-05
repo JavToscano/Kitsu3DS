@@ -34,6 +34,10 @@ pub const SHARED_PAGE: u32 = 0x1FF8_1000;
 pub const HEAP_BASE: u32 = 0x0800_0000;
 /// End of the application heap region.
 pub const HEAP_END: u32 = 0x0E00_0000;
+/// Region where `ControlMemory` MAP mirrors heap memory (thread stacks live here).
+pub const MIRROR_BASE: u32 = 0x0E00_0000;
+/// End of the mirror region.
+pub const MIRROR_END: u32 = 0x1000_0000;
 /// Region where shared memory blocks can be mapped.
 pub const SHARED_BASE: u32 = 0x1000_0000;
 /// End of the shared memory region.

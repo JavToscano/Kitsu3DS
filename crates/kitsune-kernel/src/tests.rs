@@ -893,3 +893,79 @@ fn a_bad_snapshot_is_rejected() {
     let other = with_service.save_state(&mut mem2).unwrap();
     assert!(k.load_state(&mut mem, &other).is_err());
 }
+
+#[test]
+fn control_memory_mirrors_heap_memory_and_gives_it_back() {
+    let (mut k, mut cpu, mut mem) = setup();
+    let (source, mirror) = (HEAP_BASE, MIRROR_BASE);
+    call(&mut k, &mut cpu, &mut mem, 0x01, &[3, source, 0, 0x2000, 3]).unwrap();
+    assert_eq!(cpu.regs[0], 0);
+    mem.write_u32(source + 0x1004, 0xCAFE_F00D).unwrap();
+
+    // MAP: the content appears at the mirror address.
+    call(
+        &mut k,
+        &mut cpu,
+        &mut mem,
+        0x01,
+        &[4, mirror, source, 0x2000, 3],
+    )
+    .unwrap();
+    assert_eq!((cpu.regs[0], cpu.regs[1]), (0, mirror));
+    assert_eq!(mem.read_u32(mirror + 0x1004).unwrap(), 0xCAFE_F00D);
+    // Removing access from the mirrored source succeeds; other protections of it do not.
+    call(&mut k, &mut cpu, &mut mem, 0x01, &[6, source, 0, 0x2000, 0]).unwrap();
+    assert_eq!(cpu.regs[0], 0);
+    call(&mut k, &mut cpu, &mut mem, 0x01, &[6, source, 0, 0x2000, 3]).unwrap();
+    assert_eq!(cpu.regs[0], ResultCode::INVALID_ADDRESS.0);
+    // PROTECT on mapped memory changes its permissions.
+    call(&mut k, &mut cpu, &mut mem, 0x01, &[6, mirror, 0, 0x1000, 1]).unwrap();
+    assert_eq!(cpu.regs[0], 0);
+    assert!(mem.write_u32(mirror, 1).is_err(), "now read-only");
+    mem.write_u32(mirror + 0x1000, 2).unwrap();
+
+    // UNMAP: the memory returns to the source address with its content.
+    call(
+        &mut k,
+        &mut cpu,
+        &mut mem,
+        0x01,
+        &[5, mirror, source, 0x2000, 0],
+    )
+    .unwrap();
+    assert_eq!(cpu.regs[0], 0);
+    assert_eq!(mem.read_u32(source + 0x1004).unwrap(), 0xCAFE_F00D);
+    assert!(mem.read_u32(mirror).is_err());
+
+    // Mirrors only go in the mirror region, from mapped memory, onto free addresses.
+    for regs in [
+        [4, HEAP_BASE + 0x10_0000, source, 0x2000, 3],
+        [4, mirror, source + 0x10_0000, 0x2000, 3],
+        [4, MIRROR_END - 0x1000, source, 0x2000, 3],
+        [5, mirror, source, 0x2000, 0],
+    ] {
+        call(&mut k, &mut cpu, &mut mem, 0x01, &regs).unwrap();
+        assert_eq!(cpu.regs[0], ResultCode::INVALID_ADDRESS.0, "{regs:x?}");
+    }
+}
+
+#[test]
+fn a_registered_service_can_be_reached_as_a_port() {
+    let (mut k, mut cpu, mut mem) = setup();
+    k.register_service(Box::new(Ticker {
+        event: 0,
+        at: None,
+        polled_at: vec![],
+    }));
+    for (i, b) in b"ticker\0".iter().enumerate() {
+        mem.write_u8(0x0010_0000 + i as u32, *b).unwrap();
+    }
+    call(&mut k, &mut cpu, &mut mem, 0x2D, &[0, 0x0010_0000]).unwrap();
+    assert_eq!(cpu.regs[0], 0);
+    assert_eq!(
+        k.handles.get(cpu.regs[1]),
+        Some(&Object::Session {
+            service: "ticker".into()
+        })
+    );
+}
