@@ -421,7 +421,22 @@ impl Kernel {
         }
         loop {
             let mut progressed = false;
-            for i in self.wait_order() {
+            // Only threads waiting on objects can be woken here, in the same order
+            // `wait_order` gives them (ties go to the lower index, as its stable sort does).
+            let mut order: Vec<usize> = (0..self.threads.len())
+                .filter(|&i| {
+                    matches!(
+                        self.threads[i].state,
+                        ThreadState::Waiting(Wait::Sync { .. })
+                    )
+                })
+                .collect();
+            if order.is_empty() {
+                break;
+            }
+            order
+                .sort_unstable_by_key(|&i| (self.threads[i].priority, self.threads[i].last_ran, i));
+            for i in order {
                 let ThreadState::Waiting(Wait::Sync {
                     objects,
                     all,

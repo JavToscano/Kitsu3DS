@@ -519,11 +519,12 @@ type VertexRegs = [[f32; 4]; 16];
 
 /// Runs the vertex shader over `inputs`, one fresh register set per vertex.
 fn shade_vertices(shader: &Shader, inputs: &[VertexRegs]) -> Vec<VertexRegs> {
+    // One register set for the whole draw, put back to its starting state for each vertex.
+    let mut regs = Registers::default();
     inputs
         .iter()
         .map(|input| {
-            let mut regs = Registers::default();
-            regs.input = *input;
+            regs.start_vertex(input);
             shader.run(&mut regs);
             regs.output
         })
@@ -1676,7 +1677,9 @@ impl Pica {
         output_map.copy_from_slice(&self.regs[0x50..0x57]);
         let mut job = GeometryJob {
             shader: Arc::new(self.vs.shader.clone()),
-            inputs,
+            inputs: Arc::new(inputs),
+            shading: Vec::new(),
+            shaded: None,
             order,
             mode,
             output_map,
@@ -2110,7 +2113,15 @@ impl GeometryStage {
 struct GeometryJob {
     shader: Arc<Shader>,
     /// Shader input registers of each distinct vertex.
-    inputs: Vec<VertexRegs>,
+    inputs: Arc<Vec<VertexRegs>>,
+    /// Parts of `inputs` being shaded elsewhere, in order and covering all of it (or empty):
+    /// each range of vertices and where its outputs arrive.
+    shading: Vec<(
+        std::ops::Range<usize>,
+        std::sync::mpsc::Receiver<Vec<VertexRegs>>,
+    )>,
+    /// The outputs of the vertex shader for `inputs`, once the parts have been gathered.
+    shaded: Option<Vec<VertexRegs>>,
     /// For each vertex of the draw, in order, its position in `inputs`.
     order: Vec<usize>,
     /// Primitive mode: 0 triangles, 1 strip, 2 fan.
@@ -2122,10 +2133,34 @@ struct GeometryJob {
 }
 
 impl GeometryJob {
+    /// Collects the parts being shaded elsewhere, if there are any; `wait` returns a part's
+    /// outputs once they are there, or `None` if they will never come.
+    fn gather(
+        &mut self,
+        mut wait: impl FnMut(&std::sync::mpsc::Receiver<Vec<VertexRegs>>) -> Option<Vec<VertexRegs>>,
+    ) {
+        if self.shading.is_empty() {
+            return;
+        }
+        let mut shaded = Vec::with_capacity(self.inputs.len());
+        for (range, part) in self.shading.drain(..) {
+            match wait(&part) {
+                Some(part) => shaded.extend(part),
+                // Whoever had this part is gone: do it here.
+                None => shaded.extend(shade_vertices(&self.shader, &self.inputs[range])),
+            }
+        }
+        self.shaded = Some(shaded);
+    }
+
     /// Shades the vertices and assembles the draw's triangles.
     fn triangles(&mut self) -> Vec<[Vertex; 3]> {
+        self.gather(|part| part.recv().ok());
         let inputs = std::mem::take(&mut self.inputs);
-        let shaded = timed(4, || shade_vertices(&self.shader, &inputs));
+        let shaded = match self.shaded.take() {
+            Some(shaded) => shaded,
+            None => timed(4, || shade_vertices(&self.shader, &inputs)),
+        };
         timed(5, || {
             if let Some(stage) = &self.geometry {
                 let raws: Vec<VertexRegs> = self.order.iter().map(|&slot| shaded[slot]).collect();

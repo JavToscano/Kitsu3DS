@@ -20,6 +20,43 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (Thor: reparto del sombreado de vértices)
+
+Tercera sesión en la AYN Thor. Mediciones locales, una pasada por versión.
+
+- **Qué se vio.** En combate el hilo que lleva el renderizador pasaba ~25 % del tiempo dormido
+  esperando vértices sombreados, mientras los hilos auxiliares estaban ociosos el 73 % del
+  suyo. Android pone los seis hilos auxiliares en los tres núcleos pequeños de la consola
+  (visto en `/proc`), un dibujo grande (el modelo de un Pokémon) lo sombreaba un solo hilo, y
+  quien cogía la tarea de ensamblar un dibujo se dormía esperándolo aunque hubiera más
+  sombreado en cola. Son ~100 instrucciones de shader por vértice.
+- **Qué cambió.**
+  - Un dibujo de 128 vértices o más se sombrea en partes de 64 que cualquier hilo puede coger.
+  - Hay dos colas: partes por sombrear y dibujos por ensamblar. Todos cogen primero partes, y
+    quien ensambla un dibujo sombrea partes (suyas o de otro) mientras quede alguna; solo
+    duerme por las que otro hilo tiene a medias.
+  - El intérprete de shaders: un juego de registros por dibujo en vez de uno por vértice,
+    y `clean`/`mul` con una comparación en el camino habitual (mismo resultado).
+  - El planificador del núcleo ordena solo los hilos que esperan objetos, no todos, cada vez
+    que revisa las esperas (mismo orden).
+- **Comprobado.** En el Mac, 600 fotogramas desde dos estados (combate y mundo) a 2x: mismo
+  hash del estado de la máquina y mismas imágenes que antes de estos cambios. 265 pruebas.
+- **Velocidad en la Thor** (mismo protocolo: ranura cargada, lectura a los 5, 10 y 22 s):
+
+  | Versión | 5 s | 10 s | 22 s |
+  |---|---|---|---|
+  | Sesión anterior | 40 % | 40 % | 51 % |
+  | Ahora | 54 % | 53 % | 51 % |
+
+  Tres lecturas más en el combate: 52, 55 y 52 %. La espera del hilo principal bajó a ~8,5 %
+  del tiempo. **Sigue sin ir a velocidad completa.**
+- **Probado y descartado:** fijar los hilos auxiliares a los núcleos rápidos (`taskset`, dos
+  veces) y hacer que esperen despiertos 0,4 ms antes de dormir: ninguno movió la cifra.
+- **Lo que queda en combate** (`simpleperf`, reloj de pared): intérprete de ARM ~24 %;
+  preparar cada dibujo en el hilo principal ~18 %; sombreado que hace el propio hilo
+  principal ~13 %; leer superficies de vuelta a memoria ~12 % (casi todo esperando a la GPU);
+  espera a partes a medias ~8,5 %.
+
 ## Actualización 2026-12-05 (Thor: las pantallas se pintan desde la GPU)
 
 Segunda sesión en la AYN Thor, mismo método (app de depuración, `adb`). Mediciones locales.

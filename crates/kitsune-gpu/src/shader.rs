@@ -106,20 +106,22 @@ pub struct Registers {
     pub emitted: Vec<[[[f32; 4]; 16]; 3]>,
 }
 
+#[inline(always)]
 fn clean(v: f32) -> f32 {
-    // No negative zero and flushed subnormals, per the documented hardware behaviour.
-    if v == 0.0 || (v != 0.0 && v.abs() < f32::MIN_POSITIVE) {
-        0.0
-    } else {
-        v
-    }
+    // No negative zero and flushed subnormals, per the documented hardware behaviour. One
+    // comparison covers both zeros and the subnormals; NaN compares false and stays.
+    if v.abs() < f32::MIN_POSITIVE { 0.0 } else { v }
 }
 
+#[inline(always)]
 fn mul(a: f32, b: f32) -> f32 {
-    if (a.is_infinite() && b == 0.0) || (b.is_infinite() && a == 0.0) {
+    let p = a * b;
+    // Infinity times zero is zero on the console. It is the only product of two numbers that
+    // is NaN, so the operands are looked at only then.
+    if p.is_nan() && ((a.is_infinite() && b == 0.0) || (b.is_infinite() && a == 0.0)) {
         0.0
     } else {
-        clean(a * b)
+        clean(p)
     }
 }
 
@@ -141,6 +143,7 @@ impl Machine<'_> {
 
     /// Reads source register `reg` (0x00-0x1F inputs/temps, 0x20-0x7F constants), applying
     /// relative addressing `idx`, the component selector and negation.
+    #[inline(always)]
     fn read(&self, reg: u32, idx: u32, selector: u32, negate: bool) -> [f32; 4] {
         let v = match reg {
             0..=0x0F => self.r.input[reg as usize],
@@ -163,22 +166,30 @@ impl Machine<'_> {
                 }
             }
         };
-        let sel = |i: u32| ((selector >> (6 - 2 * i)) & 3) as usize;
-        let mut out = [v[sel(0)], v[sel(1)], v[sel(2)], v[sel(3)]];
+        // Most operands take x, y, z, w as they are.
+        let mut out = if selector == 0x1B {
+            v
+        } else {
+            let sel = |i: u32| ((selector >> (6 - 2 * i)) & 3) as usize;
+            [v[sel(0)], v[sel(1)], v[sel(2)], v[sel(3)]]
+        };
         if negate {
-            for c in &mut out {
-                *c = -*c;
-            }
+            out = out.map(|c| -c);
         }
         out
     }
 
+    #[inline(always)]
     fn write(&mut self, dst: u32, mask: u32, value: [f32; 4]) {
         let target = if dst < 0x10 {
             &mut self.r.output[dst as usize]
         } else {
             &mut self.r.temp[(dst - 0x10) as usize & 15]
         };
+        if mask == 0xF {
+            *target = value.map(clean);
+            return;
+        }
         for (i, v) in value.iter().enumerate() {
             if mask & (8 >> i) != 0 {
                 target[i] = clean(*v);
@@ -369,9 +380,12 @@ impl Machine<'_> {
         let b = self.read(r2, i2, (d >> 14) & 0xFF, (d >> 13) & 1 != 0);
         let dst = (w >> 21) & 0x1F;
         let mask = d & 0xF;
-        let all = |f: &dyn Fn(usize) -> f32| [f(0), f(1), f(2), f(3)];
+        #[inline(always)]
+        fn all(f: impl Fn(usize) -> f32) -> [f32; 4] {
+            [f(0), f(1), f(2), f(3)]
+        }
         let out = match op {
-            0x00 => all(&|i| a[i] + b[i]),
+            0x00 => all(|i| a[i] + b[i]),
             0x01 => [dot(&a, &b, 3); 4],
             0x02 => [dot(&a, &b, 4); 4],
             0x03 | 0x18 => {
@@ -388,12 +402,12 @@ impl Machine<'_> {
                 0.0,
                 a[3].max(0.0),
             ],
-            0x08 => all(&|i| mul(a[i], b[i])),
-            0x09 | 0x1A => all(&|i| f32::from(a[i] >= b[i])),
-            0x0A | 0x1B => all(&|i| f32::from(a[i] < b[i])),
-            0x0B => all(&|i| a[i].floor()),
-            0x0C => all(&|i| if a[i] > b[i] { a[i] } else { b[i] }),
-            0x0D => all(&|i| if a[i] < b[i] { a[i] } else { b[i] }),
+            0x08 => all(|i| mul(a[i], b[i])),
+            0x09 | 0x1A => all(|i| f32::from(a[i] >= b[i])),
+            0x0A | 0x1B => all(|i| f32::from(a[i] < b[i])),
+            0x0B => all(|i| a[i].floor()),
+            0x0C => all(|i| if a[i] > b[i] { a[i] } else { b[i] }),
+            0x0D => all(|i| if a[i] < b[i] { a[i] } else { b[i] }),
             0x0E => {
                 [if a[0] == 0.0 {
                     f32::INFINITY
@@ -428,12 +442,26 @@ impl Machine<'_> {
     }
 }
 
+#[inline(always)]
 fn dot(a: &[f32; 4], b: &[f32; 4], n: usize) -> f32 {
     let mut s = 0.0;
     for i in 0..n {
         s += mul(a[i], b[i]);
     }
     clean(s)
+}
+
+impl Registers {
+    /// Puts the registers back as a program finds them for a new vertex with these inputs:
+    /// outputs, the address registers and the comparison flags cleared. What a geometry
+    /// program has emitted is kept.
+    pub fn start_vertex(&mut self, input: &[[f32; 4]; 16]) {
+        self.input = *input;
+        self.output = [[0.0; 4]; 16];
+        self.a = [0; 2];
+        self.al = 0;
+        self.cmp = [false; 2];
+    }
 }
 
 impl Shader {

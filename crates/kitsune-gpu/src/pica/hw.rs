@@ -300,9 +300,46 @@ struct Pending {
 
 type Task = Box<dyn FnOnce() + Send>;
 
-/// The tasks waiting for a thread, and what wakes the workers when one arrives. `None` once
-/// the owner is gone and the workers should end.
-type TaskQueue = (Mutex<Option<VecDeque<Task>>>, Condvar);
+/// How many vertices of a large draw are shaded as one task.
+const SHADE_PART: usize = 64;
+
+/// The tasks waiting for a thread: parts of draws to shade, which never wait for anything, and
+/// whole draws to assemble, which may wait for their parts.
+#[derive(Default)]
+struct Tasks {
+    parts: VecDeque<Task>,
+    draws: VecDeque<Task>,
+}
+
+impl Tasks {
+    /// The next task to run: shading first, so that no thread sits waiting for a part while
+    /// there are parts nobody has taken.
+    fn next(&mut self) -> Option<Task> {
+        self.parts.pop_front().or_else(|| self.draws.pop_front())
+    }
+}
+
+/// The waiting tasks and what wakes the workers when one arrives. `None` once the owner is gone
+/// and the workers should end.
+type TaskQueue = (Mutex<Option<Tasks>>, Condvar);
+
+/// Runs a waiting task of the queue on the calling thread: the oldest part to shade, or with
+/// `any` the oldest draw to assemble when there is no part. Returns whether there was one.
+fn run_one(queue: &TaskQueue, any: bool) -> bool {
+    let task = {
+        let mut tasks = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        tasks
+            .as_mut()
+            .and_then(|t| if any { t.next() } else { t.parts.pop_front() })
+    };
+    match task {
+        Some(task) => {
+            task();
+            true
+        }
+        None => false,
+    }
+}
 
 /// Threads that shade vertices and assemble triangles while the command list goes on. The
 /// backend still receives the draws in order, from the thread that owns [`Pica`]; when that
@@ -313,7 +350,7 @@ struct Workers {
 
 impl Workers {
     fn spawn() -> Self {
-        let queue: Arc<TaskQueue> = Arc::new((Mutex::new(Some(VecDeque::new())), Condvar::new()));
+        let queue: Arc<TaskQueue> = Arc::new((Mutex::new(Some(Tasks::default())), Condvar::new()));
         let count = std::thread::available_parallelism()
             .map_or(2, |n| n.get().saturating_sub(1))
             .clamp(1, 6);
@@ -331,7 +368,7 @@ impl Workers {
                                 match tasks.as_mut() {
                                     None => return,
                                     Some(list) => {
-                                        if let Some(task) = list.pop_front() {
+                                        if let Some(task) = list.next() {
                                             break task;
                                         }
                                     }
@@ -346,35 +383,28 @@ impl Workers {
         Self { queue }
     }
 
-    /// Queues a task for whichever thread is free first.
-    fn send(&self, task: Task) {
+    /// Queues a task for whichever thread is free first: a `part` of a draw to shade, or a
+    /// draw to assemble.
+    fn send(&self, part: bool, task: Task) {
         let (tasks, arrived) = &*self.queue;
         if let Some(list) = tasks.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            list.push_back(task);
+            if part {
+                list.parts.push_back(task);
+            } else {
+                list.draws.push_back(task);
+            }
         }
         arrived.notify_one();
     }
 
-    /// Runs the oldest waiting task on the calling thread. Returns whether there was one.
+    /// Runs a waiting task on the calling thread. Returns whether there was one.
     ///
     /// The thread that owns the pipeline calls this instead of sleeping until a worker is done:
     /// waking a sleeping thread is slow next to the work of a small draw, and on phones the
-    /// workers tend to be given the slow cores.
+    /// workers are given the slow cores (seen on the Thor: six workers on its three small
+    /// cores).
     fn help(&self) -> bool {
-        let task = self
-            .queue
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .and_then(VecDeque::pop_front);
-        match task {
-            Some(task) => {
-                task();
-                true
-            }
-            None => false,
-        }
+        run_one(&self.queue, true)
     }
 }
 
@@ -581,9 +611,46 @@ impl Pica {
         {
             self.hw.depth_dirty = true;
         }
+        let workers = self.hw.workers.get_or_insert_with(Workers::spawn);
+        // A draw of many vertices (a character's model) is shaded in parts, so that every
+        // thread can take one; the task that assembles the draw comes after them in the queue
+        // and so only ever waits for parts that are already being worked on.
+        let mut job = job;
+        if job.inputs.len() >= 2 * SHADE_PART {
+            for start in (0..job.inputs.len()).step_by(SHADE_PART) {
+                let range = start..(start + SHADE_PART).min(job.inputs.len());
+                let (shader, inputs) = (job.shader.clone(), job.inputs.clone());
+                let (sender, part) = mpsc::channel();
+                let vertices = range.clone();
+                workers.send(
+                    true,
+                    Box::new(move || {
+                        let shaded =
+                            super::timed(4, || super::shade_vertices(&shader, &inputs[vertices]));
+                        let _ = sender.send(shaded);
+                    }),
+                );
+                job.shading.push((range, part));
+            }
+        }
         let (sender, result) = mpsc::channel();
+        let queue = workers.queue.clone();
         let task: Task = Box::new(move || {
-            let mut job = job;
+            // Whoever assembles the draw shades parts (its own or another draw's) for as long
+            // as there are any, and sleeps only for parts other threads are in the middle of.
+            job.gather(|part| {
+                loop {
+                    match part.try_recv() {
+                        Ok(shaded) => return Some(shaded),
+                        Err(mpsc::TryRecvError::Disconnected) => return None,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            if !run_one(&queue, false) {
+                                return part.recv().ok();
+                            }
+                        }
+                    }
+                }
+            });
             let tris = job.triangles();
             let (vertices, triangles) = backend_vertices(&job.state, &tris);
             let (fragment, uniforms) = fragment_program(&job.state);
@@ -597,10 +664,7 @@ impl Pica {
                 uniforms,
             });
         });
-        self.hw
-            .workers
-            .get_or_insert_with(Workers::spawn)
-            .send(task);
+        workers.send(false, task);
         self.hw.pending.push_back(Pending { result, sources });
         // Hand over what is ready, and do not let the queue grow without bound.
         let wait = self.hw.pending.len() > 512;
