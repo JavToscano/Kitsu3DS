@@ -100,6 +100,14 @@ fn align_up(v: u32) -> u32 {
     v.wrapping_add(PAGE - 1) & !(PAGE - 1)
 }
 
+/// The whole pages that hold `size` bytes at `base`: (first page, length in bytes). A segment
+/// need not start on a page boundary, so its last byte can be one page further than its size
+/// alone suggests.
+fn page_span(base: u32, size: u32) -> (u32, u32) {
+    let start = base & !(PAGE - 1);
+    (start, align_up(base + size) - start)
+}
+
 fn rd(file: &[u8], at: u32) -> u32 {
     let at = at as usize;
     file.get(at..at + 4)
@@ -792,16 +800,17 @@ impl Ro {
                 .ok_or(ERR_INVALID_MODULE)?;
             write_relocation(ctx.mem, r, out, base)?;
         }
-        // Code is executable and read-only; read-only segments are not writable.
-        for (i, s) in segs.iter().enumerate().filter(|(_, s)| s.size != 0) {
-            let perm = match s.kind {
-                segment_type::CODE => Some(Perm::RX),
-                segment_type::RODATA => Some(Perm::R),
-                _ => None,
-            };
-            if let Some(perm) = perm {
-                let (start, len) = (module.segment_base[i] & !(PAGE - 1), align_up(s.size));
-                let _ = ctx.mem.protect(start, len, perm);
+        // Code is executable and read-only; read-only segments are not writable. Code goes last
+        // so a page it shares with the read-only segment stays executable.
+        for (kind, perm) in [
+            (segment_type::RODATA, Perm::R),
+            (segment_type::CODE, Perm::RX),
+        ] {
+            for (i, s) in segs.iter().enumerate() {
+                if s.kind == kind && s.size != 0 {
+                    let (start, len) = page_span(module.segment_base[i], s.size);
+                    let _ = ctx.mem.protect(start, len, perm);
+                }
             }
         }
         let fixed = align_up(module.size);
@@ -955,6 +964,13 @@ kitsune_memory::impl_state!(Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_segment_that_starts_inside_a_page_spans_to_the_page_of_its_last_byte() {
+        assert_eq!(page_span(0x6F_3000, 0x1000), (0x6F_3000, 0x1000));
+        assert_eq!(page_span(0x6F_3180, 0x5F00), (0x6F_3000, 0x7000));
+        assert_eq!(page_span(0x6F_3180, 0x10), (0x6F_3000, 0x1000));
+    }
 
     #[test]
     fn absolute_and_relative_words() {

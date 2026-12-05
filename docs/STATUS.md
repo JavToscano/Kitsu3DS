@@ -19,6 +19,22 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-04 (cierre al elegir el Pokémon inicial)
+
+Síntoma: en la Ruta 101, al abrir la bolsa del profesor, `play` se cerraba con
+`[K3DS-E0005] instruction fetch denied by page permissions (rw-) (address=0x006f9020)`.
+
+Causa (`ro.rs`, `LoadCRO`): al proteger los segmentos de `DllPoke3Select` se redondeaba hacia
+abajo el inicio del segmento de código pero la longitud salía solo de su tamaño, así que si el
+segmento empieza a mitad de página su última página quedaba `rw-`. Ahora `page_span` cubre hasta
+la página del último byte, y el código se protege después del segmento de solo lectura para que
+una página compartida siga siendo ejecutable.
+
+Verificado en `boot` (no en hardware): arranque en frío en español con entradas automáticas hasta
+la Ruta 101 → bolsa → pantalla de elección → Torchic → empieza el combate contra Poochyena y sale
+el menú LUCHAR/BOLSA/HUIR/POKÉMON. Estados locales del recorrido: `tests/local/g1`…`g6.state`
+(`g6` está junto a la bolsa). No se ha jugado el combate.
+
 ## Actualización 2026-12-04 (pantalla en blanco al salir del camión)
 
 Síntoma: en una partida nueva desde arranque en frío, al cruzar la puerta del camión la pantalla
