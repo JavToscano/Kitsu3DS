@@ -2,7 +2,7 @@
 
 ## Status
 Proposed (built and run on the Android emulator of the development Mac, as a phone and with a
-simulated second display; nothing run on an Android device or the Thor yet)
+simulated second display; first run on an AYN Thor, where it works but below full speed)
 
 ## Context
 The core is Rust; the Android interface is Kotlin with Compose (AGENTS.md). The app has to do
@@ -76,5 +76,9 @@ device. That compiler does not exist; today the game's code runs in the interpre
   dump through the system file picker, shared font imported, the game started with OpenGL ES at
   2x, on-screen controls, save and load of a state, leaving and resuming, sideways layout,
   and two-display mode with a simulated second display.
-- Android device / Thor (speed, sound latency, a real controller, the two physical screens):
-  Pending.
+- AYN Thor (Android 13, QCS8550), driven over `adb`: both physical screens used without
+  changing settings, port generated through the file picker, font imported, game started, a
+  state loaded and saved, touch on the lower screen. Speed in an overworld scene: 55-57 % with
+  OpenGL ES at 2x, 62 % at 1x, 50 % in software; most of the time goes in reading frames back
+  and copying them (see `docs/STATUS.md`), as Consequences expected.
+- Sound heard, sound latency, physical buttons pressed: Pending.

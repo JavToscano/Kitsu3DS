@@ -3,7 +3,8 @@
 Resumen de lo que funciona, lo que falta y el problema abierto principal. Todo lo que aquí
 se dice sobre el juego se observó ejecutando una copia local de Pokémon Omega Ruby (USA, Rev 2)
 con `crates/kitsune-hle/examples/boot.rs`. Las ROM y el firmware no están en el repositorio.
-No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está **Pendiente**.
+Primera prueba en hardware real (AYN Thor) el 2026-12-05: ver esa actualización; lo que allí no
+se nombra sigue **Pendiente**.
 
 ## Qué funciona
 
@@ -18,6 +19,39 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
   combinadores de textura, prueba alfa/profundidad, mezcla, escritura diferida de buffers.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
+
+## Actualización 2026-12-05 (primera prueba en la AYN Thor)
+
+Probado en una AYN Thor (Android 13, arm64, Qualcomm QCS8550, GPU Adreno) por USB, con la app
+de depuración y manejando la consola con `adb` (toques inyectados, capturas de las dos
+pantallas). Mediciones locales de una sesión, no un benchmark formal.
+
+- **Funciona en el dispositivo:**
+  - La app abre en las dos pantallas sin tocar ajustes: cabecera en la superior (1920×1080,
+    display principal de Android) y biblioteca en la inferior (1240×1080).
+  - Generar el port desde el selector de archivos del sistema (copia de ~1,8 GB en unos
+    segundos), importar la fuente compartida, arrancar el juego.
+  - El renderizador OpenGL ES 3.0 sobre la GPU y el controlador reales: la selección de
+    idioma y una escena del mundo (Ruta 101) se dibujan bien a 2x en las dos pantallas.
+  - Cargar un estado guardado en el Mac, guardar un estado desde la barra (archivo y
+    miniatura escritos), salir a la biblioteca y reanudar, y el táctil de la pantalla inferior.
+  - Ajustes detecta la segunda pantalla y el mando integrado («Conectado»).
+- **Velocidad (lo que marca la app, escena del mundo en la Ruta 101):** OpenGL ES 2x 55–57 %,
+  OpenGL ES 1x 62 %, software 50 %. La selección de idioma va a velocidad completa; el mapa
+  del CartoNav ampliado, 71 %. **El juego todavía no va a velocidad completa en la Thor.**
+- **Dónde se va el tiempo** (`simpleperf` sobre el hilo de emulación, reloj de pared, 6 s, 2x):
+  el intérprete de ARM es solo ~25 %; ~64 % es el camino gráfico dentro de GSP: girar en la CPU
+  la imagen a tamaño completo para presentarla (`upright`, ~13 %), esperar a la GPU en las
+  lecturas de superficies (~13,5 %), esperar a los hilos de geometría (~11 %), leer color a
+  resolución de consola (~10 %) y a tamaño completo (~7 %), y la transferencia por software
+  (~8 %). Bajar la resolución apenas ayuda: el coste es leer de vuelta y copiar, no rellenar
+  píxeles. Es lo que ADR-014 y ADR-015 preveían: hay que presentar desde la superficie de la
+  GPU en vez de pasar por memoria.
+- **Observado, sin arreglar:** mientras está abierto el selector de archivos, la pantalla
+  inferior muestra lo que hubiera debajo (la segunda ventana se retira al pausar la actividad).
+- **Pendiente (no probado):** el sonido no se escuchó (el sistema tiene una pista de audio
+  abierta para la app, nada más); no se pulsó ningún botón físico; latencia; combate y otras
+  escenas 3D; sesiones largas, temperatura y batería.
 
 ## Actualización 2026-12-05 (nombres tenues en combate con OpenGL a 2x o más)
 

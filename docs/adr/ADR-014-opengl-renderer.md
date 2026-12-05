@@ -2,7 +2,7 @@
 
 ## Status
 Proposed (working on the development Mac and, as OpenGL ES 3.0, on the Android emulator of the
-same Mac; nothing run on an Android device or the Thor yet)
+same Mac; first run on an AYN Thor, where it draws correctly but below full speed)
 
 ## Context
 The software rasteriser in `kitsune-gpu` draws the game correctly but only at the console's
@@ -97,4 +97,8 @@ Two workspace rules get in the way of a hardware renderer:
 - The shaders generated for the game validate as GLSL ES 3.00 with `glslangValidator`.
 - Image comparison against the software rasteriser on saved game scenes, and between the Mac
   and the Android emulator (local, see `docs/STATUS.md`).
-- Android device / Thor Max (a real mobile GPU and driver): Pending.
+- AYN Thor (Adreno GPU, Qualcomm's driver): two game scenes draw correctly at 2x. Not at full
+  speed (55-57 % in an overworld scene, 62 % at 1x): a profile of the emulation thread shows
+  the read-backs, the wait for the GPU they cause and the rotation of the full-size image in
+  the CPU, not the interpreter, taking most of the frame (see `docs/STATUS.md`). The
+  `kitsune-gl` tests were not run on the device: Pending.
