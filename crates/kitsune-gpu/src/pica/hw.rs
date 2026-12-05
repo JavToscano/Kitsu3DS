@@ -232,6 +232,8 @@ struct Shaded {
     triangles: u64,
     fragment: String,
     uniforms: Vec<[f32; 4]>,
+    /// The texture units drawn texel for pixel (see [`texel_for_pixel`]).
+    exact: [bool; 3],
 }
 
 /// A draw whose vertices are being shaded on a worker thread.
@@ -476,7 +478,9 @@ impl Pica {
             let tris = job.triangles();
             let (vertices, triangles) = backend_vertices(&job.state, &tris);
             let (fragment, uniforms) = fragment_program(&job.state);
+            let exact = texel_for_pixel(&job.state, &vertices);
             let _ = sender.send(Shaded {
+                exact,
                 state: job.state,
                 vertices,
                 triangles,
@@ -545,6 +549,8 @@ impl Pica {
         let (sx0, sy0) = (sx0.clamp(0, st.tw), sy0.clamp(0, st.th));
         let (sx1, sy1) = (sx1.clamp(sx0, st.tw), sy1.clamp(sy0, st.th));
         let func = st.blend_func;
+        // At the console's own size the filter already returns each texel unchanged.
+        let enlarged = self.backend.as_ref().is_some_and(|b| b.scale() > 1);
         let draw = Draw {
             program: &program,
             uniforms: &shaded.uniforms,
@@ -565,7 +571,18 @@ impl Pica {
                             Source::Color(addr) => TextureSource::Color(addr),
                             Source::Depth(addr) => TextureSource::Depth(addr),
                         };
-                        (source, *s)
+                        // Drawn texel for pixel, the console's bilinear filter changes
+                        // nothing; on a larger surface it would smear every texel over its
+                        // neighbours (a one-pixel stroke of text turns grey). Without the
+                        // filter each texel fills the fragments of its console pixel.
+                        let mut sampler = *s;
+                        if enlarged
+                            && shaded.exact[u]
+                            && matches!(source, TextureSource::Decoded(_))
+                        {
+                            sampler.linear = false;
+                        }
+                        (source, sampler)
                     })
             }),
             // Window y counts from the bottom of the target and memory row 0 is its top, the
@@ -784,6 +801,87 @@ fn backend_vertices(st: &DrawState, tris: &[[Vertex; 3]]) -> (Vec<f32>, u64) {
         }
     }
     (vertices, count)
+}
+
+/// Which texture units a draw shows texel for pixel: no perspective, one texel to one pixel
+/// along the screen's axes, and pixel centres on texel centres. That is how games draw
+/// pixel-exact images (text they wrote into a texture, small symbols), and on the console a
+/// bilinear filter then returns each texel unchanged.
+fn texel_for_pixel(st: &DrawState, vertices: &[f32]) -> [bool; 3] {
+    /// How far a scale may be from one, and a centre from a centre (in texels).
+    const SLACK: f32 = 0.02;
+    /// Triangles looked at: such draws are a handful of quads.
+    const LOOKED_AT: usize = 64;
+    let mut exact = [false; 3];
+    let Some(w) = vertices.get(3).copied() else {
+        return exact;
+    };
+    if vertices
+        .as_chunks::<VERTEX_FLOATS>()
+        .0
+        .iter()
+        .any(|v| (v[3] - w).abs() > w.abs() * 1e-6)
+    {
+        return exact;
+    }
+    for (unit, flag) in exact.iter_mut().enumerate() {
+        let Some((texture, sampler)) = st.units[unit].as_ref().filter(|_| st.uses_tex[unit]) else {
+            continue;
+        };
+        // Where the unit's coordinates are in a vertex (after the position and the colour).
+        let at = match unit {
+            0 if st.tex0_projected => continue,
+            0 => 8,
+            1 => 11,
+            _ if st.tex2_uses_tc1 => 11,
+            _ => 13,
+        };
+        if !sampler.linear {
+            continue;
+        }
+        let size = [texture.width as f32, texture.height as f32];
+        let half = [st.tw as f32 / 2.0, st.th as f32 / 2.0];
+        *flag = vertices
+            .as_chunks::<{ 3 * VERTEX_FLOATS }>()
+            .0
+            .iter()
+            .take(LOOKED_AT)
+            .all(|tri| {
+                // Pixel position and texel position of the three corners.
+                let corner = |i: usize| {
+                    let v = &tri[i * VERTEX_FLOATS..];
+                    (
+                        [v[0] / v[3] * half[0], v[1] / v[3] * half[1]],
+                        [v[at] * size[0], v[at + 1] * size[1]],
+                    )
+                };
+                let (p0, t0) = corner(0);
+                let (p1, t1) = corner(1);
+                let (p2, t2) = corner(2);
+                let (ax, ay, bx, by) = (p1[0] - p0[0], p1[1] - p0[1], p2[0] - p0[0], p2[1] - p0[1]);
+                let det = ax * by - ay * bx;
+                if det.abs() < 1e-6 {
+                    return false;
+                }
+                (0..2).all(|axis| {
+                    // Texels moved per pixel along each screen axis: one along one of them
+                    // (either way) and none along the other.
+                    let (da, db) = (t1[axis] - t0[axis], t2[axis] - t0[axis]);
+                    let per_x = (da * by - db * ay) / det;
+                    let per_y = (db * ax - da * bx) / det;
+                    let (major, minor) =
+                        (per_x.abs().max(per_y.abs()), per_x.abs().min(per_y.abs()));
+                    // The texel coordinate at the centre of the pixel nearest the corner.
+                    let centre = [p0[0].floor() + 0.5, p0[1].floor() + 0.5];
+                    let texel =
+                        t0[axis] + per_x * (centre[0] - p0[0]) + per_y * (centre[1] - p0[1]);
+                    (major - 1.0).abs() <= SLACK
+                        && minor <= SLACK
+                        && (texel.rem_euclid(1.0) - 0.5).abs() <= SLACK
+                })
+            });
+    }
+    exact
 }
 
 /// Appends one triangle to `out` unless it is degenerate, behind the eye or culled. Returns
@@ -1215,6 +1313,66 @@ mod tests {
             lit.contains("lut_read") && lit.contains("vec4 s8 = clamp(pri"),
             "{lit}"
         );
+    }
+
+    /// A quad over `pixels` (x0, y0, x1, y1 of a 64x64 target) showing `texels` (the same
+    /// corners in an 8x8 texture), as two triangles of backend vertices with `w`.
+    fn textured_quad(pixels: [f32; 4], texels: [f32; 4], w: [f32; 4]) -> Vec<f32> {
+        let corner = |i: usize| {
+            let (px, py) = (pixels[(i % 2) * 2], pixels[(i / 2) * 2 + 1]);
+            let (tx, ty) = (texels[(i % 2) * 2], texels[(i / 2) * 2 + 1]);
+            let mut v = vec![0.0; VERTEX_FLOATS];
+            v[0] = (px / 32.0 - 1.0) * w[i];
+            v[1] = (py / 32.0 - 1.0) * w[i];
+            v[3] = w[i];
+            v[8] = tx / 8.0;
+            v[9] = ty / 8.0;
+            v
+        };
+        [0, 1, 2, 2, 1, 3].into_iter().flat_map(corner).collect()
+    }
+
+    #[test]
+    fn only_a_flat_draw_with_one_texel_to_a_pixel_on_texel_centres_is_texel_for_pixel() {
+        use crate::texture::{TextureFormat, Wrap};
+        let mut pica = Pica::new();
+        // One stage that replaces with texture 0.
+        pica.regs[0xC0] = 3 | (3 << 16);
+        let texture = Arc::new(Texture::new(TextureFormat::Rgba8, 8, 8, vec![0; 8 * 8 * 4]));
+        let unit = |linear| {
+            let sampler = Sampler {
+                wrap_s: Wrap::ClampToEdge,
+                wrap_t: Wrap::ClampToEdge,
+                linear,
+                border: [0; 4],
+            };
+            [Some((texture.clone(), sampler)), None, None]
+        };
+        let smooth = pica.draw_state(unit(true), 64, 64);
+        let flat = [1.0; 4];
+        let whole = [0.0, 0.0, 8.0, 8.0];
+        // Eight texels over eight pixels, from a pixel corner.
+        let exact = textured_quad([10.0, 20.0, 18.0, 28.0], whole, flat);
+        assert_eq!(texel_for_pixel(&smooth, &exact), [true, false, false]);
+        // The same, mirrored: still one texel to a pixel.
+        let mirrored = textured_quad([10.0, 20.0, 18.0, 28.0], [8.0, 8.0, 0.0, 0.0], flat);
+        assert_eq!(texel_for_pixel(&smooth, &mirrored), [true, false, false]);
+        // Nothing to do when the game asked for no filter.
+        let sharp = pica.draw_state(unit(false), 64, 64);
+        assert_eq!(texel_for_pixel(&sharp, &exact), [false; 3]);
+        // Shrunk (eight texels over six pixels), enlarged, and half a pixel off.
+        for pixels in [
+            [10.0, 20.0, 16.0, 28.0],
+            [10.0, 20.0, 26.0, 36.0],
+            [10.5, 20.0, 18.5, 28.0],
+        ] {
+            let quad = textured_quad(pixels, whole, flat);
+            assert_eq!(texel_for_pixel(&smooth, &quad), [false; 3], "{pixels:?}");
+        }
+        // With perspective the texture is not laid out evenly on the screen.
+        let deep = textured_quad([10.0, 20.0, 18.0, 28.0], whole, [1.0, 1.0, 2.0, 2.0]);
+        assert_eq!(texel_for_pixel(&smooth, &deep), [false; 3]);
+        assert_eq!(texel_for_pixel(&smooth, &[]), [false; 3]);
     }
 
     #[test]

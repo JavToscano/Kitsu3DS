@@ -19,6 +19,27 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (nombres tenues en combate con OpenGL a 2x o más)
+
+- **Síntoma.** Con `--gl 2` los nombres de los Pokémon en el marcador de combate se veían
+  grises, finos y borrosos; a 1x y por software se veían bien.
+- **Causa.** El juego escribe cada nombre con la CPU en una textura (trazos de un téxel) y la
+  dibuja téxel por píxel con filtro bilineal. En la consola ese filtro devuelve cada téxel tal
+  cual; en una superficie al doble, reparte cada trazo de un píxel en dos píxeles al 75 % con
+  flecos al 25 %, y sobre el fondo oscuro del marcador queda gris.
+- **Arreglo.** `kitsune-gpu` reconoce las unidades de textura que un dibujo plano muestra
+  téxel por píxel con los centros alineados (`texel_for_pixel` en `pica/hw.rs`) y, cuando la
+  superficie es mayor que la de la consola, las pasa al renderizador sin filtro: cada téxel
+  llena los píxeles de su píxel de consola, que es lo que la consola muestra. No toca el 3D ni
+  las texturas que la consola encoge o amplía.
+- **Efecto secundario, buscado.** Los menús 2D dibujados téxel por píxel (la pantalla inferior
+  del combate, la bolsa) salen ahora a 2x con el píxel nítido en vez de suavizados.
+- **Comprobado (local, Mac):** a 1x la imagen es idéntica a la de antes en diez escenas
+  guardadas (ambas pantallas); a 2x y 3x los nombres del combate salen blancos y enteros.
+  Sin probar en el emulador de Android ni en un dispositivo; la app usa el mismo código, hay
+  que reconstruirla para tenerlo.
+- **Tests:** uno nuevo en `kitsune-gpu` (qué dibujos cuentan como téxel por píxel).
+
 ## Actualización 2026-12-05 (app de Android: generar ports y biblioteca)
 
 - **Qué hay.** Una app de Android (`android/`, Kotlin + Compose, paquete `org.kitsu3ds.app`)

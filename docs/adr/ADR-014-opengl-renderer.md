@@ -60,6 +60,12 @@ Two workspace rules get in the way of a hardware renderer:
     `Renderer::headless_with(scale, true)`) makes a desktop context use the shader path, to
     test it without a device.
 
+- A texture unit that a draw without perspective shows texel for pixel, pixel centres on
+  texel centres, is sampled without filtering when the surface is larger than the console's:
+  the console's bilinear filter returns such texels unchanged, and on a larger surface it
+  would smear each one over its neighbours (text one pixel thick turns grey). `kitsune-gpu`
+  decides it from the draw's vertices; the backend only sees a sampler that does not filter.
+
 ## Alternatives
 - Renderer inside `kitsune-gpu` behind a feature: would relax `unsafe_code` for the whole GPU
   crate, including the command interpreter that parses guest data.
