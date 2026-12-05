@@ -2,7 +2,11 @@
 //! a time on its own thread, plays its sound and feeds the HID service from the host keyboard and
 //! mouse.
 //!
-//! Usage: `play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state] [--save <file>]`
+//! Usage: `play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state] [--save <file>]
+//! [--sharp]`
+//!
+//! The window shows the screens at twice their size, smoothed (bilinear). `--sharp` repeats each
+//! pixel instead.
 //!
 //! `--save` names the file the game's own save data is kept in (default `tests/local/kitsu.sav`;
 //! game data, so it must stay out of the repository): saving in the game writes it, and the next
@@ -65,7 +69,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         println!(
-            "usage: play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state] [--save <file>]"
+            "usage: play <dump.3ds> [--shared-font <file>] [--state <file>] [--load-state] [--save <file>] [--sharp]"
         );
         return;
     }
@@ -94,12 +98,16 @@ fn main() {
         }
     };
 
+    // Smoothed, the window is given an image already doubled; sharp, the window doubles it itself
+    // by repeating pixels. `zoom` is how many window-buffer pixels one screen pixel takes.
+    let sharp = std::env::args().any(|a| a == "--sharp");
+    let zoom = if sharp { 1 } else { 2 };
     let mut window = Window::new(
         "Kitsu3DS (dev)",
-        WIDTH,
-        HEIGHT,
+        WIDTH * zoom,
+        HEIGHT * zoom,
         WindowOptions {
-            scale: Scale::X2,
+            scale: if sharp { Scale::X2 } else { Scale::X1 },
             resize: false,
             ..WindowOptions::default()
         },
@@ -107,6 +115,7 @@ fn main() {
     .expect("cannot open a window");
     window.set_target_fps(60);
     let mut buffer = vec![0u32; WIDTH * HEIGHT];
+    let mut shown = vec![0u32; WIDTH * HEIGHT * zoom * zoom];
 
     while window.is_open() && !window.is_key_down(Key::Escape) && !stopped.load(Ordering::Relaxed) {
         // Host keyboard -> 3DS pad (held state, so holding A/B fast-forwards dialogue).
@@ -130,7 +139,7 @@ fn main() {
         let touch = window
             .get_mouse_pos(MouseMode::Discard)
             .and_then(|(mx, my)| {
-                let (mx, my) = (mx as i32, my as i32);
+                let (mx, my) = (mx as i32 / zoom as i32, my as i32 / zoom as i32);
                 let bottom_top = 240;
                 if window.get_mouse_down(MouseButton::Left)
                     && (bottom_top..HEIGHT as i32).contains(&my)
@@ -157,7 +166,13 @@ fn main() {
                 blit(&mut buffer, bottom, BOTTOM_X, 240);
             }
         }
-        if window.update_with_buffer(&buffer, WIDTH, HEIGHT).is_err() {
+        let presented = if sharp {
+            window.update_with_buffer(&buffer, WIDTH, HEIGHT)
+        } else {
+            smooth(&buffer, &mut shown);
+            window.update_with_buffer(&shown, WIDTH * 2, HEIGHT * 2)
+        };
+        if presented.is_err() {
             break;
         }
     }
@@ -463,6 +478,23 @@ fn dump_state(
         ));
     }
     let _ = std::fs::write("/tmp/kitsu-state.txt", text);
+}
+
+/// Doubles the window buffer into `shown`, each screen on its own so that neither the other
+/// screen nor the black bars beside the bottom one bleed into its edges.
+fn smooth(buffer: &[u32], shown: &mut [u32]) {
+    for (ox, oy, width) in [(0, 0, WIDTH), (BOTTOM_X, 240, 320)] {
+        let mut screen = Vec::with_capacity(width * 240);
+        for y in 0..240 {
+            let row = (oy + y) * WIDTH + ox;
+            screen.extend_from_slice(&buffer[row..row + width]);
+        }
+        let big = kitsune_gpu::screen::upscale_2x_smooth(&screen, width, 240);
+        for (y, line) in big.chunks_exact(width * 2).enumerate() {
+            let row = (oy * 2 + y) * WIDTH * 2 + ox * 2;
+            shown[row..row + width * 2].copy_from_slice(line);
+        }
+    }
 }
 
 /// Copies an RGBA image into the top-left `(ox, oy)` of the window buffer.

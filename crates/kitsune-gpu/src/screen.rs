@@ -58,6 +58,44 @@ pub fn decode_framebuffer(
     })
 }
 
+/// Doubles a `width`x`height` block of 0x00RRGGBB pixels with bilinear filtering, for a frontend
+/// that shows the screens enlarged without the blocky look of repeated pixels. Each output pixel
+/// is three quarters its own source pixel and one quarter the nearest neighbour on each axis;
+/// the edges repeat, so nothing from outside the block bleeds in.
+pub fn upscale_2x_smooth(src: &[u32], width: usize, height: usize) -> Vec<u32> {
+    let mut out = vec![0u32; width * height * 4];
+    if width == 0 || height == 0 || src.len() < width * height {
+        return out;
+    }
+    // Two channels at a time (red and blue in one word, green in the other) keep the weights
+    // exact: 9/16, 3/16, 3/16 and 1/16 of the four source pixels.
+    let split = |p: u32| (p & 0x00FF_00FF, p & 0x0000_FF00);
+    for oy in 0..height * 2 {
+        let y = oy / 2;
+        let ny = if oy % 2 == 0 {
+            y.saturating_sub(1)
+        } else {
+            (y + 1).min(height - 1)
+        };
+        for ox in 0..width * 2 {
+            let x = ox / 2;
+            let nx = if ox % 2 == 0 {
+                x.saturating_sub(1)
+            } else {
+                (x + 1).min(width - 1)
+            };
+            let (a_rb, a_g) = split(src[y * width + x]);
+            let (b_rb, b_g) = split(src[y * width + nx]);
+            let (c_rb, c_g) = split(src[ny * width + x]);
+            let (d_rb, d_g) = split(src[ny * width + nx]);
+            let rb = (9 * a_rb + 3 * b_rb + 3 * c_rb + d_rb + 0x0008_0008) >> 4;
+            let g = (9 * a_g + 3 * b_g + 3 * c_g + d_g + 0x0000_0800) >> 4;
+            out[oy * width * 2 + ox] = (rb & 0x00FF_00FF) | (g & 0x0000_FF00);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +118,18 @@ mod tests {
         assert_eq!(px(1, 239), [0, 255, 0]);
         assert_eq!(px(0, 0), [0, 0, 0]);
         assert_eq!((img.width, img.height), (400, 240));
+    }
+
+    #[test]
+    fn smooth_upscaling_blends_neighbours_and_keeps_flat_areas() {
+        // A flat block stays exactly the same colour.
+        let flat = upscale_2x_smooth(&[0x0012_3456; 4], 2, 2);
+        assert_eq!(flat, vec![0x0012_3456; 16]);
+        // Black next to white: the two pixels at the border become a quarter and three quarters.
+        let row = upscale_2x_smooth(&[0x0000_0000, 0x00FF_FFFF], 2, 1);
+        assert_eq!(
+            &row[..4],
+            &[0x0000_0000, 0x0040_4040, 0x00BF_BFBF, 0x00FF_FFFF]
+        );
     }
 }

@@ -44,6 +44,12 @@ No se ha probado nada en hardware real (AYN Thor): todo lo de dispositivo está 
 - **Personaje.** Ampliado, el protagonista en la Ruta 104 (gorro, cara, ropa, contorno) se parece
   a las capturas oficiales del juego; no se encontró otra diferencia. Sin comparar con consola.
 
+- **Ventana suavizada.** `play` muestra las pantallas al doble de tamaño con filtrado bilineal
+  (`kitsune_gpu::screen::upscale_2x_smooth`, cada pantalla por separado para que no se mezclen
+  sus bordes); `--sharp` vuelve a la ampliación por repetición de píxeles. La resolución interna
+  sigue siendo la nativa. Comprobado con una prueba unitaria; el aspecto en la ventana no se
+  revisó aquí.
+
 ## Actualización 2026-12-05 (partida guardada en disco, stencil, niebla por tabla)
 
 - **Partida guardada en disco.** `Fs::with_save_file` (y `register_all_with_save`) mantiene los
