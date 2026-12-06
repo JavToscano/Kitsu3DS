@@ -468,8 +468,13 @@ fn main() {
         println!("state hash {hash:016x} ({} bytes)", data.len());
         if let Some(t) = kernel.translation_stats() {
             eprintln!(
-                "translated {} instructions in {} blocks ({} of them by the interpreter), interpreted {}",
-                t.translated, t.blocks, t.helped, t.interpreted
+                "translated {} instructions in {} blocks ({} of them by the interpreter), interpreted {}; all blocks discarded {} times, {} ms translating",
+                t.translated,
+                t.blocks,
+                t.helped,
+                t.interpreted,
+                t.discarded,
+                t.translating / 1_000_000
             );
         }
         if let Some(file) = save_to {

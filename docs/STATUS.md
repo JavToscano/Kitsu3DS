@@ -20,6 +20,27 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (¿guardar el código traducido en el port? Medido: no hace falta)
+
+Se pensó guardar en el port el código nativo que el traductor genera durante la sesión, para
+no traducirlo en cada arranque. Antes de hacerlo se midió lo que cuesta traducir
+(`kitsune-jit`, contadores nuevos `Stats::translating` y `Stats::discarded`, que
+`examples/boot.rs` imprime con `--state-hash`). En el Mac de desarrollo:
+
+| Recorrido | Bloques | Veces que se descartó todo | Tiempo traduciendo |
+|---|---|---|---|
+| Arranque en frío hasta el título (1500 cuadros) | 22 590 | 10 | 14 ms |
+| Un minuto desde L7 / combate / Villa Raíz / elección de inicial | 6 400 a 9 300 | 0 | 5 a 8 ms |
+
+Son milésimas de segundo repartidas en toda la sesión: guardarlo no ahorraría nada que se
+note y añadiría el riesgo de reutilizar código que ya no corresponde. No se implementa
+(ADR-016). En el Thor está **Pendiente** de medir; aunque fuera varias veces más lento
+seguiría por debajo de una décima de segundo.
+
+También se miró, solo en el Mac, lo otro que ocurre la primera vez que aparece algo: enlazar
+los programas de la tarjeta gráfica. De 10 a 16 programas por escena, 1 a 6 ms cada uno
+(13 a 60 ms en total). En el Thor, con otro controlador, **Pendiente**.
+
 ## Actualización 2026-12-05 (calor: los búferes de vértices van a la tarjeta tal cual)
 
 En los dibujos que sombrea la tarjeta, el hilo de emulación ya no convierte cada vértice a

@@ -58,7 +58,7 @@ Two workspace rules get in the way:
   environment turns it off, to compare) and behind `--jit` in the development tool.
 - This replaces ADR-005's toolchain as the way to native code. Keeping translated code in the
   port, so that it is not translated again on every start, is left for when translation time
-  is shown to matter.
+  is shown to matter. Measured since (see Validation): it does not, so nothing is kept.
 
 ## Alternatives
 - ADR-005 (ship a compiler, translate to C ahead of time): better code in theory, at the cost
@@ -81,6 +81,11 @@ Two workspace rules get in the way:
   (data processing, loads and stores, branches, conditions, instructions left to the
   interpreter, faulting accesses, slices of every length) leave the same registers, flags,
   memory and counts as the interpreter.
+- Translation time, development Mac, local game dump (`Stats::translating`, printed by the
+  development tool with `--state-hash`): 14 ms for the 22 590 blocks of a cold start up to
+  the title (all blocks discarded 10 times as code is loaded), and 5 to 8 ms for the 6 400
+  to 9 300 blocks of a minute of play from each of four saved states (never discarded).
+  Not measured on a device.
 - Development Mac, local game dump: the state hashes and screens after 600 frames from two
   saved states, and after 400 frames from twelve more, are the interpreter's.
 - First version (data processing with immediate and plainly shifted operands, word, byte and

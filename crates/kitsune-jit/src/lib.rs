@@ -222,6 +222,10 @@ pub struct Stats {
     pub blocks: u64,
     /// Instructions inside blocks that were handed to the interpreter all the same.
     pub helped: u64,
+    /// Times every block was discarded (code changed somewhere, or the room ran out).
+    pub discarded: u64,
+    /// Nanoseconds spent translating.
+    pub translating: u64,
 }
 
 /// The translator and the code it has made.
@@ -318,6 +322,9 @@ impl Jit {
     /// Forgets every block: for when memory was replaced without its code epoch telling (a
     /// state was loaded).
     pub fn clear(&mut self) {
+        if !self.blocks.is_empty() {
+            self.stats.discarded += 1;
+        }
         self.arena.truncate(self.first);
         for pc in self.numbers.keys() {
             self.table[(pc >> 2) as usize & (TABLE - 1)] = NONE;
@@ -374,6 +381,7 @@ impl Jit {
             self.table[place] = number;
             return Some(number as usize);
         }
+        let started = std::time::Instant::now();
         let mut insts = Vec::new();
         while insts.len() < MAX_BLOCK {
             let at = pc.wrapping_add(4 * insts.len() as u32);
@@ -412,6 +420,7 @@ impl Jit {
         self.blocks.push(Block { pc, insts, code });
         self.numbers.insert(pc, number as u32);
         self.table[place] = number as u32;
+        self.stats.translating += started.elapsed().as_nanos() as u64;
         Some(number)
     }
 
