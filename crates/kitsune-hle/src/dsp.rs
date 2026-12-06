@@ -329,16 +329,25 @@ impl Dsp {
                 } else {
                     0.0
                 };
-                // Where the input goes: (mix, channel, gain), for the gains that are not zero.
-                // A channel takes the input's left or right as it is itself left or right.
-                let mut sends = [(0usize, 0usize, 0f32); MIXES * CHANNELS];
+                // Where the input goes: (mix, channel, gain before, gain now), for the gains
+                // that are not zero. A channel takes the input's left or right as it is itself
+                // left or right. A gain that changed is reached little by little over the
+                // frame: a game moves a sound's volume and side every frame (an engine, a kart
+                // going by), and a step every 160 samples is heard as a buzz. A sound that is
+                // only now starting has no gain before. (The slope is not checked against the
+                // console.)
+                let mut sends = [(0usize, 0usize, 0f32, 0f32); MIXES * CHANNELS];
                 let mut sent = 0;
+                let earlier = voice.gains;
                 for at in 0..MIXES * CHANNELS {
                     let gain = config.f32(CFG_GAIN + 4 * at as u32);
-                    if gain != 0.0 && gain.is_finite() {
-                        sends[sent] = (at / CHANNELS, at % CHANNELS, gain);
+                    let gain = if gain.is_finite() { gain } else { 0.0 };
+                    let before = earlier.map_or(gain, |g| g[at]);
+                    if gain != 0.0 || before != 0.0 {
+                        sends[sent] = (at / CHANNELS, at % CHANNELS, before, gain);
                         sent += 1;
                     }
+                    voice.gains.get_or_insert([0.0; MIXES * CHANNELS])[at] = gain;
                 }
                 let filters = config.filters();
                 let mut played = [[0f32; 2]; SAMPLES_PER_FRAME as usize];
@@ -373,9 +382,15 @@ impl Dsp {
                     }
                     *out = voice.filtered(&filters);
                 }
-                for &(mix, channel, gain) in &sends[..sent] {
-                    for (to, sample) in mixes[mix][channel].iter_mut().zip(&played) {
-                        *to += sample[channel % 2] * gain;
+                for &(mix, channel, before, gain) in &sends[..sent] {
+                    let to = mixes[mix][channel].iter_mut().zip(&played);
+                    if before == gain {
+                        to.for_each(|(to, sample)| *to += sample[channel % 2] * gain);
+                    } else {
+                        let step = (gain - before) / SAMPLES_PER_FRAME as f32;
+                        for (n, (to, sample)) in to.enumerate() {
+                            *to += sample[channel % 2] * (before + step * (n + 1) as f32);
+                        }
                     }
                 }
             }
@@ -650,6 +665,8 @@ impl SourceConfig<'_> {
 /// snapshot was taken stays silent until its next buffer starts.
 #[derive(Clone, Debug, Default)]
 struct Voice {
+    /// The gains of the frame before, while the sound plays (see where they are used).
+    gains: Option<[f32; MIXES * CHANNELS]>,
     /// Buffers queued but not started, by id (where their data is).
     pending: HashMap<u16, BufferInfo>,
     decoder: Option<Decoder>,
@@ -708,6 +725,7 @@ impl Voice {
     }
 
     fn stop(&mut self) {
+        self.gains = None;
         self.decoder = None;
         self.filtered = Default::default();
         self.pending.clear();
@@ -1104,6 +1122,25 @@ mod tests {
         let mix = bed.mem.read_bytes(REGION0 + FINAL_MIX_OFFSET, 640).unwrap();
         let at = |i: usize| i16::from_le_bytes([mix[2 * i], mix[2 * i + 1]]);
         (at(100), at(160 + 100))
+    }
+
+    #[test]
+    fn a_gain_that_changes_is_reached_over_the_frame() {
+        let (mut dsp, mut bed) = (Dsp::new(), TestBed::new());
+        let cfg = steady(&mut dsp, &mut bed, &[(0, 1.0), (1, 1.0)]);
+        bed.poll(&mut dsp, 1);
+        bed.poll(&mut dsp, 2);
+        // A sound that starts is at its gain from its first sample.
+        assert_eq!(mixed(&bed), (1000, 1000));
+        // The left goes down to a half: sample 100 of the frame is 101/160 of the way there.
+        bed.mem
+            .write_bytes(cfg + CFG_GAIN, &0.5f32.to_le_bytes())
+            .unwrap();
+        bed.poll(&mut dsp, 3);
+        assert_eq!(mixed(&bed), (684, 1000));
+        // And from the next frame on it is there.
+        bed.poll(&mut dsp, 4);
+        assert_eq!(mixed(&bed), (500, 1000));
     }
 
     #[test]

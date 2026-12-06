@@ -34,35 +34,51 @@ pub fn push_frame(sink: &SharedAudio, left: &[i16], right: &[i16]) {
 }
 
 /// Plays the DSP's output on a host device: resamples the queued 32728 Hz stereo to the device
-/// rate and follows the pace at which the emulation produces it.
+/// rate and follows the pace at which the emulation produces it, without changing the pitch.
 ///
 /// The emulation delivers sound a video frame at a time while the device asks for it in its own
 /// blocks, so the amount queued swings by tens of milliseconds even when both run at exactly the
-/// same rate. Steering the playback speed by the instantaneous amount turns that swing into a
-/// constant wobble of the pitch. The speed therefore follows a slow average of the queue, and by
-/// at most 1 %; only when the queue is about to run dry or overflow (the emulation is not keeping
-/// the console's pace) does it follow the instantaneous amount, as far as it takes.
+/// same rate. Following that swing with the playback speed makes the pitch wobble, and even a
+/// slow follower of a hundredth is heard on a held note (an engine, a chord). So the speed is
+/// never touched. While the queue stays between a low mark and a full mark the sound goes out
+/// as it came. Past the marks the queue itself is made longer or shorter by a splice: a stretch
+/// of some milliseconds is played twice, or left out, joined where the two sides are most
+/// alike and faded across the join. That costs a moment of doubled or missing sound, once,
+/// where a speed change would bend every note for as long as it lasts.
 #[derive(Debug, Clone)]
 pub struct Playback {
-    /// Source frames per device frame at normal speed.
+    /// Source frames per device frame.
     step: f64,
     device_rate: f64,
     previous: [f32; 2],
     next: [f32; 2],
     phase: f64,
-    speed: f64,
     /// Slow average of the queue length, in samples.
     level: f64,
     starved: bool,
+    /// Splices made so far: stretches played twice, and stretches left out.
+    splices: (u64, u64),
 }
 
 impl Playback {
-    /// Queue length the speed steers towards, in samples (two per stereo frame): 100 ms.
+    /// Queue length the splices steer towards, in samples (two per stereo frame): 100 ms.
     pub const TARGET: usize = SAMPLE_RATE as usize / 5;
-    /// Above this many queued samples the oldest are skipped down to the target.
+    /// With fewer samples queued than this a stretch is played twice: the emulation is not
+    /// keeping the console's pace.
+    pub const LOW: usize = Self::TARGET * 2 / 5;
+    /// When the slow average of the queue is above this the excess is left out: the device is
+    /// a little slower than the console, or the emulation ran ahead to catch up.
+    pub const FULL: usize = Self::TARGET * 2;
+    /// Above this many queued samples the excess is left out at once.
     pub const HIGH: usize = SAMPLE_RATE as usize;
     /// Time constant of the queue average, in seconds.
     const AVERAGE: f64 = 1.0;
+    /// Frames of a stretch played twice: 20 ms.
+    const GRAIN: usize = SAMPLE_RATE as usize / 50;
+    /// Frames a join is faded across: about 5 ms.
+    const FADE: usize = 160;
+    /// Frames over which the best place for a join is looked for.
+    const SEARCH: usize = 256;
 
     /// A player for a device running at `device_rate` Hz. It starts silent until enough is queued.
     pub fn new(device_rate: u32) -> Self {
@@ -72,15 +88,15 @@ impl Playback {
             previous: [0.0; 2],
             next: [0.0; 2],
             phase: 0.0,
-            speed: 1.0,
             level: Self::TARGET as f64,
             starved: true,
+            splices: (0, 0),
         }
     }
 
-    /// Current playback speed relative to the DSP's rate.
-    pub fn speed(&self) -> f64 {
-        self.speed
+    /// How many stretches were played twice and how many were left out so far.
+    pub fn splices(&self) -> (u64, u64) {
+        self.splices
     }
 
     /// Whether it is silent, waiting for the queue to fill.
@@ -88,20 +104,71 @@ impl Playback {
         self.starved
     }
 
-    /// The speed to steer towards with `fill` samples queued, and how fast to get there (the
-    /// share of the difference to cover per block).
-    fn wanted(&self, fill: usize) -> (f64, f64) {
-        let target = Self::TARGET as f64;
-        let gentle = 1.0 + 0.02 * (self.level / target - 1.0).clamp(-0.5, 0.5);
-        let now = fill as f64 / target;
-        if now < 0.7 {
-            // Running dry: slow down (lower pitch) rather than break up. 0.99 at 0.7, 0.3 at 0.3.
-            (gentle.min((0.99 - (0.7 - now) * 1.725).max(0.3)), 0.3)
-        } else if now > 2.0 {
-            (gentle.max((1.01 + (now - 2.0) * 0.02).min(1.05)), 0.3)
-        } else {
-            (gentle, 0.05)
+    /// Where in `samples` (interleaved stereo), among the frames `from..to`, the `FADE` frames
+    /// that follow are most like the `like` ones (both sides taken together).
+    fn most_alike(samples: &[i16], like: &[i16], from: usize, to: usize) -> usize {
+        let mono = |s: &[i16], frame: usize| f32::from(s[2 * frame]) + f32::from(s[2 * frame + 1]);
+        let mut best = (from, f32::MIN);
+        for at in from..to {
+            let (mut dot, mut energy) = (0f32, 1f32);
+            // Every other frame is enough to tell, and halves the work.
+            for i in (0..Self::FADE).step_by(2) {
+                let (a, b) = (mono(like, i), mono(samples, at + i));
+                dot += a * b;
+                energy += b * b;
+            }
+            let score = dot / energy.sqrt();
+            if score > best.1 {
+                best = (at, score);
+            }
         }
+        best.0
+    }
+
+    /// Fades from `from` into the `FADE` frames of `into`, in place.
+    fn fade(from: &[i16], into: &mut [i16]) {
+        for i in 0..Self::FADE {
+            let t = (i + 1) as f32 / (Self::FADE + 1) as f32;
+            for side in 0..2 {
+                let (a, b) = (f32::from(from[2 * i + side]), f32::from(into[2 * i + side]));
+                into[2 * i + side] = (a + (b - a) * t).round() as i16;
+            }
+        }
+    }
+
+    /// Leaves out about `excess` samples from the front of the queue: what is about to play
+    /// fades into the place after them that is most like it.
+    fn leave_out(queue: &mut VecDeque<i16>, excess: usize) {
+        let frames = queue.len() / 2;
+        let cut = excess / 2;
+        if cut < Self::FADE || frames < cut + Self::SEARCH + Self::FADE {
+            return;
+        }
+        let samples = queue.make_contiguous();
+        let head = samples[..2 * Self::FADE].to_vec();
+        let at = Self::most_alike(samples, &head, cut, cut + Self::SEARCH);
+        Self::fade(&head, &mut samples[2 * at..2 * (at + Self::FADE)]);
+        queue.drain(..2 * at);
+    }
+
+    /// Plays the first stretch of the queue twice: its end fades into the place near its
+    /// beginning that is most like it. Returns whether there was enough queued to do so.
+    fn play_twice(queue: &mut VecDeque<i16>) -> bool {
+        if queue.len() < 2 * Self::GRAIN {
+            return false;
+        }
+        let samples = queue.make_contiguous();
+        let tail = samples[2 * (Self::GRAIN - Self::FADE)..2 * Self::GRAIN].to_vec();
+        let at = Self::most_alike(samples, &tail, 0, Self::SEARCH);
+        // The stretch up to its last `FADE` frames, as it is; then those frames fading into
+        // the ones at `at`; and on from there, which the queue still holds.
+        let mut again = samples[..2 * (Self::GRAIN - Self::FADE)].to_vec();
+        Self::fade(&tail, &mut samples[2 * at..2 * (at + Self::FADE)]);
+        queue.drain(..2 * at);
+        for sample in again.drain(..).rev() {
+            queue.push_front(sample);
+        }
+        true
     }
 
     /// Fills `out` (interleaved, `channels` samples per frame, values in -1..1) from `queue`.
@@ -109,13 +176,8 @@ impl Playback {
     pub fn render(&mut self, queue: &mut VecDeque<i16>, out: &mut [f32], channels: usize) {
         let channels = channels.max(1);
         let mut fill = queue.len();
-        if fill > Self::HIGH {
-            queue.drain(..(fill - Self::TARGET) & !1);
-            fill = queue.len();
-            self.level = fill as f64;
-        }
         if self.starved && fill >= Self::TARGET {
-            (self.starved, self.speed, self.level) = (false, 1.0, fill as f64);
+            (self.starved, self.level) = (false, fill as f64);
         }
         if self.starved {
             (self.previous, self.next) = ([0.0; 2], [0.0; 2]);
@@ -124,11 +186,16 @@ impl Playback {
         }
         let seconds = (out.len() / channels) as f64 / self.device_rate;
         self.level += (fill as f64 - self.level) * (seconds / Self::AVERAGE).min(1.0);
-        let (wanted, share) = self.wanted(fill);
-        self.speed += (wanted - self.speed) * share;
-        let step = self.step * self.speed;
+        if fill > Self::HIGH || self.level > Self::FULL as f64 {
+            Self::leave_out(queue, fill - Self::TARGET);
+            self.splices.1 += u64::from(queue.len() != fill);
+            fill = queue.len();
+            self.level = fill as f64;
+        } else if fill < Self::LOW && Self::play_twice(queue) {
+            self.splices.0 += 1;
+        }
         for frame in out.chunks_mut(channels) {
-            self.phase += step;
+            self.phase += self.step;
             while self.phase >= 1.0 {
                 self.phase -= 1.0;
                 self.previous = self.next;
@@ -363,51 +430,72 @@ mod tests {
     }
 
     /// Runs `seconds` of playback on a 48 kHz device asking for 512 frames at a time while the
-    /// emulation delivers a video frame's worth of sound every `1 / pace` frames. Returns the
-    /// speeds seen after the first five seconds and how many blocks came out silent after them.
-    fn play(pace: f64, seconds: f64) -> (Vec<f64>, usize) {
+    /// emulation delivers a video frame's worth of a 440 Hz tone every `1 / pace` frames.
+    /// Returns the player, how many blocks came out silent after the first five seconds, the
+    /// most the queue held after them, and the largest step between two samples played.
+    fn play(pace: f64, seconds: f64) -> (Playback, usize, usize, f32) {
         let frame = 4_481_136.0 / 268_111_856.0;
         let per_frame = (f64::from(SAMPLE_RATE) * frame).round() as usize;
         let mut queue = VecDeque::new();
         let mut playback = Playback::new(48_000);
-        let (mut now, mut next_frame) = (0.0, 0.0);
-        let (mut speeds, mut silent) = (Vec::new(), 0);
+        let (mut now, mut next_frame, mut made) = (0.0, 0.0, 0u64);
+        let (mut silent, mut most, mut step, mut last) = (0, 0, 0f32, 0f32);
         let mut out = [0f32; 1024];
         while now < seconds {
             now += 512.0 / 48_000.0;
             while next_frame <= now {
-                queue.extend(std::iter::repeat_n(1000i16, per_frame * 2));
+                for _ in 0..per_frame {
+                    let phase = made as f64 * 440.0 / f64::from(SAMPLE_RATE);
+                    let sample = ((phase * std::f64::consts::TAU).sin() * 8000.0) as i16;
+                    queue.extend([sample, sample]);
+                    made += 1;
+                }
                 next_frame += frame / pace;
             }
             playback.render(&mut queue, &mut out, 2);
             if now > 5.0 {
-                speeds.push(playback.speed());
                 silent += usize::from(playback.is_starved());
+                most = most.max(queue.len());
+                for &sample in out.iter().step_by(2) {
+                    step = step.max((sample - last).abs());
+                    last = sample;
+                }
+            } else {
+                last = out[1022];
             }
         }
-        (speeds, silent)
+        (playback, silent, most, step)
+    }
+
+    /// The largest step between two samples of the tone `play` makes, played untouched.
+    const TONE_STEP: f32 = 8000.0 / 32768.0 * 440.0 * std::f32::consts::TAU / 48_000.0;
+
+    #[test]
+    fn playback_leaves_the_sound_alone_when_the_emulation_keeps_pace() {
+        let (playback, silent, _, step) = play(1.0, 40.0);
+        assert_eq!((silent, playback.splices()), (0, (0, 0)));
+        assert!(step < TONE_STEP * 1.05, "step {step}");
     }
 
     #[test]
-    fn playback_holds_its_speed_steady_when_the_emulation_keeps_pace() {
-        let (speeds, silent) = play(1.0, 40.0);
-        assert_eq!(silent, 0);
-        let (low, high) = speeds
-            .iter()
-            .fold((f64::MAX, f64::MIN), |(l, h), &s| (l.min(s), h.max(s)));
-        // Within a tenth of a percent of the mean (under two cents of pitch), and near 1.
-        assert!(high - low < 0.002, "speed wandered from {low} to {high}");
-        assert!((low - 1.0).abs() < 0.005 && (high - 1.0).abs() < 0.005);
-    }
-
-    #[test]
-    fn playback_slows_down_instead_of_breaking_up_when_the_emulation_is_slow() {
+    fn playback_repeats_stretches_instead_of_breaking_up_when_the_emulation_is_slow() {
         for pace in [0.5, 0.8] {
-            let (speeds, silent) = play(pace, 30.0);
+            let (playback, silent, _, step) = play(pace, 30.0);
             assert_eq!(silent, 0, "pace {pace}");
-            let mean = speeds.iter().sum::<f64>() / speeds.len() as f64;
-            assert!((mean - pace).abs() < 0.02, "pace {pace}: mean speed {mean}");
+            assert!(playback.splices().0 > 0 && playback.splices().1 == 0);
+            // A join lands where the wave is alike, so the tone goes on without a click: no
+            // step much larger than the tone's own.
+            assert!(step < TONE_STEP * 3.0, "pace {pace}: step {step}");
         }
+    }
+
+    #[test]
+    fn playback_leaves_out_stretches_when_the_queue_grows() {
+        let (playback, silent, most, step) = play(1.03, 60.0);
+        assert_eq!(silent, 0);
+        assert!(playback.splices().1 > 0 && playback.splices().0 == 0);
+        assert!(most < Playback::HIGH, "the queue reached {most}");
+        assert!(step < TONE_STEP * 3.0, "step {step}");
     }
 
     #[test]
