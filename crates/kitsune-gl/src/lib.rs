@@ -428,14 +428,19 @@ pub(crate) fn keep_program(
     bytes.extend_from_slice(&binary.buffer);
     write_whole(file, &bytes);
     if let Some(source) = source_file(file).filter(|f| !f.exists()) {
-        let mut bytes = SOURCE_MAGIC.to_vec();
-        for (kind, text) in stages {
-            bytes.extend_from_slice(&kind.to_le_bytes());
-            bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(text.as_bytes());
-        }
-        write_whole(&source, &bytes);
+        write_whole(&source, &source_bytes(stages));
     }
+}
+
+/// What a source file of the shaders `stages` holds.
+fn source_bytes(stages: &[(u32, String)]) -> Vec<u8> {
+    let mut bytes = SOURCE_MAGIC.to_vec();
+    for (kind, text) in stages {
+        bytes.extend_from_slice(&kind.to_le_bytes());
+        bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+    }
+    bytes
 }
 
 /// What draws whose vertices are shaded here ([`Draw::host`]) are made with.
@@ -493,6 +498,8 @@ pub struct Renderer {
     dump: Option<std::path::PathBuf>,
     /// Where linked programs are kept from one run to the next ([`Renderer::keep_programs`]).
     kept_programs: Option<KeptPrograms>,
+    /// Where the source of every program asked for is written ([`Renderer::record_programs`]).
+    recorded_programs: Option<std::path::PathBuf>,
     /// Contexts that share this one's objects and nobody uses yet.
     spare_contexts: Vec<compiler::Enter>,
     /// Where programs are linked while drawing goes on ([`Renderer::link_in_background`]),
@@ -699,6 +706,7 @@ impl Renderer {
             outputs: None,
             dump: std::env::var_os("KITSUNE_GL_DUMP_SHADERS").map(Into::into),
             kept_programs: None,
+            recorded_programs: None,
             spare_contexts: Vec::new(),
             compiler: None,
             awaited: std::collections::HashSet::new(),
@@ -1195,6 +1203,15 @@ impl Renderer {
         true
     }
 
+    /// From now on the source of every program a draw asks for is written to a file in
+    /// `dir`, in the format of the sources [`Renderer::keep_programs`] keeps, whether or not
+    /// the driver gives linked programs back: to look at what a game asks for.
+    pub fn record_programs(&mut self, dir: &std::path::Path) {
+        self.recorded_programs = std::fs::create_dir_all(dir)
+            .is_ok()
+            .then(|| dir.to_path_buf());
+    }
+
     /// Links, on the other threads, every program whose source is kept and that this driver
     /// has not linked yet (after a new driver or a new version of this renderer, all of
     /// them), and waits for them; `progress` is told how many are done and how many there
@@ -1280,6 +1297,13 @@ impl Renderer {
 
     /// The file a program made of `stages` is kept in, if programs are kept.
     fn kept_file(&self, stages: &[(u32, String)]) -> Option<std::path::PathBuf> {
+        if let Some(dir) = &self.recorded_programs {
+            let bytes = source_bytes(stages);
+            let file = dir.join(format!("{}.src", name_of(&[&bytes])));
+            if !file.exists() {
+                write_whole(&file, &bytes);
+            }
+        }
         let kept = self.kept_programs.as_ref()?;
         let kinds: Vec<[u8; 4]> = stages.iter().map(|(kind, _)| kind.to_le_bytes()).collect();
         let mut parts: Vec<&[u8]> = Vec::with_capacity(2 * stages.len());

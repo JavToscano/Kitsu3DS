@@ -1,16 +1,14 @@
 //! Looks through a game's files for graphics command lists that set up materials, and says
 //! what it found: `material_scan <dump.3ds>`. A development aid.
 
-use kitsune_formats::garc::{Garc, is_garc};
 use kitsune_formats::ncch::Ncch;
 use kitsune_formats::ncsd::Ncsd;
-use kitsune_formats::{ReadAt, SeekSource, lz11};
+use kitsune_formats::{ReadAt, SeekSource};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct Found {
     blobs: usize,
-    packed: usize,
     bytes: usize,
     lists: usize,
     /// Distinct values of the combiner registers of a list (0xC0..=0xFD) with 0x104.
@@ -90,26 +88,6 @@ fn scan(b: &[u8], found: &mut Found) {
     }
 }
 
-fn look(b: &[u8], depth: usize, found: &mut Found) {
-    if is_garc(b)
-        && let Ok(garc) = Garc::parse(b)
-    {
-        for r in garc.files {
-            look(&b[r], depth + 1, found);
-        }
-        return;
-    }
-    if depth < 4
-        && lz11::announced_size(b).is_some_and(|n| n >= b.len() / 2 && n <= b.len() * 64)
-        && let Ok(plain) = lz11::decompress(b)
-    {
-        found.packed += 1;
-        look(&plain, depth + 1, found);
-        return;
-    }
-    scan(b, found);
-}
-
 fn main() {
     let path = std::env::args()
         .nth(1)
@@ -129,13 +107,12 @@ fn main() {
         let mut data = vec![0u8; f.size as usize];
         src.read_at(f.offset, &mut data)
             .expect("cannot read a file");
-        look(&data, 0, &mut found);
+        kitsune_formats::unpack::each_piece(&data, &mut |piece| scan(piece, &mut found));
     }
     println!(
-        "{} files, {} pieces ({} unpacked), {} MB looked through",
+        "{} files, {} pieces, {} MB looked through",
         romfs.files.len(),
         found.blobs,
-        found.packed,
         found.bytes >> 20
     );
     println!(

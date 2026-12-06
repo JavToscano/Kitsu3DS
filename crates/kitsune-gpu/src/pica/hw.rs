@@ -2148,7 +2148,10 @@ fn fragment_program(st: &DrawState) -> (String, Vec<[f32; 4]>) {
 /// The fragment program of a draw (see [`fragment_program`]): the key of its source, the
 /// values of its `u` array and, if `written`, the source. Two draws with the same key have
 /// the same source, so one already written need not be written again.
-fn fragment_code(st: &DrawState, written: bool) -> ((u64, u64), Vec<[f32; 4]>, Option<String>) {
+pub(super) fn fragment_code(
+    st: &DrawState,
+    written: bool,
+) -> ((u64, u64), Vec<[f32; 4]>, Option<String>) {
     let mut u: Vec<[f32; 4]> = Vec::with_capacity(16);
     let mut w = Glsl::new(written);
     // Slots, as the software combiner numbers them: 0 vertex colour, 1-3 textures, 4 zero,

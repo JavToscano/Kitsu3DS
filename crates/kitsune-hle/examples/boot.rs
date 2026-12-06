@@ -212,7 +212,12 @@ fn main() {
         .position(|a| a == "--gl")
         .map(|i| args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(1))
         .map(|scale: usize| {
-            let r = kitsune_gl::Renderer::headless(scale).expect("cannot start OpenGL");
+            let mut r = kitsune_gl::Renderer::headless(scale).expect("cannot start OpenGL");
+            // `KITSUNE_RECORD_PROGRAMS=<folder>`: the source of every graphics program asked
+            // for is written there (to compare with what `foresee` reads in the files).
+            if let Some(dir) = std::env::var_os("KITSUNE_RECORD_PROGRAMS") {
+                r.record_programs(std::path::Path::new(&dir));
+            }
             println!("OpenGL renderer at {scale}x: {}", r.description());
             Box::new(r) as Box<dyn kitsune_gpu::pica::hw::Backend>
         });

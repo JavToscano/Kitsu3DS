@@ -91,8 +91,32 @@ GARC y de compresión LZ11):
   programas, 35 sombreadores de vértices distintos y 88 de fragmentos, 60 de ellos sin luz.
   Cada fragmento va con uno o dos de vértices: no hay que multiplicar unos por otros.
 
-Queda por hacer y por medir: reproducir desde esas listas el mismo código que el juego pide
-(primero los que no dependen de las luces) y contar cuántos de los 131 salen. **Pendiente.**
+**Primera medida (etapa 1: programas de fragmentos, sin ejecutar el juego).**
+`kitsune-gpu` tiene un módulo nuevo (`pica::foresee`) que busca esas listas en una pieza de
+archivo, las pone en los registros y hace escribir el programa con el mismo código que usa
+al dibujar, así que el texto sale idéntico o no sale. La herramienta `foresee`
+(`kitsune-hle`) lo pasa por el cartucho entero y lo compara con lo que el juego pidió
+(`KITSUNE_RECORD_PROGRAMS` en `boot` lo deja escrito; `Renderer::record_programs`).
+
+- Cartucho de prueba: 28.682 materiales, 1.494 programas de fragmentos distintos, 7 s en el
+  Mac de desarrollo.
+- Muestra (los mismos 54 estados, 90 cuadros): 129 programas pedidos. **Sin luz**: salen
+  idénticos 22 de 29 de los modelos (vértices en la tarjeta) y 11 de 42 de los dibujos
+  pequeños. **Con luz**: 12 de 58 suponiendo una sola luz y la configuración más común; si
+  se compara dejando fuera el bloque de luces, coincidirían 25 de 38 en modelos y 12 de 20
+  en pequeños.
+- De paso: las entradas de un combinador que su función no lee ya no cuentan (dos etapas
+  que solo diferían en eso daban dos programas distintos). Mismas sumas de estado en L7 y
+  combate.
+- Lo que no sale: (1) la luz, porque el juego la configura al dibujar (7 combinaciones de
+  `0x1C2`-`0x1C4` y 21 con las tablas en la muestra) y no está en las listas; (2) dibujos que
+  no vienen de modelos con listas: interfaz (1.384 diseños `CLYT`), `CGFX` (3.305, guardan
+  cada etapa suelta) y efectos que arma el programa (contornos, posprocesado; en el código
+  ejecutable no hay listas de material).
+
+Queda: que el programa de fragmentos no dependa de la luz de la escena (o leerla de los
+materiales), emparejar cada malla con su sombreador de vértices, y compilar al generar el
+port. Nada de esto está aún en la app. **Pendiente.**
 
 **Ajustes del juego que no se aplicaban.** En un dispositivo de dos pantallas la app enviaba
 siempre una pantalla del juego a cada display e ignoraba el diseño elegido y los controles

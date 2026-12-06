@@ -21,6 +21,7 @@ pub mod png;
 pub mod reader;
 pub mod romfs;
 pub mod smdh;
+pub mod unpack;
 
 #[cfg(any(test, feature = "fixtures"))]
 pub mod testutil;

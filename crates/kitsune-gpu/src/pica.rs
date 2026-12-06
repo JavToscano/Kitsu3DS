@@ -19,6 +19,7 @@ use kitsune_memory::AddressSpace;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub mod foresee;
 pub mod hw;
 mod vertex_glsl;
 
@@ -2435,8 +2436,9 @@ impl Pica {
             };
         }
         let mut uses_tex = [false; 3];
-        for st in &stages {
-            for k in 0..6 {
+        for st in stages.iter().filter(|st| !st.identity) {
+            let (rgb_read, alpha_read) = st.inputs_read();
+            for k in (0..rgb_read).chain(3..3 + alpha_read) {
                 let sh = if k < 3 { 4 * k } else { 16 + 4 * (k - 3) };
                 let id = (st.source >> sh) & 0xF;
                 if (3..=5).contains(&id) {
@@ -3361,6 +3363,19 @@ fn inputs_of(func: u32) -> usize {
     }
 }
 
+impl Stage {
+    /// How many of the stage's inputs its colour function reads, and its alpha function: a
+    /// dot product over the four components gives the alpha too.
+    fn inputs_read(&self) -> (usize, usize) {
+        let alpha = if self.combiner & 0xF == 7 {
+            0
+        } else {
+            self.n_alpha
+        };
+        (self.n_rgb, alpha)
+    }
+}
+
 /// One texture combiner stage, as read from its registers.
 #[derive(Clone, Copy, Default)]
 struct Stage {
@@ -3779,13 +3794,19 @@ fn compile_stages(stages: &[Stage; 6], update: u32, lit: bool) -> Vec<CStage> {
             buffer_rgb: false,
             buffer_alpha: false,
         };
+        // An input its function does not read stays as it starts, whatever the registers
+        // say: two stages that differ only there are the same stage (and the same program).
+        let (rgb_read, alpha_read) = st.inputs_read();
         for k in 0..3 {
-            c.rgb_slot[k] = slot_of((st.source >> (4 * k)) & 0xF, i, lit);
-            let (sel, inv) = rgb_select((st.operand >> (4 * k)) & 0xF);
-            c.rgb_sel[k] = sel;
-            c.a_slot[k] = slot_of((st.source >> (16 + 4 * k)) & 0xF, i, lit);
-            let (asel, ainv) = alpha_select((st.operand >> (12 + 4 * k)) & 7);
-            c.a_sel[k] = asel;
+            let (mut inv, mut ainv) = (false, false);
+            if k < rgb_read {
+                c.rgb_slot[k] = slot_of((st.source >> (4 * k)) & 0xF, i, lit);
+                (c.rgb_sel[k], inv) = rgb_select((st.operand >> (4 * k)) & 0xF);
+            }
+            if k < alpha_read {
+                c.a_slot[k] = slot_of((st.source >> (16 + 4 * k)) & 0xF, i, lit);
+                (c.a_sel[k], ainv) = alpha_select((st.operand >> (12 + 4 * k)) & 7);
+            }
             for lane in 0..4 {
                 let inverted = if lane < 3 { inv } else { ainv };
                 c.sign[k][lane] = if inverted { -1.0 } else { 1.0 };
