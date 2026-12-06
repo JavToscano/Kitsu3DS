@@ -21,7 +21,8 @@ mod presenter;
 use glow::HasContext;
 use kitsune_gpu::lighting::Luts;
 use kitsune_gpu::pica::hw::{
-    Backend, Draw, FRAGMENT_DEPTH_DEFINE, ScreenSource, TextureSource, VERTEX_FLOATS, VERTEX_SHADER,
+    Backend, Draw, FRAGMENT_DEPTH_DEFINE, HostVertices, SAME_SIDE_DEFINE, SAME_SIDE_SHADER,
+    ScreenSource, TextureSource, VERTEX_FLOATS, VERTEX_SHADER,
 };
 use kitsune_gpu::screen::Image;
 use kitsune_gpu::texture::{Sampler, Texture, Wrap};
@@ -154,12 +155,17 @@ impl Profile {
     }
 
     /// The first lines of every shader: version, the depth define and default precisions.
-    fn header(self) -> String {
+    /// `stages` asks for the version that has geometry shaders.
+    fn header(self, stages: bool) -> String {
         let (version, precision) = match self {
             Self::Desktop | Self::DesktopPortable => ("#version 410 core", ""),
             // Depth values and table indices need all the bits of a 32-bit float.
             Self::Es3 => (
-                "#version 300 es",
+                if stages {
+                    "#version 320 es"
+                } else {
+                    "#version 300 es"
+                },
                 "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n",
             ),
         };
@@ -313,6 +319,34 @@ struct Linked {
     fog: Option<glow::UniformLocation>,
 }
 
+/// A linked program of a draw whose vertices are shaded here, and where its uniforms are.
+#[derive(Clone)]
+struct HostLinked {
+    linked: Linked,
+    constants: Option<glow::UniformLocation>,
+    place: Option<glow::UniformLocation>,
+    depth: Option<glow::UniformLocation>,
+}
+
+/// What draws whose vertices are shaded here ([`Draw::host`]) are made with.
+struct Host {
+    /// First lines of their shaders.
+    header: String,
+    /// The shader between vertex and fragment program that brings normal quaternions to one
+    /// side, compiled when first needed (`None` inside if it failed).
+    same_side: Option<Option<glow::Shader>>,
+    vertex_array: glow::VertexArray,
+    vertex_buffer: glow::Buffer,
+    index_buffer: glow::Buffer,
+    /// How many attributes of `vertex_array` are set up, and for how many in all.
+    attributes: (usize, usize),
+    /// Compiled vertex shaders by program and whether `same_side` follows them.
+    shaders: HashMap<(u64, bool), Option<glow::Shader>>,
+    /// Linked programs by vertex program, fragment program and whether `same_side` is
+    /// between them; `None` for one that failed.
+    programs: HashMap<(u64, u64, bool), Option<HostLinked>>,
+}
+
 /// The OpenGL renderer.
 pub struct Renderer {
     gl: glow::Context,
@@ -321,6 +355,8 @@ pub struct Renderer {
     profile: Profile,
     /// First lines of every shader.
     header: String,
+    /// What draws whose vertices are shaded here need, if the context can do it.
+    host: Option<Host>,
     scale: usize,
     convert: Option<Convert>,
     present: Option<Present>,
@@ -497,7 +533,8 @@ impl Renderer {
             gl,
             make_current,
             profile,
-            header: profile.header(),
+            header: profile.header(false),
+            host: None,
             scale: scale.clamp(1, 8),
             convert: None,
             present: None,
@@ -600,6 +637,7 @@ impl Renderer {
             }
         }
         self.vertex_shader = self.compile(glow::VERTEX_SHADER, VERTEX_SHADER, "draw.vert");
+        self.host = self.setup_host();
         self.convert = self.setup_convert();
         self.present = self.setup_present();
         if self.present.is_none() {
@@ -797,15 +835,26 @@ impl Renderer {
 
     /// Compiles a shader, reporting a failure on standard error.
     fn compile(&self, kind: u32, source: &str, name: &str) -> Option<glow::Shader> {
+        self.compile_under(&self.header, kind, source, name)
+    }
+
+    /// Compiles `source` after the first lines `header`.
+    fn compile_under(
+        &self,
+        header: &str,
+        kind: u32,
+        source: &str,
+        name: &str,
+    ) -> Option<glow::Shader> {
         if let Some(dir) = &self.dump {
-            let _ = std::fs::write(dir.join(name), format!("{}{source}", self.header));
+            let _ = std::fs::write(dir.join(name), format!("{header}{source}"));
         }
         let gl = &self.gl;
         // SAFETY: the context is current; the shader object is created here and deleted on
         // failure, so no dangling name escapes.
         unsafe {
             let shader = gl.create_shader(kind).ok()?;
-            gl.shader_source(shader, &format!("{}{source}", self.header));
+            gl.shader_source(shader, &format!("{header}{source}"));
             gl.compile_shader(shader);
             if gl.get_shader_compile_status(shader) {
                 return Some(shader);
@@ -846,6 +895,11 @@ impl Renderer {
     /// Compiles and links the fragment program `source` of a draw.
     fn link(&self, id: u64, source: &str) -> Option<Linked> {
         let program = self.link_with(self.vertex_shader?, source, &format!("{id:016x}.frag"))?;
+        self.linked(program)
+    }
+
+    /// Where the uniforms of a draw's linked program are, with its texture units set.
+    fn linked(&self, program: glow::Program) -> Option<Linked> {
         let gl = &self.gl;
         // SAFETY: the context is current and the program was linked just above.
         unsafe {
@@ -858,6 +912,122 @@ impl Renderer {
                 program,
                 values: gl.get_uniform_location(program, "u"),
                 fog: gl.get_uniform_location(program, "fog_lut"),
+            })
+        }
+    }
+
+    /// What draws whose vertices are shaded here need, if this context has geometry shaders
+    /// (OpenGL ES from 3.2).
+    fn setup_host(&self) -> Option<Host> {
+        let gl = &self.gl;
+        let version = gl.version();
+        if self.profile == Profile::Es3 && (version.major, version.minor) < (3, 2) {
+            return None;
+        }
+        // SAFETY: the context is current; the calls create objects of it and tie the index
+        // buffer to the vertex array, then restore the binding every other draw relies on.
+        unsafe {
+            let host = Host {
+                header: self.profile.header(true),
+                same_side: None,
+                vertex_array: gl.create_vertex_array().ok()?,
+                vertex_buffer: gl.create_buffer().ok()?,
+                index_buffer: gl.create_buffer().ok()?,
+                attributes: (0, 0),
+                shaders: HashMap::new(),
+                programs: HashMap::new(),
+            };
+            gl.bind_vertex_array(Some(host.vertex_array));
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(host.index_buffer));
+            gl.bind_vertex_array(self.vertex_array);
+            Some(host)
+        }
+    }
+
+    /// The program of a draw whose vertices are shaded here: its vertex program, the shader
+    /// that brings quaternions to one side if asked for, and its fragment program.
+    fn host_program(&mut self, d: &Draw<'_>, h: &HostVertices<'_>) -> Option<HostLinked> {
+        let key = (h.program.id, d.program.id, h.same_side);
+        if let Some(known) = self.host.as_ref()?.programs.get(&key) {
+            return known.clone();
+        }
+        let linked = self.link_host(d, h);
+        self.host.as_mut()?.programs.insert(key, linked.clone());
+        linked
+    }
+
+    fn link_host(&mut self, d: &Draw<'_>, h: &HostVertices<'_>) -> Option<HostLinked> {
+        let header = self.host.as_ref()?.header.clone();
+        let between = if h.same_side {
+            let known = self.host.as_ref()?.same_side;
+            let shader = known.unwrap_or_else(|| {
+                self.compile_under(
+                    &header,
+                    glow::GEOMETRY_SHADER,
+                    SAME_SIDE_SHADER,
+                    "side.geom",
+                )
+            });
+            self.host.as_mut()?.same_side = Some(shader);
+            Some(shader?)
+        } else {
+            None
+        };
+        let key = (h.program.id, h.same_side);
+        let vertex = match self.host.as_ref()?.shaders.get(&key) {
+            Some(known) => *known,
+            None => {
+                let define = if h.same_side {
+                    format!("#define {SAME_SIDE_DEFINE}\n")
+                } else {
+                    String::new()
+                };
+                let shader = self.compile_under(
+                    &format!("{header}{define}"),
+                    glow::VERTEX_SHADER,
+                    &h.program.source,
+                    &format!("{:016x}-{}.vert", h.program.id, u8::from(h.same_side)),
+                );
+                self.host.as_mut()?.shaders.insert(key, shader);
+                shader
+            }
+        }?;
+        let fragment = self.compile_under(
+            &header,
+            glow::FRAGMENT_SHADER,
+            &d.program.fragment,
+            &format!("{:016x}.frag", d.program.id),
+        )?;
+        let gl = &self.gl;
+        // SAFETY: the context is current; the shaders are live objects of it, and the program
+        // is deleted again if it does not link.
+        let program = unsafe {
+            let program = gl.create_program().ok()?;
+            gl.attach_shader(program, vertex);
+            if let Some(between) = between {
+                gl.attach_shader(program, between);
+            }
+            gl.attach_shader(program, fragment);
+            gl.link_program(program);
+            gl.delete_shader(fragment);
+            if !gl.get_program_link_status(program) {
+                eprintln!(
+                    "kitsune-gl: program does not link: {}",
+                    gl.get_program_info_log(program)
+                );
+                gl.delete_program(program);
+                return None;
+            }
+            program
+        };
+        let linked = self.linked(program)?;
+        // SAFETY: the context is current and the program was linked just above.
+        unsafe {
+            Some(HostLinked {
+                linked,
+                constants: gl.get_uniform_location(program, "c"),
+                place: gl.get_uniform_location(program, "place"),
+                depth: gl.get_uniform_location(program, "depth"),
             })
         }
     }
@@ -1282,13 +1452,21 @@ impl Renderer {
     }
 }
 
-/// The bytes of a slice of floats, for handing vertex and table data to OpenGL.
-fn bytes_of(floats: &[f32]) -> &[u8] {
-    // SAFETY: `f32` has no padding and every bit pattern is a valid `u8`; the pointer and the
-    // length (four bytes per float) describe exactly the memory of `floats`, which stays
-    // borrowed for the lifetime of the result, and `u8` has no alignment requirement.
+/// A number whose bytes OpenGL takes as they are: no padding, every bit pattern valid.
+trait Plain: Copy {}
+impl Plain for f32 {}
+impl Plain for u32 {}
+
+/// The bytes of a slice of numbers, for handing vertex, index and table data to OpenGL.
+fn bytes_of<T: Plain>(numbers: &[T]) -> &[u8] {
+    // SAFETY: a `Plain` type has no padding and every bit pattern is a valid `u8`; the pointer
+    // and the length describe exactly the memory of `numbers`, which stays borrowed for the
+    // lifetime of the result, and `u8` has no alignment requirement.
     unsafe {
-        std::slice::from_raw_parts(floats.as_ptr().cast::<u8>(), std::mem::size_of_val(floats))
+        std::slice::from_raw_parts(
+            numbers.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(numbers),
+        )
     }
 }
 
@@ -1470,13 +1648,34 @@ impl Renderer {
         if self.draws.is_multiple_of(512) {
             self.collect_textures();
         }
-        if !self.programs.contains_key(&d.program.id) {
-            let linked = self.link(d.program.id, &d.program.fragment);
-            self.programs.insert(d.program.id, linked);
-        }
-        let Some(Some(linked)) = self.programs.get(&d.program.id).cloned() else {
-            return;
+        let host = match &d.host {
+            Some(h) => match self.host_program(d, h) {
+                Some(linked) => Some((h, linked)),
+                None => return,
+            },
+            None => None,
         };
+        let linked = match &host {
+            Some((_, host)) => host.linked.clone(),
+            None => {
+                if !self.programs.contains_key(&d.program.id) {
+                    let linked = self.link(d.program.id, &d.program.fragment);
+                    self.programs.insert(d.program.id, linked);
+                }
+                let Some(Some(linked)) = self.programs.get(&d.program.id).cloned() else {
+                    return;
+                };
+                linked
+            }
+        };
+        // How the vertex array of such a draw is laid out now, and how this draw needs it.
+        let attributes = self.host.as_ref().map_or((0, 0), |h| h.attributes);
+        let wanted = d.host.as_ref().map_or(0, |h| h.program.inputs.len());
+        let clip_distances = self.profile.depth_clamp();
+        let objects = self
+            .host
+            .as_ref()
+            .map(|h| (h.vertex_array, h.vertex_buffer));
         let mut units = [None; 3];
         for (unit, slot) in units.iter_mut().enumerate() {
             if let Some((source, sampler)) = &d.textures[unit] {
@@ -1498,9 +1697,12 @@ impl Renderer {
         let scale = self.scale as i32;
         let gl = &self.gl;
         // SAFETY: the context is current. Every object named is a live object of it, created by
-        // this renderer. The uniform and vertex slices are read for their own lengths only
-        // (`bytes_of` covers the vertex buffer upload), and the vertex count drawn is the
-        // number of whole vertices uploaded just before.
+        // this renderer. The uniform, vertex and index slices are read for their own lengths
+        // only (`bytes_of` covers the buffer uploads), and the vertex count drawn is the
+        // number of whole vertices uploaded just before. Where the renderer shades the
+        // vertices, the attributes are set up for exactly the registers uploaded per vertex,
+        // and the indices drawn are those uploaded just before, which `HostVertices` says
+        // are positions among those vertices.
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, self.draw_fbo);
             gl.viewport(0, 0, width as i32 * scale, height as i32 * scale);
@@ -1555,18 +1757,77 @@ impl Renderer {
                 }
                 None => gl.disable(glow::BLEND),
             }
-            gl.bind_vertex_array(self.vertex_array);
-            gl.bind_buffer(glow::ARRAY_BUFFER, self.vertex_buffer);
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes_of(d.vertices), glow::STREAM_DRAW);
-            gl.draw_arrays(
-                glow::TRIANGLES,
-                0,
-                (d.vertices.len() / VERTEX_FLOATS) as i32,
-            );
+            if let (Some((h, host)), Some((vertex_array, vertex_buffer))) = (&host, objects) {
+                gl.uniform_4_f32_slice(host.constants.as_ref(), h.constants.as_flattened());
+                gl.uniform_4_f32_slice(host.place.as_ref(), &h.place);
+                gl.uniform_3_f32_slice(host.depth.as_ref(), &h.depth);
+                gl.bind_vertex_array(Some(vertex_array));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(vertex_buffer));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes_of(h.inputs), glow::STREAM_DRAW);
+                if attributes != (wanted, wanted) {
+                    // Each register the program reads is four floats, one after another.
+                    for location in 0..wanted.max(attributes.0) {
+                        if location < wanted {
+                            gl.enable_vertex_attrib_array(location as u32);
+                            gl.vertex_attrib_pointer_f32(
+                                location as u32,
+                                4,
+                                glow::FLOAT,
+                                false,
+                                (wanted * 16) as i32,
+                                (location * 16) as i32,
+                            );
+                        } else {
+                            gl.disable_vertex_attrib_array(location as u32);
+                        }
+                    }
+                }
+                gl.buffer_data_u8_slice(
+                    glow::ELEMENT_ARRAY_BUFFER,
+                    bytes_of(h.indices),
+                    glow::STREAM_DRAW,
+                );
+                if let Some(clockwise) = h.cull_clockwise {
+                    gl.enable(glow::CULL_FACE);
+                    gl.front_face(glow::CCW);
+                    gl.cull_face(if clockwise { glow::BACK } else { glow::FRONT });
+                }
+                if clip_distances {
+                    gl.enable(glow::CLIP_DISTANCE0);
+                    gl.enable(glow::CLIP_DISTANCE1);
+                }
+                gl.draw_elements(
+                    glow::TRIANGLES,
+                    h.indices.len() as i32,
+                    glow::UNSIGNED_INT,
+                    0,
+                );
+                gl.disable(glow::CULL_FACE);
+                if clip_distances {
+                    gl.disable(glow::CLIP_DISTANCE0);
+                    gl.disable(glow::CLIP_DISTANCE1);
+                }
+            } else {
+                gl.bind_vertex_array(self.vertex_array);
+                gl.bind_buffer(glow::ARRAY_BUFFER, self.vertex_buffer);
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    bytes_of(d.vertices),
+                    glow::STREAM_DRAW,
+                );
+                gl.draw_arrays(
+                    glow::TRIANGLES,
+                    0,
+                    (d.vertices.len() / VERTEX_FLOATS) as i32,
+                );
+            }
             // Copies between surfaces must not be masked by this draw's state.
             gl.color_mask(true, true, true, true);
             gl.depth_mask(true);
             gl.stencil_mask(0xFF);
+        }
+        if let (Some(h), true) = (self.host.as_mut(), d.host.is_some()) {
+            h.attributes = (wanted, wanted);
         }
         self.check("draw");
     }
@@ -1987,6 +2248,10 @@ impl Backend for Shared {
     fn defers_transfers(&self) -> bool {
         self.0.lock().is_ok_and(|r| r.defers_transfers())
     }
+
+    fn shades_vertices(&self) -> bool {
+        self.0.lock().is_ok_and(|r| r.shades_vertices())
+    }
 }
 
 impl Backend for Renderer {
@@ -2098,5 +2363,9 @@ impl Backend for Renderer {
 
     fn defers_transfers(&self) -> bool {
         self.present.is_some()
+    }
+
+    fn shades_vertices(&self) -> bool {
+        self.host.is_some()
     }
 }

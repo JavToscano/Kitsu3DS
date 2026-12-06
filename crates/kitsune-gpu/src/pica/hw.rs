@@ -12,6 +12,7 @@
 //! ones written at the last read-back (compared by hash), the next draws go on in the large
 //! surface, and a display transfer from it takes the large image to the screen.
 
+pub use super::vertex_glsl::VertexProgram;
 use super::{
     DepthTarget, DrawState, GeometryJob, NATTR, Pica, SUBPIXEL, Target, Vertex, clip, phys_to_virt,
 };
@@ -67,6 +68,50 @@ void main() {
     v_depth = (a_pos.z + a_pos.w) * 0.5;
     gl_Position.z = 0.0;
 #endif
+}
+";
+
+/// The preprocessor symbol a backend defines in a [`VertexProgram`] it links with
+/// [`SAME_SIDE_SHADER`] ([`HostVertices::same_side`]).
+pub const SAME_SIDE_DEFINE: &str = "KITSUNE_SAME_SIDE";
+
+/// The geometry shader between a [`VertexProgram`] and the fragment program of a draw with
+/// [`HostVertices::same_side`], without its `#version` line: it hands every triangle on as it
+/// is but for the normal quaternions, which it brings to the first corner's side.
+pub const SAME_SIDE_SHADER: &str = "\
+layout(triangles) in;
+layout(triangle_strip, max_vertices = 3) out;
+in vec4 g_color[];
+in vec3 g_tc0[];
+in vec4 g_tc12[];
+in vec4 g_quat[];
+in vec3 g_view[];
+out vec4 v_color;
+out vec3 v_tc0;
+out vec4 v_tc12;
+out vec4 v_quat;
+out vec3 v_view;
+#ifdef KITSUNE_FRAGMENT_DEPTH
+in float g_depth[];
+out float v_depth;
+#endif
+void main() {
+    for (int i = 0; i < 3; i++) {
+        v_color = g_color[i];
+        v_tc0 = g_tc0[i];
+        v_tc12 = g_tc12[i];
+        v_quat = dot(g_quat[0], g_quat[i]) < 0.0 ? -g_quat[i] : g_quat[i];
+        v_view = g_view[i];
+        gl_Position = gl_in[i].gl_Position;
+#ifdef KITSUNE_FRAGMENT_DEPTH
+        v_depth = g_depth[i];
+#else
+        gl_ClipDistance[0] = gl_in[i].gl_ClipDistance[0];
+        gl_ClipDistance[1] = gl_in[i].gl_ClipDistance[1];
+#endif
+        EmitVertex();
+    }
+    EndPrimitive();
 }
 ";
 
@@ -143,6 +188,9 @@ pub struct Draw<'a> {
     /// The lighting tables (`[value, difference]`, 256 entries for each of the 24 tables), when
     /// the program reads `lut`. The `Arc` identifies them: a new one means new contents.
     pub lighting_tables: Option<&'a Arc<Luts>>,
+    /// The draw's vertices for the backend to shade ([`Backend::shades_vertices`]); `vertices`
+    /// is then empty.
+    pub host: Option<HostVertices<'a>>,
     /// A triangle list, [`VERTEX_FLOATS`] floats per vertex. Positions are clip coordinates for
     /// a viewport covering the whole target with memory row 0 at window row 0, and depth in
     /// `z / w` over -1..=1 (to be clamped, not clipped). Already clipped against the near and
@@ -165,6 +213,31 @@ pub struct Draw<'a> {
     pub color_mask: [bool; 4],
     /// Blending, when enabled.
     pub blend: Option<BlendState>,
+}
+
+/// The vertices of a draw as the game gave them, with the program that shades them: what the
+/// backend's own vertex stage needs to do what is otherwise done before a draw reaches it.
+#[derive(Debug)]
+pub struct HostVertices<'a> {
+    /// The vertex program.
+    pub program: &'a Arc<VertexProgram>,
+    /// Values of the program's `c` array.
+    pub constants: &'a [[f32; 4]; 96],
+    /// Value of the program's `place`.
+    pub place: [f32; 4],
+    /// Value of the program's `depth`.
+    pub depth: [f32; 3],
+    /// For each distinct vertex, four floats for each register of the program's `inputs`.
+    pub inputs: &'a [f32],
+    /// A triangle list: positions in `inputs`.
+    pub indices: &'a [u32],
+    /// Triangles to drop by the way their corners go round on the window: clockwise
+    /// (`Some(true)`), counter-clockwise (`Some(false)`) or none.
+    pub cull_clockwise: Option<bool>,
+    /// Whether the normal quaternions of each triangle's second and third corners are to be
+    /// negated where they are on the other side from the first's (the same rotation, but
+    /// interpolating towards it would pass through zero).
+    pub same_side: bool,
 }
 
 /// A renderer on the host's graphics hardware. Surfaces are identified by the physical address
@@ -266,6 +339,12 @@ pub trait Backend: Send {
         Vec::new()
     }
 
+    /// Whether the backend takes draws with [`Draw::host`] set: vertices it shades itself with
+    /// the game's vertex program, which it must do within what ADR-019 allows to differ.
+    fn shades_vertices(&self) -> bool {
+        false
+    }
+
     /// Whether [`Backend::keep_screen`] and [`Backend::snapshot_color`] work, so that a display
     /// transfer can be left for later.
     fn defers_transfers(&self) -> bool {
@@ -327,6 +406,8 @@ enum Source {
 /// program.
 struct Shaded {
     state: DrawState,
+    /// The vertices as the game gave them, when the backend is to shade them.
+    host: Option<HostShaded>,
     vertices: Vec<f32>,
     triangles: u64,
     fragment: String,
@@ -334,6 +415,18 @@ struct Shaded {
     /// The texture units drawn texel for pixel (see [`texel_for_pixel`]).
     exact: [bool; 3],
 }
+
+/// A draw's vertices for a backend that shades them itself (see [`HostVertices`]).
+struct HostShaded {
+    program: Arc<VertexProgram>,
+    constants: Box<[[f32; 4]; 96]>,
+    inputs: Vec<f32>,
+    indices: Vec<u32>,
+}
+
+/// Draws of fewer vertices than this are shaded here even when the backend could: they are
+/// the ones placed to the pixel (text, symbols), and cost little.
+const HOST_LEAST: usize = 192;
 
 /// What waits its turn to reach the backend, in the order it was issued.
 enum Pending {
@@ -524,6 +617,9 @@ pub(super) struct Tracking {
     programs: HashMap<String, Arc<Program>>,
     screens: HashMap<u32, ScaledScreen>,
     workers: Option<Workers>,
+    /// The fewest vertices of a draw the backend shades itself, once asked (never, if it
+    /// shades none).
+    host_least: Option<usize>,
     /// Draws issued and not yet handed to the backend, oldest first.
     pending: VecDeque<Pending>,
 }
@@ -1015,6 +1111,23 @@ impl Pica {
     /// Queues one draw for the backend. Its vertices are shaded, clipped and culled (as the
     /// software rasteriser's setup does) and its fragment program is written on a worker
     /// thread; the backend gets the draws in the order they were issued.
+    /// Whether a draw of this many vertices is for the backend to shade
+    /// (`KITSUNE_HOST_VERTICES` sets the fewest; 0 for none).
+    pub(super) fn hw_shades_vertices(&mut self, vertices: usize) -> bool {
+        let backend = &self.backend;
+        let least = *self.hw.host_least.get_or_insert_with(|| {
+            if !backend.as_ref().is_some_and(|b| b.shades_vertices()) {
+                return usize::MAX;
+            }
+            match crate::debug_env!("KITSUNE_HOST_VERTICES").map(str::parse) {
+                Some(Ok(0)) => usize::MAX,
+                Some(Ok(least)) => least,
+                _ => HOST_LEAST,
+            }
+        });
+        vertices >= least
+    }
+
     pub(super) fn hw_draw(&mut self, job: GeometryJob, unit_addrs: [u32; 3]) {
         let st = &job.state;
         let sources = [0, 1, 2].map(|u| match &st.units[u] {
@@ -1035,7 +1148,7 @@ impl Pica {
         // thread can take one; the task that assembles the draw comes after them in the queue
         // and so only ever waits for parts that are already being worked on.
         let mut job = job;
-        if job.inputs.len() >= 2 * SHADE_PART {
+        if job.host.is_none() && job.inputs.len() >= 2 * SHADE_PART {
             for start in (0..job.inputs.len()).step_by(SHADE_PART) {
                 let range = start..(start + SHADE_PART).min(job.inputs.len());
                 let (shader, inputs) = (job.shader.clone(), job.inputs.clone());
@@ -1072,13 +1185,27 @@ impl Pica {
                     }
                 }
             });
+            let (fragment, uniforms) = fragment_program(&job.state);
+            if let Some(program) = job.host.take() {
+                let host = host_vertices(&job, program);
+                let _ = sender.send(Shaded {
+                    exact: [false; 3],
+                    state: job.state,
+                    triangles: (host.indices.len() / 3) as u64,
+                    host: Some(host),
+                    vertices: Vec::new(),
+                    fragment,
+                    uniforms,
+                });
+                return;
+            }
             let tris = job.triangles();
             let (vertices, triangles) = backend_vertices(&job.state, &tris);
             super::recycle_triangles(tris);
-            let (fragment, uniforms) = fragment_program(&job.state);
             let exact = texel_for_pixel(&job.state, &vertices);
             let _ = sender.send(Shaded {
                 exact,
+                host: None,
                 state: job.state,
                 vertices,
                 triangles,
@@ -1172,7 +1299,7 @@ impl Pica {
     fn hw_submit(&mut self, shaded: &Shaded, sources: [Source; 3]) {
         let st = &shaded.state;
         self.stats.triangles += shaded.triangles;
-        if shaded.vertices.is_empty() {
+        if shaded.vertices.is_empty() && shaded.host.is_none() {
             return;
         }
         let program = match self.hw.programs.get(&shaded.fragment) {
@@ -1198,7 +1325,38 @@ impl Pica {
         let func = st.blend_func;
         // At the console's own size the filter already returns each texel unchanged.
         let enlarged = self.backend.as_ref().is_some_and(|b| b.scale() > 1);
+        // The viewport and the depth range as factors of the position (`push_triangle` has the
+        // same sums, a vertex at a time).
+        let (tw, th) = (st.tw as f32, st.th as f32);
+        let place = [
+            2.0 * st.half_w / tw,
+            2.0 * (st.vp_x + st.half_w) / tw - 1.0,
+            -2.0 * st.half_h / th,
+            1.0 - 2.0 * (st.vp_y + st.half_h) / th,
+        ];
+        let depth = match (dm & 1 != 0, st.transform) {
+            (false, _) => [0.0, 0.0],
+            (true, true) => [st.scale, st.offset],
+            (true, false) => [-1.0, 0.0],
+        };
+        // Which way a triangle goes round is asked on the window, where the viewport may have
+        // turned it over.
+        let turned = (st.half_w < 0.0) != (st.half_h < 0.0);
         let draw = Draw {
+            host: shaded.host.as_ref().map(|h| HostVertices {
+                program: &h.program,
+                constants: &h.constants,
+                place,
+                depth: [depth[0], depth[1], f32::from(u8::from(st.w_buffer))],
+                inputs: &h.inputs,
+                indices: &h.indices,
+                cull_clockwise: match st.cull {
+                    1 => Some(!turned),
+                    2 => Some(turned),
+                    _ => None,
+                },
+                same_side: st.lighting.is_some(),
+            }),
             program: &program,
             uniforms: &shaded.uniforms,
             fog_table: st.fog_lut.as_deref(),
@@ -1598,6 +1756,48 @@ fn upright(src: &[u8], src_width: usize, width: usize, rows: usize, flip: bool) 
         width: w,
         height: h,
         rgba,
+    }
+}
+
+/// The vertices of a draw for a backend that shades them: the registers `program` reads of
+/// each distinct vertex, and the draw's triangles as positions among those.
+fn host_vertices(job: &GeometryJob, program: Arc<VertexProgram>) -> HostShaded {
+    let mut inputs = Vec::with_capacity(job.inputs.len() * program.inputs.len() * 4);
+    for vertex in job.inputs.iter() {
+        for &reg in &program.inputs {
+            inputs.extend_from_slice(&vertex[reg as usize]);
+        }
+    }
+    let order = |i: usize| job.order[i] as u32;
+    let n = job.order.len();
+    let mut indices = Vec::with_capacity(3 * n);
+    match job.mode {
+        1 => {
+            for i in 2..n {
+                let (a, b) = if i % 2 == 0 {
+                    (i - 2, i - 1)
+                } else {
+                    (i - 1, i - 2)
+                };
+                indices.extend([order(a), order(b), order(i)]);
+            }
+        }
+        2 => {
+            for i in 2..n {
+                indices.extend([order(0), order(i - 1), order(i)]);
+            }
+        }
+        _ => {
+            for i in (2..n).step_by(3) {
+                indices.extend([order(i - 2), order(i - 1), order(i)]);
+            }
+        }
+    }
+    HostShaded {
+        program,
+        constants: Box::new(job.shader.float_uniforms),
+        inputs,
+        indices,
     }
 }
 

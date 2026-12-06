@@ -20,6 +20,51 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (calor: los sombreadores de vértices pasan a la tarjeta gráfica)
+
+Los dibujos grandes (192 vértices o más: modelos y escenario) ya no se sombrean en el
+procesador. El programa de vértices del juego se traduce a GLSL (`kitsune-gpu`,
+`pica/vertex_glsl.rs`; ADR-019) y la tarjeta gráfica hace también el recorte en profundidad
+y el descarte de caras. A la tarjeta llegan los registros de entrada de cada vértice distinto
+y los triángulos como índices, en vez de 22 números por esquina. Los dibujos pequeños (texto,
+símbolos) siguen por el camino anterior, que se conserva entero y es la referencia.
+
+- Con iluminación por fragmento hace falta un sombreador de geometría pequeño (iguala el
+  signo de los cuaterniones de cada triángulo): requiere OpenGL ES 3.2. En un contexto más
+  antiguo no cambia nada.
+- Un modelo se dibuja en varias pasadas que deben caer en la misma profundidad. La tarjeta
+  da la misma de un programa a otro, pero no la misma que el procesador, así que si un
+  programa no se puede traducir los 4096 dibujos siguientes vuelven al procesador. Se vio
+  con las Poké Balls de la elección de inicial: salían con manchas oscuras hasta que el
+  traductor aceptó los saltos condicionales que usa el juego.
+- `KITSUNE_HOST_VERTICES=0` lo desactiva (o fija el mínimo de vértices). Los hashes de
+  referencia de este documento valen con esa variable a 0: con el camino nuevo las imágenes
+  ya no son idénticas bit a bit.
+
+Comprobado en el Mac: 14 estados a 400 cuadros, camino nuevo contra el anterior: 15 de 28
+imágenes idénticas y el resto difiere en 1 a 30 píxeles de 384 000 (bordes). Con la variable
+a 0, mismos hashes que antes (L7 y combate a 600 cuadros). Pruebas nuevas del traductor (4)
+y del renderizador en sus dos perfiles (2: posición, profundidad, recorte y descarte).
+
+AYN Thor, 5 s, `simpleperf stat`, una medición de cada (antes = commit anterior, medido hoy):
+
+| Escena | Antes | Ahora |
+|---|---|---|
+| Combate, toda la app | 20,3 mil M de ciclos (188 % de un núcleo) | 11,0 (107 %) |
+| Combate, hilos de geometría | 11,1 | 3,9 |
+| Combate, hilo de emulación | 8,0 | 6,4 |
+| Mundo (L7), toda la app | 161 % de un núcleo | 95 % |
+| Elección de inicial | sin medir | 119 % |
+
+Velocidad 1,0 en las tres. Imagen mirada en el dispositivo en las tres escenas: correcta.
+
+Descartado antes de esto, en el hilo de emulación: subir los vértices a un búfer continuo en
+vez de pedir uno por dibujo. Con el búfer mapeado el controlador Adreno baja a velocidad 0,18;
+con `glBufferSubData` va a velocidad 1,0 pero gasta más (24,0 mil M de ciclos frente a 19,6).
+Se queda como estaba.
+
+Pendiente: otros juegos y otros controladores gráficos; temperatura en sesiones largas.
+
 ## Actualización 2026-12-05 (calor: segunda pasada sobre sombreadores y órdenes gráficas)
 
 Perfilado en el Thor (`simpleperf record`) y en el Mac (`sample`), y lo que salió de ahí:

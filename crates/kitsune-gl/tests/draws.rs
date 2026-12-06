@@ -3,7 +3,10 @@
 // Both desktop profiles: the pipeline's own depth clamp, and only what OpenGL ES 3.0 has.
 
 use kitsune_gl::Renderer;
-use kitsune_gpu::pica::hw::{Backend, Draw, Program, StencilState, TextureSource, VERTEX_FLOATS};
+use kitsune_gpu::pica::hw::{
+    Backend, Draw, HostVertices, Program, StencilState, TextureSource, VERTEX_FLOATS, VertexProgram,
+};
+use kitsune_gpu::shader::Shader;
 use kitsune_gpu::texture::{Sampler, Wrap};
 use std::sync::Arc;
 
@@ -67,6 +70,7 @@ fn draw<'a>(program: &'a Arc<Program>, uniforms: &'a [[f32; 4]], vertices: &'a [
         uniforms,
         fog_table: None,
         lighting_tables: None,
+        host: None,
         vertices,
         textures: [None; 3],
         scissor: [0, 0, W as i32, H as i32],
@@ -217,5 +221,156 @@ fn a_colour_surface_is_sampled_in_place_with_its_rows_in_memory_order() {
         d.textures[0] = Some((TextureSource::Color(0x1820_0000), nearest()));
         r.draw(&d);
         assert_eq!(r.read_color(), source);
+    }
+}
+
+/// A fragment program that writes the colour the vertices carry.
+fn coloured(id: u64) -> Arc<Program> {
+    Arc::new(Program {
+        id,
+        fragment: format!(
+            "in vec4 v_color;\n{DEPTH_IN}out vec4 frag;\nvoid main() {{ {DEPTH_OUT}frag = v_color; }}\n"
+        ),
+    })
+}
+
+/// The vertex program "position from the first input register, colour from the second".
+fn passing(id: u64) -> Arc<VertexProgram> {
+    let mut shader = Shader::default();
+    // mov o0, v0; mov o1, v1; end. Descriptor 0: every component, as they are.
+    shader.code[..3].copy_from_slice(&[
+        0x13 << 26,
+        (0x13 << 26) | (1 << 21) | (1 << 12),
+        0x22 << 26,
+    ]);
+    shader.desc[0] = 0xF | (0x1B << 5);
+    let map = [
+        0x0302_0100,
+        0x0B0A_0908,
+        0x1F1F_1F1F,
+        0x1F1F_1F1F,
+        0x1F1F_1F1F,
+        0x1F1F_1F1F,
+        0x1F1F_1F1F,
+    ];
+    Arc::new(VertexProgram::new(&shader, &map, id).expect("a program that is translated"))
+}
+
+/// The corners of a rectangle over `x0..x1` of the target as the console's clip coordinates
+/// (depth from `z = 0`, nearest, to `z = -w`), each followed by a colour; `z` is given for the
+/// left and the right edge.
+fn corners(x0: f32, x1: f32, z: [f32; 2], color: [f32; 4]) -> Vec<f32> {
+    [
+        (x0, -1.0, z[0]),
+        (x1, -1.0, z[1]),
+        (x1, 1.0, z[1]),
+        (x0, 1.0, z[0]),
+    ]
+    .iter()
+    .flat_map(|&(x, y, z)| [x, y, z, 1.0, color[0], color[1], color[2], color[3]])
+    .collect()
+}
+
+const CONSTANTS: [[f32; 4]; 96] = [[0.0; 4]; 96];
+const CORNERS: [u32; 6] = [0, 1, 2, 0, 2, 3];
+
+fn host<'a>(program: &'a Arc<VertexProgram>, inputs: &'a [f32]) -> HostVertices<'a> {
+    HostVertices {
+        program,
+        constants: &CONSTANTS,
+        // The target as it is; depth 0 at z = 0 and 1 at z = -w.
+        place: [1.0, 0.0, 1.0, 0.0],
+        depth: [-1.0, 0.0, 0.0],
+        inputs,
+        indices: &CORNERS,
+        cull_clockwise: None,
+        same_side: false,
+    }
+}
+
+#[test]
+fn vertices_shaded_by_the_renderer_land_where_they_should() {
+    for portable in [false, true] {
+        for same_side in [false, true] {
+            let mut r = Renderer::headless_with(2, portable).expect("an OpenGL context");
+            assert!(r.shades_vertices());
+            r.bind_color(COLOR, W, H, Some(&vec![[0; 4]; W * H]));
+            r.bind_depth(Some((DEPTH, W, H)), Some(&vec![0x00FF_FFFF; W * H]));
+            let (fragment, vertex) = (coloured(0), passing(0));
+            // The left half, near, in orange; then all of it, farther, in green.
+            let near = corners(-1.0, 0.0, [-0.25; 2], [1.0, 0.5, 0.0, 1.0]);
+            let mut d = draw(&fragment, &[], &[]);
+            (d.depth_test, d.depth_write) = (Some(4), true);
+            d.host = Some(HostVertices {
+                same_side,
+                ..host(&vertex, &near)
+            });
+            r.draw(&d);
+            let far = corners(-1.0, 1.0, [-0.75; 2], [0.0, 1.0, 0.0, 1.0]);
+            let mut d = draw(&fragment, &[], &[]);
+            (d.depth_test, d.depth_write) = (Some(4), true);
+            d.host = Some(HostVertices {
+                same_side,
+                ..host(&vertex, &far)
+            });
+            r.draw(&d);
+            for (i, px) in r.read_color().iter().enumerate() {
+                let expected = if i % W < W / 2 {
+                    [255, 128, 0, 255]
+                } else {
+                    [0, 255, 0, 255]
+                };
+                assert_eq!(
+                    *px, expected,
+                    "pixel {i}, portable {portable}, same side {same_side}"
+                );
+            }
+            // A quarter and three quarters of the way through 24 bits of depth.
+            let depth = r.read_depth();
+            for (at, expected) in [(0, 0x40_0000i64), (W - 1, 0xC0_0000)] {
+                let found = i64::from(depth[at] & 0xFF_FFFF);
+                assert!(
+                    (found - expected).abs() <= 1,
+                    "{found:#x} for {expected:#x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_renderer_clips_and_culls_the_vertices_it_shades_as_the_console_does() {
+    for portable in [false, true] {
+        let mut r = Renderer::headless_with(2, portable).expect("an OpenGL context");
+        r.bind_color(COLOR, W, H, Some(&vec![[0; 4]; W * H]));
+        r.bind_depth(None, None);
+        let (fragment, vertex) = (coloured(0), passing(0));
+        // From inside the depth range at the left edge to as far in front of it at the right:
+        // the half in front of `z = 0` is cut away.
+        let through = corners(-1.0, 1.0, [-0.5, 0.5], [1.0, 0.0, 0.0, 1.0]);
+        let mut d = draw(&fragment, &[], &[]);
+        d.host = Some(host(&vertex, &through));
+        r.draw(&d);
+        // The corners go round counter-clockwise on the window: dropped when those are, kept
+        // when the clockwise ones are.
+        let right = corners(0.5, 1.0, [-0.5; 2], [0.0, 0.0, 1.0, 1.0]);
+        let mut d = draw(&fragment, &[], &[]);
+        d.host = Some(HostVertices {
+            cull_clockwise: Some(false),
+            ..host(&vertex, &right)
+        });
+        r.draw(&d);
+        let left = corners(-1.0, -0.5, [-0.5; 2], [0.0, 0.0, 1.0, 1.0]);
+        let mut d = draw(&fragment, &[], &[]);
+        d.host = Some(HostVertices {
+            cull_clockwise: Some(true),
+            ..host(&vertex, &left)
+        });
+        r.draw(&d);
+        let pixels = r.read_color();
+        assert_eq!(pixels[0], [0, 0, 255, 255], "portable {portable}");
+        assert_eq!(pixels[W / 2 - 1], [255, 0, 0, 255], "portable {portable}");
+        assert_eq!(pixels[W / 2], [0; 4], "portable {portable}");
+        assert_eq!(pixels[W - 1], [0; 4], "portable {portable}");
     }
 }

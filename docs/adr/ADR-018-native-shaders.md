@@ -48,6 +48,7 @@ can be executed, and the permission to use `unsafe` for it.
 - Running vertex shaders on the graphics card: the console's rules for numbers and the
   geometry after the shader (clipping, the order of triangles) would have to be reproduced
   there, and the pictures would no longer be those of the software path bit for bit.
+  (Done later for large draws, in addition to this: ADR-019.)
 - Keeping jumps and calls as they are in the program (one host jump per guest jump): less
   code for programs that loop, but the loop counter and the call depth become things to
   track at run time; the test game's programs come to a few hundred instructions spread out.

@@ -16,6 +16,7 @@
 | [016](ADR-016-native-code.md) | Translating the game's code to the host's, block by block | Proposed |
 | [017](ADR-017-vector-shader.md) | The vertex shader on the processor's vector registers | Proposed |
 | [018](ADR-018-native-shaders.md) | Translating vertex shaders to the host's code | Proposed |
+| [019](ADR-019-vertex-shaders-on-the-graphics-card.md) | Vertex shaders of large draws on the graphics card | Proposed |
 
 Not yet drafted (no evidence gathered in K3DS-000): ADR-007 artifact cache, ADR-009 SQLite, ADR-010 remote build protocol, ADR-012 Rust recompiler migration (obsolete: the recompiler is now written from the start, see ADR-013).
 

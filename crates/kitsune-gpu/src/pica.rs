@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub mod hw;
+mod vertex_glsl;
 
 /// Converts a physical address (VRAM or FCRAM) to the guest virtual address the emulator maps.
 pub fn phys_to_virt(phys: u32) -> Option<u32> {
@@ -707,6 +708,68 @@ impl NativePrograms {
     }
 }
 
+/// A program with an output map, and both as GLSL if they can be.
+type Hosted = (
+    Arc<ProgramKey>,
+    [u32; 7],
+    Option<Arc<vertex_glsl::VertexProgram>>,
+);
+
+/// The vertex programs seen, with the output map of the draw, as GLSL for a backend that
+/// shades vertices itself (`None` for one the translator refused).
+#[derive(Default)]
+struct HostPrograms {
+    /// The program of the last draw: most draws use the one before's.
+    last: Option<Hosted>,
+    known: HashMap<u64, Vec<Hosted>>,
+    /// Programs made so far: the next one's identifier.
+    made: u64,
+    /// Draws still to be shaded here although the backend could: see [`HOST_HOLD`].
+    hold: usize,
+}
+
+/// After a draw whose program has no GLSL, this many of the draws the backend could shade
+/// are shaded here instead. Games draw one model in several passes that must land on the
+/// same depths, with a program each; the backend's arithmetic gives the same depths from one
+/// program to another, but not the same as the processor's, so a model is not to be split
+/// between the two.
+const HOST_HOLD: usize = 4096;
+
+impl HostPrograms {
+    /// GLSL for `shader` as it is now and the output map `map`, if it can have any.
+    fn program(
+        &mut self,
+        shader: &Shader,
+        map: &[u32; 7],
+    ) -> Option<Arc<vertex_glsl::VertexProgram>> {
+        if let Some((key, same, program)) = &self.last
+            && same == map
+            && key.is(shader)
+        {
+            return program.clone();
+        }
+        let hash = ProgramKey::hash(shader);
+        let found = self
+            .known
+            .get(&hash)
+            .and_then(|all| {
+                all.iter()
+                    .find(|(key, same, _)| same == map && key.is(shader))
+            })
+            .cloned();
+        let entry = found.unwrap_or_else(|| {
+            let program = vertex_glsl::VertexProgram::new(shader, map, self.made).map(Arc::new);
+            self.made += 1;
+            let entry = (Arc::new(ProgramKey::of(shader)), *map, program);
+            self.known.entry(hash).or_default().push(entry.clone());
+            entry
+        });
+        let program = entry.2.clone();
+        self.last = Some(entry);
+        program
+    }
+}
+
 /// Allocations kept from one use to the next for what is read from memory again and again:
 /// asking for memory anew each time costs more than the reading (the system clears it first).
 #[derive(Default)]
@@ -843,6 +906,8 @@ pub struct Pica {
     gs: ShaderUnit,
     /// Host code of the vertex programs drawn with.
     native: NativePrograms,
+    /// Vertex programs as GLSL, for a backend that shades vertices itself.
+    hosted: HostPrograms,
     spare: Spare,
     fixed_index: usize,
     fixed_words: Vec<u32>,
@@ -922,6 +987,7 @@ impl Pica {
             vs: ShaderUnit::default(),
             gs: ShaderUnit::default(),
             native: NativePrograms::default(),
+            hosted: HostPrograms::default(),
             spare: Spare::default(),
             fixed_index: 0,
             immediate: Vec::new(),
@@ -1866,7 +1932,25 @@ impl Pica {
         let (tw, th) = self.target.as_ref().map_or((0, 0), |t| (t.width, t.height));
         let mut output_map = [0u32; 7];
         output_map.copy_from_slice(&self.regs[0x50..0x57]);
+        // A backend that shades vertices itself takes the large draws (a character's model);
+        // the small ones (text, symbols) are placed here, to the pixel.
+        let host = if !geometry && self.hw_shades_vertices(order.len()) {
+            match self.hosted.program(&self.vs.shader, &output_map) {
+                Some(program) if self.hosted.hold == 0 => Some(program),
+                Some(_) => {
+                    self.hosted.hold -= 1;
+                    None
+                }
+                None => {
+                    self.hosted.hold = HOST_HOLD;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut job = GeometryJob {
+            host,
             native: self.native.code(&self.vs.shader),
             shader: Arc::new(self.vs.shader.clone()),
             inputs: Arc::new(inputs),
@@ -2352,6 +2436,8 @@ struct GeometryJob {
     shader: Arc<Shader>,
     /// The vertex program as host code, if it has any.
     native: Option<Arc<Native>>,
+    /// The vertex program as GLSL, when the backend is to shade this draw's vertices.
+    host: Option<Arc<vertex_glsl::VertexProgram>>,
     /// Shader input registers of each distinct vertex.
     inputs: Arc<Vec<VertexRegs>>,
     /// Parts of `inputs` being shaded elsewhere, in order and covering all of it (or empty):
