@@ -416,12 +416,18 @@ impl HleService for Y2r {
                 value(self.transfer_end_interrupt.into())
             }
             cmd::GET_TRANSFER_END_EVENT if n.is_empty() => {
-                let handle = *self.event.get_or_insert_with(|| {
+                // The title owns the handle it is given and may close it (when it is done
+                // with a video, say): then the next one who asks gets a new event.
+                let live = self
+                    .event
+                    .filter(|&h| matches!(ctx.handles.get(h), Some(Object::Event { .. })));
+                let handle = live.unwrap_or_else(|| {
                     ctx.handles.insert(Object::Event {
                         signaled: false,
                         reset: ResetType::OneShot,
                     })
                 });
+                self.event = Some(handle);
                 Some(IpcResponse::new(id, &[ok], &[0, handle]))
             }
             cmd::SET_SENDING_Y | cmd::SET_SENDING_YUYV if n.len() == 4 => {

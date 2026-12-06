@@ -184,6 +184,8 @@ pub struct Fs {
     next_store: u64,
     /// Host file the title's save data and secure values are kept in, when there is one.
     save_file: Option<std::path::PathBuf>,
+    /// System archives a title may open by program id, as level-3 RomFS images.
+    system: HashMap<u64, RomImage>,
 }
 
 /// First bytes of a save file written by [`Fs::persist`].
@@ -216,10 +218,14 @@ impl Fs {
 
     /// Creates the service. Without a [`RomImage`] the SelfNCCH archive cannot be opened.
     pub fn new(rom: Option<RomImage>) -> Self {
-        let fs = Self {
+        let mut fs = Self {
             rom,
             ..Self::default()
         };
+        let mii = crate::mii::level3(crate::mii::FILE, &crate::mii::resource());
+        let size = mii.len() as u64;
+        fs.system
+            .insert(crate::mii::PROGRAM, RomImage::new(Arc::new(mii), 0, size));
         if std::env::var_os("KITSUNE_SAVE_PREFORMAT").is_some()
             && let Ok(mut s) = fs.save.lock()
         {
@@ -330,29 +336,51 @@ impl Fs {
         let file_path = ctx.mem.read_bytes(f_ptr, file_path_size as usize)?;
         let _archive_path = ctx.mem.read_bytes(a_ptr, archive_path_size as usize)?;
 
-        // Only the running title's own RomFS, opened read-only, is available.
+        // The running title's own RomFS, opened read-only, and the system archives there are.
+        let mut kind = ROMFS_FILE;
         let image = match (archive, archive_path_type, file_path_type, &self.rom) {
             (ARCHIVE_SELF_NCCH, PATH_EMPTY, PATH_BINARY, Some(rom))
                 if file_path.len() == 12 && flags == OPEN_READ =>
             {
                 // The first word selects what to open: 0 is the base title's RomFS; 1 and 3 are
-                // documented errors; anything else (update RomFS, save data, ...) is not available.
+                // documented errors; anything not listed here is not available.
                 match u32::from_le_bytes([file_path[0], file_path[1], file_path[2], file_path[3]]) {
-                    0 => rom.clone(),
+                    // 5 is the RomFS as an installed update leaves it: with no update, the
+                    // title's own.
+                    0 | 5 => rom.clone(),
                     1 | 3 => return Ok(IpcResponse::result(id, SELF_NCCH_ACCESS_ERROR)),
-                    _ => return Ok(ctx.unsupported_command(Self::NAME, request)),
+                    // 2 is the ExeFS, with the file's name in the eight bytes that follow.
+                    2 if &file_path[4..] == b"icon\0\0\0\0" && rom.icon_image().is_some() => {
+                        kind = ICON_FILE;
+                        rom.icon_image().unwrap_or_else(|| rom.clone())
+                    }
+                    _ => {
+                        ctx.log(
+                            Self::NAME,
+                            format!("OpenFileDirectly on SelfNCCH {file_path:02x?}: not available"),
+                        );
+                        return Ok(IpcResponse::result(id, NOT_FOUND));
+                    }
                 }
             }
-            // No other titles are installed, so title access always misses.
+            // The only other titles there are are the system archives given to the service.
             (ARCHIVE_TITLE_ACCESS, PATH_BINARY, PATH_BINARY, _) => {
                 let program = _archive_path
                     .get(..8)
                     .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
-                ctx.log(
-                    Self::NAME,
-                    format!("title access to {program:016x}: not installed"),
-                );
-                return Ok(IpcResponse::result(id, NOT_FOUND));
+                match self.system.get(&program) {
+                    Some(image) => {
+                        kind = MII_FILE;
+                        image.clone()
+                    }
+                    None => {
+                        ctx.log(
+                            Self::NAME,
+                            format!("title access to {program:016x}: not installed"),
+                        );
+                        return Ok(IpcResponse::result(id, NOT_FOUND));
+                    }
+                }
             }
             _ => {
                 ctx.log(
@@ -365,10 +393,7 @@ impl Fs {
                 return Ok(ctx.unsupported_command(Self::NAME, request));
             }
         };
-        let handle = ctx.open_session(Box::new(RomFsFile {
-            image,
-            kind: ROMFS_FILE,
-        }));
+        let handle = ctx.open_session(Box::new(RomFsFile { image, kind }));
         // Reply: result, "move one handle" descriptor, file session handle.
         Ok(IpcResponse::new(
             id,
@@ -1149,6 +1174,12 @@ impl HleService for Fs {
                     kind: ROMFS_FILE,
                 }) as Box<dyn HleService>
             }),
+            MII_FILE => self.system.get(&crate::mii::PROGRAM).map(|image| {
+                Box::new(RomFsFile {
+                    image: image.clone(),
+                    kind: MII_FILE,
+                }) as Box<dyn HleService>
+            }),
             ICON_FILE => self
                 .rom
                 .as_ref()
@@ -1216,13 +1247,15 @@ impl HleService for Fs {
 /// An open read-only file backed by the title's RomFS level-3 image.
 struct RomFsFile {
     image: RomImage,
-    /// Which content this is ([`ROMFS_FILE`] or [`ICON_FILE`]), to reopen it from a snapshot.
+    /// Which content this is ([`ROMFS_FILE`], [`ICON_FILE`] or [`MII_FILE`]), to reopen it
+    /// from a snapshot.
     kind: &'static str,
 }
 
 /// Session kinds of the read-only files of the title's own content.
 const ROMFS_FILE: &str = "romfs-file";
 const ICON_FILE: &str = "exefs-icon";
+const MII_FILE: &str = "system-mii";
 
 impl HleService for RomFsFile {
     fn name(&self) -> &str {
@@ -1594,7 +1627,7 @@ mod tests {
             3,
         );
         assert_eq!(r.words()[1], ResultCode::INVALID_COMMAND_HEADER.0);
-        // The update RomFS (first word 5) does not exist here.
+        // With no update installed, the update RomFS (first word 5) is the title's own.
         let mut update = [0u8; 12];
         update[0] = 5;
         let r = open(
@@ -1606,7 +1639,21 @@ mod tests {
             PATH_BINARY,
             OPEN_READ,
         );
-        assert_eq!(r.words()[1], ResultCode::INVALID_COMMAND_HEADER.0);
+        assert_eq!(r.words()[1], ResultCode::SUCCESS.0);
+        assert_eq!(bed.new_services.len(), 1);
+        bed.new_services.clear();
+        // A content that is not known is not found.
+        update[0] = 9;
+        let r = open(
+            &mut fs,
+            &mut bed,
+            ARCHIVE_SELF_NCCH,
+            PATH_EMPTY,
+            &update,
+            PATH_BINARY,
+            OPEN_READ,
+        );
+        assert_eq!(r.words()[1], NOT_FOUND.0);
         // Access types 1 and 3 have a documented error.
         update[0] = 1;
         let r = open(

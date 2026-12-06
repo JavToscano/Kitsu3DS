@@ -264,6 +264,34 @@ impl Kernel {
                 cpu.regs[0] = self.ticks as u32;
                 cpu.regs[1] = (self.ticks >> 32) as u32;
             }
+            // GetProcessInfo(process, type) -> s64 in r1 (low) and r2 (high).
+            0x2B => {
+                let own = cpu.regs[1] == CURRENT_PROCESS
+                    || matches!(self.handles.get(cpu.regs[1]), Some(Object::Process));
+                let value = match cpu.regs[2] {
+                    // Memory the process uses. The console counts its code, its stacks and
+                    // its handle table too; here it is what it has committed (**approximate**).
+                    0 | 2 => Some(u64::from(self.committed)),
+                    // What to add to an address of linear memory to get the physical one.
+                    20 => Some(u64::from(0x2000_0000 - LINEAR_BASE)),
+                    _ => None,
+                };
+                match (own, value) {
+                    (false, _) => set_result(cpu, ResultCode::INVALID_HANDLE),
+                    (true, Some(v)) => {
+                        set_result(cpu, ResultCode::SUCCESS);
+                        cpu.regs[1] = v as u32;
+                        cpu.regs[2] = (v >> 32) as u32;
+                    }
+                    (true, None) => {
+                        self.events.push(KernelEvent::ServiceLog {
+                            service: "svc".to_string(),
+                            message: format!("GetProcessInfo type {} is not known", cpu.regs[2]),
+                        });
+                        set_result(cpu, ResultCode::INVALID_ENUM_VALUE);
+                    }
+                }
+            }
             0x2D => self.connect_to_port(cpu, mem)?,
             0x32 => self.send_sync_request(cpu, mem)?,
             0x35 => {

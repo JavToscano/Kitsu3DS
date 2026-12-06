@@ -139,7 +139,7 @@ pub struct DisplayTransfer {
 /// flips it, converts the pixel format and writes the destination (linear by default).
 ///
 /// Flags (3dbrew): bit 0 vertical flip, bit 1 linear to tiled, bit 2 crop, bit 5 tiled to tiled,
-/// bits 8..=10 input format, bits 12..=14 output format, bit 16 32x32 tiling (not supported),
+/// bits 8..=10 input format, bits 12..=14 output format, bit 16 a source drawn in 32x32 blocks (read as any other; see below),
 /// bits 24..=25 downscale (1 = 2x1, 2 = 2x2), applied to the output size given.
 pub fn display_transfer(mem: &mut AddressSpace, t: DisplayTransfer) -> Result<()> {
     forest_write(
@@ -156,8 +156,12 @@ pub fn display_transfer(mem: &mut AddressSpace, t: DisplayTransfer) -> Result<()
     let in_fmt = PixelFormat::from_id((f >> 8) & 7).ok_or_else(|| unsupported("input format"))?;
     let out_fmt =
         PixelFormat::from_id((f >> 12) & 7).ok_or_else(|| unsupported("output format"))?;
-    if f & (1 << 16) != 0 {
-        return Err(unsupported("32x32 block tiling"));
+    // Bit 16: the source is a render buffer drawn in 32x32 blocks (what the render buffer
+    // block size register, 0x11B, chooses). Drawing here ignores that register and lays every
+    // render buffer out in 8x8 blocks, so reading it the same way gives the picture drawn.
+    // What cannot be done is to write a destination in 32x32 blocks: nothing draws that way.
+    if f & (1 << 16) != 0 && f & ((1 << 1) | (1 << 5)) != 0 {
+        return Err(unsupported("32x32 block tiling of the destination"));
     }
     let tiled_in = f & (1 << 1) == 0;
     let tiled_out = f & ((1 << 1) | (1 << 5)) != 0;
@@ -396,11 +400,22 @@ mod tests {
             out_dim: 16 | (16 << 16),
             flags: 0,
         };
+        // A source drawn in 32x32 blocks is read; a destination in them is not written.
         assert!(
             display_transfer(
                 &mut m,
                 DisplayTransfer {
                     flags: 1 << 16,
+                    ..base
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            display_transfer(
+                &mut m,
+                DisplayTransfer {
+                    flags: (1 << 16) | (1 << 1),
                     ..base
                 }
             )

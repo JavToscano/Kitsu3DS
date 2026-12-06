@@ -30,12 +30,14 @@ macro_rules! service_state {
 
 pub mod apt;
 pub mod audio;
+pub mod cecd;
 pub mod cfg;
 pub mod dsp;
 pub mod errf;
 pub mod fs;
 pub mod gsp;
 pub mod hid;
+pub mod mii;
 pub mod ndm;
 pub mod ptm;
 pub mod ro;
@@ -166,7 +168,7 @@ pub fn register_all_with_renderer(
     kernel.register_service(Box::new(stub::Stub::new("frd:u")));
     kernel.register_service(Box::new(stub::Stub::new("boss:U")));
     kernel.register_service(Box::new(stub::Stub::new("nwm::UDS")));
-    kernel.register_service(Box::new(stub::Stub::new("cecd:u")));
+    kernel.register_service(Box::new(cecd::Cecd::default()));
     kernel.register_service(Box::new(stub::Stub::new("ssl:C")));
     kernel.register_service(Box::new(stub::Stub::new("am:app")));
     kernel.register_service(Box::new(stub::Stub::new("nim:aoc")));

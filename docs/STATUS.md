@@ -20,6 +20,54 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-06 (Mario Kart 7 y Shovel Knight arrancan)
+
+Dos juegos más, además de Omega Ruby. Lo visto y lo medido, por separado para Mac y Thor.
+
+**Mario Kart 7 (USA Rev 1).** Lo que faltaba tras lo de abajo:
+
+- Archivo de sistema de los Mii (`0004009b00010202`): el usuario no tiene consola de la
+  que sacarlo, así que `mii.rs` monta uno propio con un `CFL_Res.dat` de 256 bytes a cero.
+  Basta para que el juego siga. **Qué pasa cuando el juego dibuja un Mii con esos datos
+  no se sabe. Pendiente.**
+- `cecd:u` (`cecd.rs`): da los dos eventos que pide (0x0F, 0x10) y un estado en reposo
+  (0x0E devuelve 1: **valor supuesto**); el resto responde éxito.
+- `y2r:u`: si el título cierra el evento de fin de transferencia y lo vuelve a pedir, se
+  crea otro en vez de devolver un identificador muerto.
+- Transferencia de pantalla con el bit 16 (origen en bloques de 32x32): se acepta; sigue
+  rechazado junto a los bits 1 o 5. El registro 0x11B no se modela.
+- Sin hacer y sin efecto visible: APT 0x46 (Wrap), `OpenArchive` del archivo 0x6, archivo
+  0x7 vacío.
+
+En el Mac (`boot`, intérprete y JIT, pintor por software y GL): aviso de los Mii, menús,
+elección de piloto y kart, y carrera en Circuito Toad. Los primeros fotogramas tras
+«Start Race?» salen en blanco. En el Thor: arranca, menú a velocidad 1,000; **la carrera de
+demostración se ve bien pero va a 0,52–0,57 de velocidad** (fotogramas de 26–39 ms: listas
+16, sombreador de vértices 10, preparación 12–14, dibujo 5; tarjeta gráfica al 11 %). El
+freno es la CPU, no la tarjeta. **Pendiente.** Una carrera jugada por el usuario en el
+Thor: **Pendiente.**
+
+**Shovel Knight (USA).**
+
+- `svc 0x2B` (GetProcessInfo): tipos 0 y 2 (memoria usada) y 20 (desplazamiento de la
+  memoria lineal); otro tipo se registra y devuelve error de enumerado.
+- `OpenFileDirectly` sobre el propio título con selector 5 (RomFS de la actualización):
+  sin actualización instalada da el RomFS del juego. Los selectores desconocidos devuelven
+  «no encontrado» en vez de error de cabecera.
+- `hid`: las marcas de tiempo de la cabecera del mando solo cambian cuando el índice
+  vuelve a 0; el lector del SDK calcula con ellas cuántas entradas nuevas hay.
+
+En el Mac (GL): título, perfil, nombre, introducción y primer nivel jugable. La franja
+superior del marcador se ve casi negra con pocos elementos: **sin investigar. Pendiente.**
+En el Thor: título y perfil a velocidad 1,000, tarjeta gráfica al 6 %. **Dentro de un
+nivel en el Thor: Pendiente.**
+
+**Omega Ruby.** 16 estados tras 300 fotogramas y 4 con pulsaciones dan pantallas idénticas
+byte a byte a las de antes. Los estados guardados anteriores cargan (`cecd` acepta no
+tener datos); su huella cambia por los servicios nuevos y la cabecera del mando.
+
+Sesiones largas y calor con los dos juegos nuevos: **Pendiente.**
+
 ## Actualización 2026-12-06 (primer intento con otro juego: Mario Kart 7 USA Rev 1)
 
 Generar el port en el Thor funciona (comprobación, copia, 1,5 MB de sombreadores previstos,

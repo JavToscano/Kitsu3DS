@@ -217,20 +217,23 @@ impl HleService for Hid {
             .and_then(|i| i.lock().ok().map(|s| s.held(frame)))
             .unwrap_or(0);
         let (pressed, released) = (pad & !self.last_pad, self.last_pad & !pad);
-        let (prev_tick_lo, prev_tick_hi) = (ctx.mem.read_u32(base)?, ctx.mem.read_u32(base + 4)?);
-        ctx.mem
-            .kernel_write(base + 8, &prev_tick_lo.to_le_bytes())?;
-        ctx.mem
-            .kernel_write(base + 12, &prev_tick_hi.to_le_bytes())?;
-        ctx.mem.kernel_write(base, &(now as u32).to_le_bytes())?;
-        ctx.mem
-            .kernel_write(base + 4, &((now >> 32) as u32).to_le_bytes())?;
         self.index = if self.started {
             (self.index + 1) % 8
         } else {
             0
         };
         self.started = true;
+        // The header's two times are those of the last two times the ring went back to its
+        // first entry: a reader that knows when it last read tells from them, and from the
+        // index, how many entries are new.
+        if self.index == 0 {
+            let (lo, hi) = (ctx.mem.read_u32(base)?, ctx.mem.read_u32(base + 4)?);
+            ctx.mem.kernel_write(base + 8, &lo.to_le_bytes())?;
+            ctx.mem.kernel_write(base + 12, &hi.to_le_bytes())?;
+            ctx.mem.kernel_write(base, &(now as u32).to_le_bytes())?;
+            ctx.mem
+                .kernel_write(base + 4, &((now >> 32) as u32).to_le_bytes())?;
+        }
         ctx.mem
             .kernel_write(base + 0x10, &self.index.to_le_bytes())?;
         ctx.mem.kernel_write(base + 0x1C, &pad.to_le_bytes())?;
