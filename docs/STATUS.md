@@ -44,11 +44,19 @@ Lo que pedía y no había, en orden:
   teclado no lo tendrá. Pendiente.**
 
 En el Mac (`boot --gl 2`, JIT, pulsando A): bienvenida, StreetPass, título, selección de
-archivo, intro, mapa del mundo y **Mundo 1-1 con Mario en pantalla**. Fallos vistos:
-**cuadros negros donde van las sombras** de los personajes y un cuadro negro en el mapa de
-la pantalla inferior; un fundido con un patrón de puntos. **Pendiente.** No se ha jugado
-(mover a Mario, terminar un nivel). **En el Thor: Pendiente** (el usuario tiene que
-generar el port).
+archivo, intro, mapa del mundo y **Mundo 1-1 cargado**: nivel, marcador y temporizador
+corriendo, y Mario se mueve con la cruceta. No se ha terminado un nivel.
+
+- Las sombras salían como columnas negras: el juego dibuja sus volúmenes de sombra con
+  la mezcla apagada y la operación lógica «no operar» (GPUREG_LOGIC_OP = 6), solo para
+  el stencil. Ahora esa operación no escribe color (`pica.rs`). **Las demás operaciones
+  lógicas (borrar, invertir, y, o...) se siguen tomando como «copiar». Pendiente.**
+- Un fotograma de la transición al entrar al nivel sale con un patrón de líneas de
+  puntos: **sin investigar. Pendiente.**
+- `KITSUNE_DRAW_LOG=1` escribe el estado de cada dibujo (mezcla, stencil, profundidad).
+
+**En el Thor: Pendiente** (el ROM está en `/sdcard/Download/super-mario-3d-land.3ds`; el
+usuario tiene que generar el port). Velocidad en el Thor: sin medir.
 
 Omega Ruby (6 estados, 300 fotogramas) y la carrera de Mario Kart 7: pantallas idénticas.
 

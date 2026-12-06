@@ -2139,6 +2139,30 @@ impl Pica {
             order
         });
         self.spare.vertex = spare;
+        if crate::debug_env!("KITSUNE_DRAW_LOG").is_some() {
+            let r = &self.regs;
+            eprintln!(
+                "DRAW {} verts target {:#x} blend {:#x} {:#x} {:#x} alpha {:#x} stencil {:#x} {:#x} depth {:#x} w {:#x} {:#x} {:#x} {:#x} zfmt {} cull {} tev0 {:x} {:x} {:x}",
+                drawn,
+                r[0x11D] << 3,
+                r[0x100],
+                r[0x101],
+                r[0x102],
+                r[0x104],
+                r[0x105],
+                r[0x106],
+                r[0x107],
+                r[0x112],
+                r[0x113],
+                r[0x114],
+                r[0x115],
+                r[0x116],
+                r[0x40],
+                r[0xC0],
+                r[0xC1],
+                r[0xC2]
+            );
+        }
         if self.trace {
             let r = &self.regs;
             let cached_target = self.target.as_ref().map_or(0, |t| t.addr);
@@ -2529,7 +2553,12 @@ impl Pica {
             depth_ctl: r[0x107],
             depth_write: r[0x115] & 2 != 0,
             stencil: Stencil::from_regs(&r[..]),
-            color_write: r[0x113] & 0xF != 0,
+            // With blending off the colour goes through a logic operation (GPUREG_LOGIC_OP).
+            // "No operation" (6) leaves the colour buffer as it is: Super Mario 3D Land
+            // draws its shadow volumes so, for the stencil alone. The other operations
+            // are taken as "copy" (3), which is what nearly every draw without blending
+            // asks for.
+            color_write: r[0x113] & 0xF != 0 && ((r[0x100] >> 8) & 1 != 0 || r[0x102] & 0xF != 6),
             // Adding the source times one to the destination times zero is the source itself:
             // such a "blend" needs neither the destination pixel nor the arithmetic.
             blend: (r[0x100] >> 8) & 1 != 0 && r[0x101] & 0xFFFF_0707 != 0x0101_0000,
