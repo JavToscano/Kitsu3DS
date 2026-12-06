@@ -82,8 +82,37 @@ fn a_real_dump_becomes_a_port_that_runs() {
             Stage::Inspect,
             Stage::Executable,
             Stage::Copy,
+            Stage::Shaders,
             Stage::Finish
         ]
+    );
+    // The port holds the graphics programs the game's files foretell, and they are read
+    // from there without going through the game data again.
+    let foretold = kitsune_android::port::foretold(&dir, &mut |_, _| panic!("read again"))
+        .expect("programs foretold");
+    assert!(!foretold.vertex.is_empty() && !foretold.fragment.is_empty());
+    // A port made before ports had them gets them when they are first asked for.
+    let file = dir.join(kitsune_android::port::FORETOLD);
+    let made = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert!(kitsune_android::port::foretold(&dir, &mut |_, _| false).is_none());
+    assert!(!file.exists());
+    assert_eq!(
+        kitsune_android::port::foretold(&dir, &mut |_, _| true),
+        Some(foretold)
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), made);
+    // They are linked for this machine's graphics driver once, where it gives linked
+    // programs back.
+    let mut steps = 0;
+    let linked = kitsune_android::port::compile(&dir, &mut |_, _| {
+        steps += 1;
+        true
+    });
+    assert_eq!(steps, if linked > 0 { linked + 1 } else { 0 });
+    assert_eq!(
+        kitsune_android::port::compile(&dir, &mut |_, _| panic!("linked again")),
+        0
     );
     assert!(!manifest.title.is_empty());
     assert!(manifest.rom_size <= std::fs::metadata(&rom).unwrap().len());

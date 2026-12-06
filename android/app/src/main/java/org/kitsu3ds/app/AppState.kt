@@ -24,7 +24,9 @@ val GENERATION_STAGES = listOf(
     "Comprobar la copia del juego",
     "Preparar el ejecutable",
     "Copiar los datos del juego",
+    "Leer los sombreadores del juego",
     "Escribir el icono y el manifiesto",
+    "Compilar los sombreadores",
 )
 
 /** A port being generated, or how the last one ended. */

@@ -18,10 +18,14 @@ path bit for bit. The user asked for it knowing that.
 
 ## Decision
 - A module of `kitsune-gpu`, `pica::vertex_glsl`, turns a vertex program and the draw's
-  output map into a GLSL vertex shader (`VertexProgram`). As in ADR-018, calls, branches on
-  boolean constants and loops are followed when translating. A branch on a comparison
-  becomes an `if`; a jump forwards on a comparison becomes a flag, and what it jumps over
-  runs only if the flag is not set. Geometry shaders, `DST`, `DSTI`, `LIT`, a jump backwards
+  output map into a GLSL vertex shader (`VertexProgram`). Calls and loops are followed
+  when translating. A branch on a comparison or on a boolean constant becomes an `if`; a
+  jump forwards on either becomes a flag, and what it jumps over runs only if the flag is
+  not set. The boolean constants are a value of the shader (`bools`), not part of its text:
+  the meshes that differ only in them share one program, which is what lets a port hold
+  every vertex program of its game before it is played (2,437 texts became 107 for the test
+  cartridge). A program that cannot be written so is written for the constants it has,
+  following them when translating as ADR-018 does. Geometry shaders, `DST`, `DSTI`, `LIT`, a jump backwards
   or into the middle of a branch, and a constant moved by a loop counter that is not known
   are refused.
 - The shader ends with what `push_triangle` does on the processor: the viewport and the

@@ -279,6 +279,7 @@ fn host<'a>(program: &'a Arc<VertexProgram>, inputs: &'a [f32]) -> HostVertices<
     HostVertices {
         program,
         constants: &CONSTANTS,
+        bools: 0,
         // The target as it is; depth 0 at z = 0 and 1 at z = -w.
         place: [1.0, 0.0, 1.0, 0.0],
         depth: [-1.0, 0.0, 0.0],
@@ -398,7 +399,10 @@ fn kept_sources_are_linked_again_for_a_driver_that_has_not_linked_them() {
     assert!(r.link_in_background());
     let mut steps = Vec::new();
     assert_eq!(
-        r.link_kept_sources(&mut |done, total| steps.push((done, total))),
+        r.link_kept_sources(&mut |done, total| {
+            steps.push((done, total));
+            true
+        }),
         4
     );
     assert_eq!(steps, [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]);
@@ -407,6 +411,35 @@ fn kept_sources_are_linked_again_for_a_driver_that_has_not_linked_them() {
     // The programs are there for the first draw that needs them, and nothing is left to do.
     assert_eq!(draw_both(&mut r), first);
     assert_eq!(r.link_kept_sources(&mut |_, _| panic!("no progress")), 0);
+    drop(r);
+    // Programs foretold from a game's files are linked the same way, before any draw: the
+    // vertex program with and without the shader after it, and the fragment program. Their
+    // sources are not kept: whoever foretold them has them.
+    let foretold = dir.join("foretold");
+    let mut r = Renderer::headless_with(1, false).expect("an OpenGL context");
+    assert!(r.keep_programs(&foretold) && r.link_in_background());
+    r.foretell(
+        vec![passing(32).source.clone()],
+        vec![coloured(32).fragment.clone()],
+    );
+    assert_eq!(r.link_kept_sources(&mut |_, _| true), 3);
+    drop(r);
+    assert_eq!(kept_files(&foretold, ".bin").len(), 3);
+    assert_eq!(kept_files(&foretold, ".src").len(), 0);
+    // They are the programs the draws then ask for: only the other two are new.
+    let mut r = Renderer::headless_with(1, false).expect("an OpenGL context");
+    assert!(r.keep_programs(&foretold));
+    assert_eq!(draw_both(&mut r), first);
+    drop(r);
+    assert_eq!(kept_files(&foretold, ".bin").len(), 5);
+    // Told to stop, it asks for no more than it already had.
+    let mut r = Renderer::headless_with(1, false).expect("an OpenGL context");
+    assert!(r.keep_programs(&dir.join("stopped")) && r.link_in_background());
+    r.foretell(
+        Vec::new(),
+        (40..60).map(|id| flat(id).fragment.clone()).collect(),
+    );
+    assert!(r.link_kept_sources(&mut |_, _| false) == 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -7,9 +7,15 @@
 //!   that takes no storage;
 //! - `icon.png`: the title's 48x48 icon, when it has one, enlarged for the library (see
 //!   [`crate::icon`]);
+//! - `foretold.bin`: the graphics programs the game's files foretell (see
+//!   [`kitsune_gpu::pica::foresee`]), which are linked for the device's graphics driver
+//!   before the game is played ([`compile`], and again when a session starts if the driver
+//!   has changed), so that the game does not stop to link them the first time it draws
+//!   with each;
 //! - `port.json`: the manifest (what the library shows, and the versions needed to tell whether
 //!   a port must be generated again);
-//! - later, written by the session: `save.bin` (the game's own save data) and `states/`.
+//! - later, written by the session: `save.bin` (the game's own save data), `states/` and
+//!   `programs/` (the linked graphics programs).
 //!
 //! The directory is built under a temporary name and renamed at the end, so the library never
 //! sees half a port.
@@ -20,6 +26,10 @@ use std::path::{Path, PathBuf};
 
 use kitsune_formats::ncsd::Ncsd;
 use kitsune_formats::{ReadAt, SeekSource};
+use kitsune_gpu::pica::foresee::{Foreseer, Foretold};
+
+/// The file of a port that holds the graphics programs its game's files foretell.
+pub const FORETOLD: &str = "foretold.bin";
 
 /// Version of the port layout. A port with another number has to be generated again.
 pub const PORT_FORMAT: u32 = 1;
@@ -34,8 +44,84 @@ pub enum Stage {
     Executable = 1,
     /// Copying the game data into the library.
     Copy = 2,
+    /// Reading the game's files for the graphics programs it will ask for.
+    Shaders = 3,
     /// Writing the icon and the manifest.
-    Finish = 3,
+    Finish = 4,
+    /// Linking those programs for this device's graphics driver ([`compile`]): not part of
+    /// [`generate`], whoever calls it does this afterwards.
+    Compile = 5,
+}
+
+/// The graphics programs the files of the game in `source` foretell. `progress` is told how
+/// many of the game's files have been read and how many there are, and says whether to go
+/// on; told to stop, this fails.
+pub fn foretell(
+    source: &dyn ReadAt,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<Foretold, String> {
+    let ncch = crate::loader::executable(source)?;
+    let mut foreseer = Foreseer::default();
+    // The game's own code holds material lists too: what it draws without a model.
+    if let Ok(code) = ncch.code(source) {
+        foreseer.take(&code);
+    }
+    // A title without files of its own has only its code.
+    let files = ncch.romfs(source).map(|r| r.files).unwrap_or_default();
+    for (i, file) in files.iter().enumerate() {
+        if !progress(i, files.len()) {
+            return Err("stopped".to_string());
+        }
+        let Ok(size) = usize::try_from(file.size) else {
+            continue;
+        };
+        let mut data = vec![0u8; size];
+        source
+            .read_at(file.offset, &mut data)
+            .map_err(|e| format!("cannot read the game data: {e}"))?;
+        kitsune_formats::unpack::each_piece(&data, &mut |piece| foreseer.take(piece));
+    }
+    progress(files.len(), files.len());
+    Ok(foreseer.foretold())
+}
+
+/// The programs foretold for the port in the directory `port`: those its file holds, or,
+/// for a port made before ports had one (or whose file another version wrote), those read
+/// now from its game data, which are then written there. `progress` as in [`foretell`].
+pub fn foretold(port: &Path, progress: &mut dyn FnMut(usize, usize) -> bool) -> Option<Foretold> {
+    let file = port.join(FORETOLD);
+    let kept = std::fs::read(&file)
+        .ok()
+        .and_then(|bytes| Foretold::from_bytes(&bytes));
+    if kept.is_some() {
+        return kept;
+    }
+    let source = SeekSource::new(File::open(port.join("rom.3ds")).ok()?).ok()?;
+    let foretold = foretell(&source, progress).ok()?;
+    // Written beside and renamed: half a file would read as programs missing.
+    let building = port.join(".foretold.building");
+    let _ = std::fs::write(&building, foretold.to_bytes())
+        .and_then(|()| std::fs::rename(&building, &file));
+    Some(foretold)
+}
+
+/// Links the programs foretold for the port in `port` that this device's graphics driver
+/// has not linked yet, with a renderer of its own (no game is running), and keeps them in
+/// the port. `progress` is told how many are done and of how many, and says whether to go
+/// on. Returns how many were linked; none where the driver gives no linked programs back.
+pub fn compile(port: &Path, progress: &mut dyn FnMut(usize, usize) -> bool) -> usize {
+    let foretold = std::fs::read(port.join(FORETOLD))
+        .ok()
+        .and_then(|bytes| Foretold::from_bytes(&bytes));
+    let Some(foretold) = foretold else { return 0 };
+    let Ok(mut renderer) = kitsune_gl::Renderer::headless_with_outputs(1, false, None) else {
+        return 0;
+    };
+    if !renderer.keep_programs(&port.join("programs")) || !renderer.link_in_background() {
+        return 0;
+    }
+    renderer.foretell(foretold.vertex, foretold.fragment);
+    renderer.link_kept_sources(progress)
 }
 
 /// What the library knows about a port.
@@ -177,6 +263,21 @@ pub fn generate(
             .set_len(source.len())
             .and_then(|()| output.sync_all())
             .map_err(|e| io("cannot write the game data", e))?;
+
+        // What cannot be foretold is linked when the game first draws with it, as before.
+        progress(Stage::Shaders, 0.0);
+        let mut read = |done: usize, total: usize| {
+            progress(Stage::Shaders, done as f32 / total.max(1) as f32);
+            true
+        };
+        if let Ok(foretold) = foretell(&source, &mut read) {
+            std::fs::write(building.join(FORETOLD), foretold.to_bytes()).map_err(|e| {
+                io(
+                    "cannot write the graphics programs (is the storage full?)",
+                    e,
+                )
+            })?;
+        }
 
         progress(Stage::Finish, 0.0);
         if let Some(icon) = &icon {

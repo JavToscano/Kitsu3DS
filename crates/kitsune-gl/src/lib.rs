@@ -348,7 +348,7 @@ struct Staging {
 }
 
 /// A linked program of a draw and where its uniforms are: those of the fragment stage
-/// (`values`, `fog`) or of the stages before it (`constants`, `place`, `depth`). A draw is
+/// (`values`, `fog`) or of the stages before it (`constants`, `bools`, `place`, `depth`). A draw is
 /// made with one of each, joined in a pipeline; where there are no pipelines, with one program
 /// of all its stages.
 #[derive(Clone)]
@@ -357,6 +357,7 @@ struct Part {
     values: Option<glow::UniformLocation>,
     fog: Option<glow::UniformLocation>,
     constants: Option<glow::UniformLocation>,
+    bools: Option<glow::UniformLocation>,
     place: Option<glow::UniformLocation>,
     depth: Option<glow::UniformLocation>,
 }
@@ -438,6 +439,10 @@ fn name_of(parts: &[&[u8]]) -> String {
     format!("{:016x}{:016x}", sums[0], sums[1])
 }
 
+/// Most programs asked of the other threads and not made yet while
+/// [`Renderer::link_kept_sources`] waits.
+const LINKED_AHEAD: usize = 6;
+
 /// How many threads link programs in the background.
 #[cfg(any(target_os = "macos", target_os = "android"))]
 const COMPILERS: usize = 2;
@@ -446,12 +451,12 @@ const COMPILERS: usize = 2;
 const KEPT_MAGIC: &[u8; 8] = b"KITSUPB1";
 
 /// Keeps the linked `program` of `gl`, whose context is current, in `file`, and the
-/// `stages` it was made from beside the others' sources.
+/// `stages` it was made from, if given, beside the others' sources.
 pub(crate) fn keep_program(
     gl: &glow::Context,
     file: &std::path::Path,
     program: glow::Program,
-    stages: &[(u32, String)],
+    stages: Option<&[(u32, String)]>,
 ) {
     // SAFETY: the context is current and the program is a linked program of it.
     let Some(binary) = (unsafe { gl.get_program_binary(program) }) else {
@@ -468,7 +473,9 @@ pub(crate) fn keep_program(
     bytes.extend_from_slice(&binary.format.to_le_bytes());
     bytes.extend_from_slice(&binary.buffer);
     write_whole(file, &bytes);
-    if let Some(source) = source_file(file).filter(|f| !f.exists()) {
+    if let Some(stages) = stages
+        && let Some(source) = source_file(file).filter(|f| !f.exists())
+    {
         write_whole(&source, &source_bytes(stages));
     }
 }
@@ -531,6 +538,8 @@ pub struct Renderer {
     dump: Option<std::path::PathBuf>,
     /// Where linked programs are kept from one run to the next ([`Renderer::keep_programs`]).
     kept_programs: Option<KeptPrograms>,
+    /// The vertex and the fragment programs foretold, until they are linked.
+    foretold: (Vec<String>, Vec<String>),
     /// Where the source of every program asked for is written ([`Renderer::record_programs`]).
     recorded_programs: Option<std::path::PathBuf>,
     /// Contexts that share this one's objects and nobody uses yet.
@@ -753,6 +762,7 @@ impl Renderer {
             outputs: None,
             dump: std::env::var_os("KITSUNE_GL_DUMP_SHADERS").map(Into::into),
             kept_programs: None,
+            foretold: Default::default(),
             recorded_programs: None,
             spare_contexts: Vec::new(),
             compiler: None,
@@ -1104,46 +1114,72 @@ impl Renderer {
     /// its fragment program.
     fn stages(&self, key: compiler::Key, d: &Draw<'_>) -> Stages {
         let header = &self.header;
-        // Only OpenGL asks for it, and only of shaders linked without the fragment shader.
-        let apart = self.pipelines.is_some() && self.profile != Profile::Es3;
-        let per_vertex = if apart { PER_VERTEX } else { "" };
-        let fixed = || {
-            (
-                glow::VERTEX_SHADER,
-                format!("{header}{per_vertex}{VERTEX_SHADER}"),
-            )
-        };
         match (key, &d.host) {
             (compiler::Key::Vertex(_, same_side), Some(h)) => {
-                let define = if same_side {
-                    format!("#define {SAME_SIDE_DEFINE}\n")
-                } else {
-                    String::new()
-                };
-                vec![(
-                    glow::VERTEX_SHADER,
-                    format!("{header}{define}{per_vertex}{}", h.program.source),
-                )]
+                self.vertex_stages(&h.program.source, same_side)
             }
             (compiler::Key::Between, _) => {
-                let per_vertex = if apart { PER_VERTEX_BETWEEN } else { "" };
+                let per_vertex = if self.declares_per_vertex() {
+                    PER_VERTEX_BETWEEN
+                } else {
+                    ""
+                };
                 vec![(
                     glow::GEOMETRY_SHADER,
                     format!("{header}{per_vertex}{SAME_SIDE_SHADER}"),
                 )]
             }
-            (compiler::Key::Fragment(_), _) => {
-                let fragment = (
-                    glow::FRAGMENT_SHADER,
-                    format!("{header}{}", d.program.fragment),
-                );
-                if self.pipelines.is_some() {
-                    vec![fragment]
-                } else {
-                    vec![fixed(), fragment]
-                }
-            }
-            _ => vec![fixed()],
+            (compiler::Key::Fragment(_), _) => self.fragment_stages(&d.program.fragment),
+            _ => vec![self.fixed_vertex()],
+        }
+    }
+
+    /// Whether shaders linked without the fragment shader say which built-in outputs they
+    /// write: only OpenGL (not OpenGL ES) asks for it.
+    fn declares_per_vertex(&self) -> bool {
+        self.pipelines.is_some() && self.profile != Profile::Es3
+    }
+
+    /// The vertex shader of draws whose vertices the processor shaded.
+    fn fixed_vertex(&self) -> (u32, String) {
+        let per_vertex = if self.declares_per_vertex() {
+            PER_VERTEX
+        } else {
+            ""
+        };
+        (
+            glow::VERTEX_SHADER,
+            format!("{}{per_vertex}{VERTEX_SHADER}", self.header),
+        )
+    }
+
+    /// The shaders of the program of a vertex program's `source`, followed or not by the
+    /// shader that brings quaternions to one side.
+    fn vertex_stages(&self, source: &str, same_side: bool) -> Stages {
+        let define = if same_side {
+            format!("#define {SAME_SIDE_DEFINE}\n")
+        } else {
+            String::new()
+        };
+        let per_vertex = if self.declares_per_vertex() {
+            PER_VERTEX
+        } else {
+            ""
+        };
+        vec![(
+            glow::VERTEX_SHADER,
+            format!("{}{define}{per_vertex}{source}", self.header),
+        )]
+    }
+
+    /// The shaders of the program of a fragment program's `source`: where there are no
+    /// pipelines, with the fixed vertex shader.
+    fn fragment_stages(&self, source: &str) -> Stages {
+        let fragment = (glow::FRAGMENT_SHADER, format!("{}{source}", self.header));
+        if self.pipelines.is_some() {
+            vec![fragment]
+        } else {
+            vec![self.fixed_vertex(), fragment]
         }
     }
 
@@ -1183,6 +1219,7 @@ impl Renderer {
                 key,
                 stages,
                 file,
+                keep_source: true,
                 separable: self.pipelines,
             };
             let job = match &self.compiler {
@@ -1361,12 +1398,20 @@ impl Renderer {
             .then(|| dir.to_path_buf());
     }
 
-    /// Links, on the other threads, every program whose source is kept and that this driver
-    /// has not linked yet (after a new driver or a new version of this renderer, all of
-    /// them), and waits for them; `progress` is told how many are done and how many there
-    /// are, before the first and after each. Nothing is drawn meanwhile. Returns how many
-    /// were linked. Without [`Renderer::link_in_background`] it does nothing.
-    pub fn link_kept_sources(&mut self, progress: &mut dyn FnMut(usize, usize)) -> usize {
+    /// Takes in the programs a game's files foretell (the source of each vertex program and
+    /// of each fragment program, as a draw would bring it): [`Renderer::link_kept_sources`]
+    /// links them too.
+    pub fn foretell(&mut self, vertex: Vec<String>, fragment: Vec<String>) {
+        self.foretold = (vertex, fragment);
+    }
+
+    /// Links, on the other threads, every program whose source is kept or was foretold and
+    /// that this driver has not linked yet (after a new driver or a new version of this
+    /// renderer, all of them), and waits for them; `progress` is told how many are done and
+    /// how many there are, before the first and after each, and says whether to go on.
+    /// Nothing is drawn meanwhile. Returns how many were linked. Without
+    /// [`Renderer::link_in_background`] it does nothing.
+    pub fn link_kept_sources(&mut self, progress: &mut dyn FnMut(usize, usize) -> bool) -> usize {
         let Some(sources) = self.kept_programs.as_ref().map(|k| k.sources.clone()) else {
             return 0;
         };
@@ -1374,7 +1419,21 @@ impl Renderer {
             return 0;
         }
         let now = std::time::SystemTime::now();
+        // Each with whether its source is to be kept.
         let mut jobs = Vec::new();
+        let (vertex, fragment) = std::mem::take(&mut self.foretold);
+        let mut foretold: Vec<Stages> = Vec::new();
+        if self.host.is_some() {
+            for source in &vertex {
+                foretold.extend([false, true].map(|same| self.vertex_stages(source, same)));
+            }
+        }
+        foretold.extend(fragment.iter().map(|source| self.fragment_stages(source)));
+        for stages in foretold {
+            if let Some(file) = self.kept_file(&stages).filter(|f| !f.exists()) {
+                jobs.push((file, stages, false));
+            }
+        }
         for entry in std::fs::read_dir(&sources).into_iter().flatten().flatten() {
             let path = entry.path();
             let stale = entry
@@ -1391,7 +1450,7 @@ impl Renderer {
             match (stages, file) {
                 (Some(stages), Some(file)) if named && !stale => {
                     if !file.exists() {
-                        jobs.push((file, stages));
+                        jobs.push((file, stages, true));
                     }
                 }
                 _ => {
@@ -1403,21 +1462,31 @@ impl Renderer {
         if total == 0 {
             return 0;
         }
-        progress(0, total);
-        let mut asked = 0;
-        for (i, (file, stages)) in jobs.into_iter().enumerate() {
-            let job = compiler::Job {
-                key: compiler::Key::Kept(i),
-                stages,
-                file: Some(file),
-                separable: self.pipelines,
-            };
-            if self.compiler.as_ref().is_some_and(|c| c.make(job).is_ok()) {
-                asked += 1;
-            }
+        if !progress(0, total) {
+            return 0;
         }
-        let mut done = 0;
-        while done < asked {
+        let mut jobs = jobs.into_iter().enumerate();
+        let (mut asked, mut done, mut go_on) = (0, 0, true);
+        loop {
+            // A few at a time, so that being told to stop leaves little still to be made.
+            while go_on && asked < done + LINKED_AHEAD {
+                let Some((i, (file, stages, keep_source))) = jobs.next() else {
+                    break;
+                };
+                let job = compiler::Job {
+                    key: compiler::Key::Kept(i),
+                    stages,
+                    file: Some(file),
+                    keep_source,
+                    separable: self.pipelines,
+                };
+                if self.compiler.as_ref().is_some_and(|c| c.make(job).is_ok()) {
+                    asked += 1;
+                }
+            }
+            if done >= asked {
+                break;
+            }
             // A driver that takes this long over one program has stopped answering.
             let Some((key, program)) = self
                 .compiler
@@ -1437,7 +1506,7 @@ impl Renderer {
                         unsafe { self.gl.delete_program(program) };
                     }
                     done += 1;
-                    progress(done, total);
+                    go_on &= progress(done, total);
                 }
                 other => self.arrived(other, program),
             }
@@ -1526,6 +1595,7 @@ impl Renderer {
                 values: gl.get_uniform_location(program, "u"),
                 fog: gl.get_uniform_location(program, "fog_lut"),
                 constants: gl.get_uniform_location(program, "c"),
+                bools: gl.get_uniform_location(program, "bools"),
                 place: gl.get_uniform_location(program, "place"),
                 depth: gl.get_uniform_location(program, "depth"),
             }
@@ -2329,6 +2399,12 @@ impl Renderer {
             }
             if let (Some(h), Some((vertex_array, vertex_buffer))) = (host, objects) {
                 set(&vertex, &vertex.constants, 4, h.constants.as_flattened());
+                if apart {
+                    let at = vertex.bools.as_ref();
+                    gl.program_uniform_1_i32(vertex.program, at, h.bools.into());
+                } else {
+                    gl.uniform_1_i32(vertex.bools.as_ref(), h.bools.into());
+                }
                 set(&vertex, &vertex.place, 4, &h.place);
                 set(&vertex, &vertex.depth, 3, &h.depth);
                 gl.bind_vertex_array(Some(vertex_array));
@@ -2777,8 +2853,15 @@ impl Renderer {
 pub struct Shared(Arc<Mutex<Renderer>>);
 
 impl Shared {
-    /// [`Renderer::link_kept_sources`] on the renderer inside.
-    pub fn link_kept_sources(&self, progress: &mut dyn FnMut(usize, usize)) -> usize {
+    /// [`Renderer::foretell`] on the renderer inside.
+    pub fn foretell(&self, vertex: Vec<String>, fragment: Vec<String>) {
+        if let Ok(mut r) = self.0.lock() {
+            r.foretell(vertex, fragment);
+        }
+    }
+
+    /// [`Renderer::link_kept_sources`].
+    pub fn link_kept_sources(&self, progress: &mut dyn FnMut(usize, usize) -> bool) -> usize {
         self.0
             .lock()
             .map_or(0, |mut r| r.link_kept_sources(progress))

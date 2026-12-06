@@ -61,7 +61,8 @@ fn failure(message: &str) -> String {
 
 /// `generatePort(fd: Int, library: String, listener: PortListener): String`
 ///
-/// Generates a port from the open file `fd`, which this call takes over and closes. Calls
+/// Generates a port from the open file `fd`, which this call takes over and closes, and links
+/// the graphics programs foretold for it. Calls
 /// `listener.onProgress(stage: Int, fraction: Float)` on the calling thread. Returns JSON:
 /// `{"ok":true,"dir":...}` or `{"ok":false,"error":...}`.
 // SAFETY: the exported name is the one the Java virtual machine looks up for
@@ -104,10 +105,18 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_generatePort<'local>(
             }
         };
         match port::generate(file, std::path::Path::new(&library), &mut progress) {
-            Ok((dir, _)) => format!(
-                "{{\"ok\":true,\"dir\":{}}}",
-                json_string(&dir.to_string_lossy())
-            ),
+            Ok((dir, _)) => {
+                // The port is whole already: what is not linked now is when it is opened.
+                progress(port::Stage::Compile, 0.0);
+                port::compile(&dir, &mut |done, total| {
+                    progress(port::Stage::Compile, done as f32 / total.max(1) as f32);
+                    true
+                });
+                format!(
+                    "{{\"ok\":true,\"dir\":{}}}",
+                    json_string(&dir.to_string_lossy())
+                )
+            }
             Err(e) => failure(&e),
         }
     }))
@@ -350,7 +359,8 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionCommand<'local>(
 /// `sessionStatus(id: Long): String`
 ///
 /// JSON: `{"running":bool,"stopped":string|null,"speed":number,"frame":number,
-/// "renderer":string,"notice":string|null,"preparing":[done,total]|null}`.
+/// "renderer":string,"notice":string|null,"preparing":[done,total]|null,
+/// "reading":[done,total]|null}`.
 // SAFETY: the exported name is the one the Java virtual machine looks up for
 // `org.kitsu3ds.app.Native.sessionStatus`; nothing else in the process defines it.
 #[unsafe(no_mangle)]
@@ -362,17 +372,20 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionStatus<'local>(
     let result = catch_unwind(|| {
         let status = session(id).and_then(|s| s.lock().ok().map(|s| s.status()));
         let optional = |s: &Option<String>| s.as_deref().map_or("null".to_string(), json_string);
+        let pair = |p: Option<(usize, usize)>| {
+            p.map_or("null".to_string(), |(done, total)| format!("[{done},{total}]"))
+        };
         match status {
             Some(s) => format!(
-                "{{\"running\":{},\"stopped\":{},\"speed\":{:.3},\"frame\":{},\"renderer\":{},\"notice\":{},\"preparing\":{}}}",
+                "{{\"running\":{},\"stopped\":{},\"speed\":{:.3},\"frame\":{},\"renderer\":{},\"notice\":{},\"preparing\":{},\"reading\":{}}}",
                 s.stopped.is_none(),
                 optional(&s.stopped),
                 s.speed,
                 s.frame,
                 json_string(&s.renderer),
                 optional(&s.notice),
-                s.preparing
-                    .map_or("null".to_string(), |(done, total)| format!("[{done},{total}]"))
+                pair(s.preparing),
+                pair(s.reading)
             ),
             None => "{\"running\":false,\"stopped\":\"no such session\",\"speed\":0,\"frame\":0,\"renderer\":\"\",\"notice\":null}".to_string(),
         }

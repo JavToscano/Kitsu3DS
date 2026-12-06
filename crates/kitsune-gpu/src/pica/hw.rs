@@ -225,6 +225,8 @@ pub struct HostVertices<'a> {
     pub program: &'a Arc<VertexProgram>,
     /// Values of the program's `c` array.
     pub constants: &'a [[f32; 4]; 96],
+    /// Value of the program's `bools`.
+    pub bools: u16,
     /// Value of the program's `place`.
     pub place: [f32; 4],
     /// Value of the program's `depth`.
@@ -466,6 +468,7 @@ struct Shaded {
 struct HostShaded {
     program: Arc<VertexProgram>,
     constants: Box<[[f32; 4]; 96]>,
+    bools: u16,
     /// The registers as floats, or (with `stored`) the game's vertex buffers.
     inputs: Vec<f32>,
     stored: Option<(Vec<u8>, Vec<HostInput>)>,
@@ -1436,6 +1439,7 @@ impl Pica {
             host: shaded.host.as_ref().map(|h| HostVertices {
                 program: &h.program,
                 constants: &h.constants,
+                bools: h.bools,
                 place,
                 depth: [depth[0], depth[1], f32::from(u8::from(st.w_buffer))],
                 inputs: match &h.stored {
@@ -1929,6 +1933,7 @@ fn host_vertices(job: &mut GeometryJob, program: Arc<VertexProgram>) -> HostShad
     HostShaded {
         program,
         constants: Box::new(job.shader.float_uniforms),
+        bools: job.shader.bool_uniforms,
         inputs,
         stored,
         indices,

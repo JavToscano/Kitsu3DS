@@ -708,33 +708,33 @@ struct ProgramKey {
     code: [u32; crate::shader::MAX_CODE],
     desc: [u32; crate::shader::MAX_DESC],
     entry: usize,
-    bools: u16,
+    /// The boolean constants, for a program whose text is only for them.
+    bools: Option<u16>,
     ints: [[u8; 4]; 4],
 }
 
 impl ProgramKey {
-    fn of(shader: &Shader) -> Self {
+    fn of(shader: &Shader, any_bools: bool) -> Self {
         Self {
             code: shader.code,
             desc: shader.desc,
             entry: shader.entry,
-            bools: shader.bool_uniforms,
+            bools: (!any_bools).then_some(shader.bool_uniforms),
             ints: shader.int_uniforms,
         }
     }
 
     fn is(&self, shader: &Shader) -> bool {
-        self.code == shader.code
-            && self.desc == shader.desc
+        self.bools.is_none_or(|bools| bools == shader.bool_uniforms)
             && self.entry == shader.entry
-            && self.bools == shader.bool_uniforms
             && self.ints == shader.int_uniforms
+            && self.code == shader.code
+            && self.desc == shader.desc
     }
 
     fn hash(shader: &Shader) -> u64 {
-        let mut h = (shader.entry as u64) << 48
-            | u64::from(shader.bool_uniforms) << 32
-            | u64::from(u32::from_le_bytes(shader.int_uniforms[0]));
+        let mut h =
+            (shader.entry as u64) << 48 | u64::from(u32::from_le_bytes(shader.int_uniforms[0]));
         for i in &shader.int_uniforms[1..] {
             h = (h ^ u64::from(u32::from_le_bytes(*i))).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }
@@ -789,7 +789,7 @@ impl NativePrograms {
                 self.count = 0;
             }
             let entry = (
-                Arc::new(ProgramKey::of(shader)),
+                Arc::new(ProgramKey::of(shader, false)),
                 shader.native().map(Arc::new),
             );
             self.known.entry(hash).or_default().push(entry.clone());
@@ -855,7 +855,9 @@ impl HostPrograms {
         let entry = found.unwrap_or_else(|| {
             let program = vertex_glsl::VertexProgram::new(shader, map, self.made).map(Arc::new);
             self.made += 1;
-            let entry = (Arc::new(ProgramKey::of(shader)), *map, program);
+            // One the translator refused is refused for these constants only.
+            let any_bools = program.as_ref().is_some_and(|p| p.any_bools);
+            let entry = (Arc::new(ProgramKey::of(shader, any_bools)), *map, program);
             self.known.entry(hash).or_default().push(entry.clone());
             entry
         });

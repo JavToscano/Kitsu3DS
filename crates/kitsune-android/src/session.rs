@@ -59,6 +59,10 @@ pub struct Status {
     /// While the game waits for the graphics programs kept in the port to be linked again
     /// (after a new driver or a new version of the app): how many are done, and of how many.
     pub preparing: Option<(usize, usize)>,
+    /// While the game waits for its files to be read for the graphics programs they foretell
+    /// (once, for a port made before ports kept them): how many files are read, and of how
+    /// many.
+    pub reading: Option<(usize, usize)>,
 }
 
 /// What the app tells the emulation thread.
@@ -260,6 +264,8 @@ struct Machine {
     renderer: String,
     /// The renderer, until the programs kept in the port have been seen to.
     programs: Option<kitsune_gl::Shared>,
+    /// The port's directory.
+    port: Option<PathBuf>,
 }
 
 /// What the profile and the translator had counted after the frame before
@@ -389,6 +395,7 @@ impl Machine {
             frame: 0,
             renderer,
             programs,
+            port: config.rom.parent().map(Path::to_path_buf),
         };
         if let Some(state) = &config.state {
             machine.load_state(state)?;
@@ -421,15 +428,31 @@ impl Machine {
 
     /// Runs frames until told to quit or until the emulation stops; returns why.
     fn run(mut self, control: &Mutex<Control>, status: &Mutex<Status>) -> String {
-        // Programs whose source the port keeps and that this driver has not linked are
-        // linked before the first frame, all at once: met one by one while playing, each
-        // would show late.
+        // Programs the game's files foretell, and those whose source the port keeps, that
+        // this driver has not linked are linked before the first frame, all at once: met one
+        // by one while playing, each would show late.
         if let Some(renderer) = self.programs.take() {
+            let going = || control.lock().is_ok_and(|c| !c.quit);
             let started = Instant::now();
+            let foretold = self.port.as_deref().and_then(|port| {
+                crate::port::foretold(port, &mut |done, total| {
+                    if let Ok(mut s) = status.lock() {
+                        s.reading = Some((done, total));
+                    }
+                    going()
+                })
+            });
+            if let Ok(mut s) = status.lock() {
+                s.reading = None;
+            }
+            if let Some(foretold) = foretold {
+                renderer.foretell(foretold.vertex, foretold.fragment);
+            }
             let linked = renderer.link_kept_sources(&mut |done, total| {
                 if let Ok(mut s) = status.lock() {
                     s.preparing = Some((done, total));
                 }
+                going()
             });
             if linked > 0 && std::env::var_os("KITSUNE_HITCH_LOG").is_some() {
                 let ms = started.elapsed().as_secs_f64() * 1e3;

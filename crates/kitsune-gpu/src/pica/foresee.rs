@@ -106,6 +106,58 @@ pub struct Foreseer {
     shaders: Vec<(Shader, Vec<Entry>)>,
     /// The boolean constants of the meshes noted.
     bools: BTreeSet<u16>,
+    /// The fragment programs of the materials taken in.
+    fragments: BTreeSet<String>,
+}
+
+/// The programs a game's files foretell: the text of each as a draw would ask for it (a
+/// [`VertexProgram`]'s source, a [`super::hw::Program`]'s fragment shader).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Foretold {
+    /// Vertex programs.
+    pub vertex: Vec<String>,
+    /// Fragment programs.
+    pub fragment: Vec<String>,
+}
+
+/// What a file of foretold programs starts with. The number goes up whenever the text of
+/// the programs made here changes: what an earlier version foretold is then of no use.
+const FORETOLD_MAGIC: &[u8; 8] = b"KITSUFT1";
+
+impl Foretold {
+    /// The programs as the bytes of a file: for each, its stage (0 for a vertex program, 1
+    /// for a fragment program) and the length of its text as 32-bit numbers, and the text.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = FORETOLD_MAGIC.to_vec();
+        for (stage, texts) in [(0u32, &self.vertex), (1, &self.fragment)] {
+            for text in texts {
+                bytes.extend_from_slice(&stage.to_le_bytes());
+                bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(text.as_bytes());
+            }
+        }
+        bytes
+    }
+
+    /// The programs in the bytes of such a file; `None` if it is not one of this version,
+    /// or is cut short.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut rest = bytes.strip_prefix(FORETOLD_MAGIC)?;
+        let mut foretold = Self::default();
+        while !rest.is_empty() {
+            let (stage, after) = rest.split_first_chunk::<4>()?;
+            let (len, after) = after.split_first_chunk::<4>()?;
+            let len = u32::from_le_bytes(*len) as usize;
+            let text = String::from_utf8(after.get(..len)?.to_vec()).ok()?;
+            match u32::from_le_bytes(*stage) {
+                0 => foretold.vertex.push(text),
+                1 => foretold.fragment.push(text),
+                _ => return None,
+            }
+            rest = &after[len..];
+        }
+        Some(foretold)
+    }
 }
 
 impl Default for Foreseer {
@@ -115,6 +167,7 @@ impl Default for Foreseer {
             texture: Arc::new(Texture::new(TextureFormat::Rgba8, 8, 8, vec![0; 256])),
             shaders: Vec::new(),
             bools: BTreeSet::new(),
+            fragments: BTreeSet::new(),
         }
     }
 }
@@ -278,8 +331,13 @@ impl Foreseer {
                     shader.int_uniforms = entry.ints;
                     for &mesh in bools.iter() {
                         shader.bool_uniforms = mesh;
-                        if let Some(p) = VertexProgram::new(&shader, &entry.map, 0) {
-                            programs.insert(p.source);
+                        let Some(p) = VertexProgram::new(&shader, &entry.map, 0) else {
+                            continue;
+                        };
+                        programs.insert(p.source);
+                        // One text for whatever the constants are.
+                        if p.any_bools {
+                            break;
                         }
                     }
                 }
@@ -291,6 +349,24 @@ impl Foreseer {
 }
 
 impl Foreseer {
+    /// Takes in a piece of a game's files: its materials, shader files and meshes.
+    pub fn take(&mut self, data: &[u8]) {
+        let mut fragments = std::mem::take(&mut self.fragments);
+        self.fragment_programs(data, &mut fragments);
+        self.fragments = fragments;
+        self.note(data);
+    }
+
+    /// The programs of everything taken in.
+    pub fn foretold(&self) -> Foretold {
+        let mut vertex = BTreeSet::new();
+        self.every_vertex_program(&mut vertex);
+        Foretold {
+            vertex: vertex.into_iter().collect(),
+            fragment: self.fragments.iter().cloned().collect(),
+        }
+    }
+
     /// Takes in the shader files and the meshes of `data`, for
     /// [`Foreseer::every_vertex_program`]: a mesh need not be in the file its shader is in.
     pub fn note(&mut self, data: &[u8]) {
@@ -316,8 +392,9 @@ impl Foreseer {
         }
     }
 
-    /// Every vertex program of the shader files noted, with the boolean constants of every
-    /// mesh noted, under one light and under two.
+    /// Every vertex program of the shader files noted, under one light and under two; those
+    /// whose text is for given boolean constants only, with the constants of every mesh
+    /// noted.
     pub fn every_vertex_program(&self, programs: &mut BTreeSet<String>) {
         for (shader, entries) in &self.shaders {
             let mut shader = shader.clone();
@@ -328,8 +405,12 @@ impl Foreseer {
                     shader.int_uniforms[0] = first;
                     for &mesh in &self.bools {
                         shader.bool_uniforms = mesh;
-                        if let Some(p) = VertexProgram::new(&shader, &entry.map, 0) {
-                            programs.insert(p.source);
+                        let Some(p) = VertexProgram::new(&shader, &entry.map, 0) else {
+                            continue;
+                        };
+                        programs.insert(p.source);
+                        if p.any_bools {
+                            break;
                         }
                     }
                 }
@@ -437,5 +518,16 @@ mod tests {
         assert_eq!(every, programs);
         // A file cut short gives nothing.
         assert_eq!(foreseer.vertex_programs(&shader()[..80], &mut every), 0);
+        // All of it at once, and through the bytes of a file.
+        let mut foreseer = Foreseer::default();
+        foreseer.take(&data);
+        foreseer.take(&file(0));
+        let foretold = foreseer.foretold();
+        assert_eq!(foretold.vertex, programs.into_iter().collect::<Vec<_>>());
+        assert_eq!(foretold.fragment.len(), 1);
+        let bytes = foretold.to_bytes();
+        assert_eq!(Foretold::from_bytes(&bytes), Some(foretold));
+        assert_eq!(Foretold::from_bytes(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(Foretold::from_bytes(b"KITSUFT0"), None);
     }
 }

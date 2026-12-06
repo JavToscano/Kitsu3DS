@@ -229,9 +229,47 @@ completarse porque lo caro son los programas de vértices (unos 85 ms cada uno, 
 controlador no los enlaza en paralelo): eso es lo que desaparece cuando se compilen al
 generar el port. Temperatura en sesión larga y partida real por escenas nuevas: **Pendiente**.
 
-Queda además compilar al generar el port y leer lo que no viene en listas (interfaz,
-`CGFX`, efectos). Nada de esto está aún en la app: el port sigue guardando solo lo que el
-juego pide al correr.
+**Hecho: el port prevé sus programas y los compila antes de jugar.**
+
+- *Un solo texto por sombreador de vértices.* Las constantes booleanas, que eligen qué
+  instrucciones corren, eran texto del programa (un programa por cada combinación de cada
+  malla); ahora son un valor (`bools`) que el programa prueba. Un sombreador que no se puede
+  escribir así (un salto hacia atrás que sus constantes nunca toman) se sigue escribiendo
+  para las constantes que tiene. El cartucho de prueba pasa de **2.437 programas de vértices
+  previstos a 107**. Imagen en el Mac: los 54 estados locales dan el mismo estado tras 60
+  fotogramas y las capturas de 8 de ellos a 300 fotogramas son iguales byte a byte.
+- *Al generar el port* se leen los archivos del juego y se escribe `foretold.bin` (9 MB en
+  el de prueba: 107 programas de vértices y 2.176 de fragmentos), y después se enlazan para
+  el controlador del dispositivo (`port::compile`), con dos etapas nuevas en la pantalla de
+  generación ("Leer los sombreadores del juego", "Compilar los sombreadores"). Generar un
+  port desde la app con estas etapas: **Pendiente** (probado en el Mac con la prueba del
+  volcado real, que también los enlaza).
+- *Al abrir un juego* se enlaza lo previsto que el controlador aún no tenga (tras una
+  actualización, todo otra vez), con el aviso "Compilando sombreadores: N de M…". Un port
+  anterior, sin `foretold.bin`, lo escribe la primera vez ("Leyendo los sombreadores del
+  juego…"). Salir a mitad no pierde lo ya enlazado.
+
+Medido en el AYN Thor con el port que ya había (sin `foretold.bin`):
+
+| | |
+|---|---|
+| Leer los archivos del juego (una vez) | menos de 25 s |
+| Enlazar 2.374 programas, primera vez | 165 s en total con la lectura |
+| Enlazar 2.390 tras borrar los guardados | 149 s |
+| Espacio de los programas enlazados | 23 MB |
+| Abrir después | sin espera |
+
+Con solo lo previsto en el port (carpeta de programas borrada y vuelta a enlazar), al cargar
+diez estados locales el juego pidió además: 21 programas en la escena reanudada, 4 en
+combate, 6 en L7, ninguno en otros cuatro, 2 en Villa Raíz y 24 en el título y en el vídeo
+de entrada. Peor fotograma al cargar cada estado: 39 a 89 ms (ya no hay segundos de
+enlace). Lo que falta es lo que no viene en listas de material: interfaz, `CGFX`, efectos.
+Velocidad 1,0 en los seis estados medidos; coste del sombreador de vértices único, misma
+medición de 10 s: combate (ruta con cartel) CPU 62 % → 62 %, GPU 13,3 % → 14,0 %; L7 60 % →
+59 % y 10,3 % → 11,1 %. Imagen mirada en seis estados: correcta. Temperatura en sesión
+larga y partida real por escenas nuevas: **Pendiente**.
+
+Queda leer lo que no viene en listas (interfaz, `CGFX`, efectos).
 
 **Ajustes del juego que no se aplicaban.** En un dispositivo de dos pantallas la app enviaba
 siempre una pantalla del juego a cada display e ignoraba el diseño elegido y los controles

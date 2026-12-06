@@ -34,6 +34,8 @@ pub(crate) struct Job {
     pub stages: Vec<(u32, String)>,
     /// Where to keep the linked program, if programs are kept.
     pub file: Option<PathBuf>,
+    /// Whether its source is kept too (not that of a program foretold, which the port has).
+    pub keep_source: bool,
     /// What links it for use in a pipeline; without, it is linked as a program of its own.
     pub separable: Option<crate::pipeline::Functions>,
 }
@@ -175,7 +177,8 @@ pub(crate) fn make(
             return None;
         }
         if let Some(file) = &job.file {
-            crate::keep_program(gl, file, program, &job.stages);
+            let stages = job.keep_source.then_some(job.stages.as_slice());
+            crate::keep_program(gl, file, program, stages);
         }
         Some(program)
     }

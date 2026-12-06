@@ -175,6 +175,7 @@ fun rememberStatus(state: AppState, session: GameSession): SessionStatus {
 
 /** The line under the toolbar: speed when it is not the console's (the device cannot keep up, or fast forward is on), and save/load results. */
 fun statusLine(status: SessionStatus): String? = when {
+    status.reading != null -> "Leyendo los sombreadores del juego: ${status.reading.first} de ${status.reading.second}…"
     status.preparing != null -> "Compilando sombreadores: ${status.preparing.first} de ${status.preparing.second}…"
     status.notice == "saved" -> "Estado guardado"
     status.notice == "loaded" -> "Estado cargado"

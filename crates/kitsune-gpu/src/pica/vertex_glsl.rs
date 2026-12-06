@@ -5,10 +5,13 @@
 //! does the same with the host's floats, which are not the console's in every corner (see the
 //! ADR), so a draw shaded this way is close to the executor's and not equal to it.
 //!
-//! As in `kitsune_jit::shader`, what a program's calls, branches on boolean constants and loops
-//! do is known when it is translated and followed then. Comparisons of numbers become `if`;
-//! a jump forwards that depends on one becomes a flag, and what it jumps over runs only if
-//! the flag is not set. A program that uses what is not translated (a geometry shader's
+//! What a program's calls and loops do is known when it is translated and followed then.
+//! Comparisons of numbers and tests of boolean constants become `if`; a jump forwards that
+//! depends on one becomes a flag, and what it jumps over runs only if the flag is not set.
+//! The boolean constants are a value of the program (`bools`), so the meshes that differ
+//! only in them share one text. A program that cannot be written so (a jump backwards that
+//! its constants never take) is written for the constants it has, following them here, as
+//! `kitsune_jit::shader` does. A program that uses what is not translated (a geometry shader's
 //! instructions, three rare operations, a jump backwards or into the middle of a branch) is
 //! refused, and the draw is shaded on the processor as before.
 //!
@@ -29,18 +32,24 @@ pub struct VertexProgram {
     pub id: u64,
     /// The shader, without its `#version` line. Inputs: the registers of `inputs`, each a
     /// `vec4` at the location of its place in that list. Uniforms: `c[96]` (the float
-    /// constants), `place` and `depth` (see [`super::hw::HostVertices`]). Outputs: those of
+    /// constants), `bools` (the boolean constants, a bit each), `place` and `depth` (see
+    /// [`super::hw::HostVertices`]). Outputs: those of
     /// [`super::hw::VERTEX_SHADER`]; with `KITSUNE_SAME_SIDE` defined they are named `g_`
     /// instead of `v_`, for a geometry shader in between.
     pub source: String,
     /// The input registers the program reads, in ascending order.
     pub inputs: Vec<u8>,
+    /// Whether the text is for any boolean constants, and not only for those the shader had
+    /// when it was made.
+    pub any_bools: bool,
 }
 
 struct Refused;
 
 struct Translator<'a> {
     sh: &'a Shader,
+    /// Whether the boolean constants are followed here, or else tested by the program.
+    fixed_bools: bool,
     out: String,
     /// The loop counter, when it is known here.
     al: Option<i32>,
@@ -151,6 +160,60 @@ impl Translator<'_> {
         }
     }
 
+    /// The test of boolean constant `n` in the program.
+    fn constant(n: u32) -> String {
+        format!("(bools & {}) != 0", 1u32 << n)
+    }
+
+    /// Translates the instructions from `start` up to `end` as what runs if `condition`
+    /// holds, and those from `other` up to `last` as what runs if not.
+    fn either(
+        &mut self,
+        condition: &str,
+        (start, end): (usize, usize),
+        (other, last): (usize, usize),
+    ) -> Result<(), Refused> {
+        self.line(&format!("if ({condition}) {{"));
+        let before = self.al;
+        self.branches += 1;
+        self.range(start, end)?;
+        let after = self.al;
+        if other < last {
+            self.line("} else {");
+            self.al = before;
+            self.range(other, last)?;
+        } else {
+            self.al = before;
+        }
+        self.branches -= 1;
+        self.line("}");
+        if self.al != after {
+            self.al = None;
+        }
+        Ok(())
+    }
+
+    /// A jump to `target` if `condition` holds: what follows, up to where it lands, is
+    /// guarded by a flag. Returns what to note in the range's list of jumps.
+    fn jump(
+        &mut self,
+        condition: &str,
+        pc: usize,
+        target: usize,
+        end: usize,
+    ) -> Result<(usize, usize, Option<i32>), Refused> {
+        if target <= pc {
+            return Err(Refused);
+        }
+        let flag = self.flags;
+        self.flags += 1;
+        self.guards += 1;
+        self.line(&format!("j{flag} = {condition};"));
+        self.line(&format!("if (!j{flag}) {{"));
+        // (One that lands past this range lands at its end.)
+        Ok((target.min(end), flag, self.al))
+    }
+
     /// Leaves the innermost loop, or the program if there is none.
     fn leave(&self) -> &'static str {
         if self.loops > 0 { "break;" } else { "return;" }
@@ -194,7 +257,8 @@ impl Translator<'_> {
             let w = self.sh.code[pc];
             let op = w >> 26;
             let (target, num) = (((w >> 10) & 0xFFF) as usize, (w & 0xFF) as usize);
-            let uniform = self.sh.bool_uniforms >> ((w >> 22) & 0xF) & 1 != 0;
+            let bit = (w >> 22) & 0xF;
+            let uniform = self.sh.bool_uniforms >> bit & 1 != 0;
             // An instruction that takes others with it (a branch, a loop) goes on after
             // them: no jump may land in between.
             let whole = |next: usize| {
@@ -222,20 +286,22 @@ impl Translator<'_> {
                 }
                 0x24 => self.range(target, target + num)?,
                 0x25 => {
-                    self.line(&format!("if ({}) {{", Self::condition(w)));
-                    let before = self.al;
-                    self.branches += 1;
-                    self.range(target, target + num)?;
-                    self.branches -= 1;
-                    self.line("}");
-                    if self.al != before {
-                        self.al = None;
-                    }
+                    self.either(&Self::condition(w), (target, target + num), (0, 0))?;
+                }
+                0x26 if !self.fixed_bools => {
+                    self.either(&Self::constant(bit), (target, target + num), (0, 0))?;
                 }
                 0x26 => {
                     if uniform {
                         self.range(target, target + num)?;
                     }
+                }
+                0x27 if !self.fixed_bools => {
+                    whole(target + num)?;
+                    let condition = Self::constant(bit);
+                    self.either(&condition, (pc + 1, target), (target, target + num))?;
+                    pc = target + num;
+                    continue;
                 }
                 0x27 => {
                     whole(target + num)?;
@@ -249,18 +315,8 @@ impl Translator<'_> {
                 }
                 0x28 => {
                     whole(target + num)?;
-                    self.line(&format!("if ({}) {{", Self::condition(w)));
-                    let before = self.al;
-                    self.branches += 1;
-                    self.range(pc + 1, target)?;
-                    self.line("} else {");
-                    let after = std::mem::replace(&mut self.al, before);
-                    self.range(target, target + num)?;
-                    self.branches -= 1;
-                    self.line("}");
-                    if self.al != after {
-                        self.al = None;
-                    }
+                    let condition = Self::condition(w);
+                    self.either(&condition, (pc + 1, target), (target, target + num))?;
                     pc = target + num;
                     continue;
                 }
@@ -291,16 +347,18 @@ impl Translator<'_> {
                 // Geometry shaders stay with the processor.
                 0x2A | 0x2B => return Err(Refused),
                 0x2C => {
-                    if target <= pc {
-                        return Err(Refused);
-                    }
-                    let flag = self.flags;
-                    self.flags += 1;
-                    self.guards += 1;
-                    self.line(&format!("j{flag} = {};", Self::condition(w)));
-                    self.line(&format!("if (!j{flag}) {{"));
-                    // (One that lands past this range lands at its end.)
-                    over.push((target.min(end), flag, self.al));
+                    let jump = self.jump(&Self::condition(w), pc, target, end)?;
+                    over.push(jump);
+                }
+                // Bit 0 of NUM inverts the test.
+                0x2D if !self.fixed_bools => {
+                    let condition = if num & 1 != 0 {
+                        format!("!({})", Self::constant(bit))
+                    } else {
+                        Self::constant(bit)
+                    };
+                    let jump = self.jump(&condition, pc, target, end)?;
+                    over.push(jump);
                 }
                 0x2D => {
                     // Bit 0 of NUM inverts the test. A jump forwards skips what is in between,
@@ -438,6 +496,7 @@ impl Translator<'_> {
 /// zero is infinity).
 const PRELUDE: &str = "\
 uniform vec4 c[96];
+uniform int bools;
 uniform vec4 place;
 uniform vec3 depth;
 precise vec4 r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15;
@@ -569,17 +628,18 @@ const PLACEMENT: &str = "\
 ";
 
 impl VertexProgram {
-    /// The program of `shader` as it is now (with its boolean and integer constants) and the
-    /// output map `map` (GPUREG_SH_OUTMAP_O0 to O6), as GLSL; `None` if it uses what is not
-    /// translated.
+    /// The program of `shader` with its integer constants as they are now and the output
+    /// map `map` (GPUREG_SH_OUTMAP_O0 to O6), as GLSL: for any boolean constants if it can
+    /// be written so, else for those it has now. `None` if it uses what is not translated.
     pub fn new(shader: &Shader, map: &[u32; 7], id: u64) -> Option<Self> {
-        translate(shader, map, id)
+        translate(shader, map, id, false).or_else(|| translate(shader, map, id, true))
     }
 }
 
-fn translate(shader: &Shader, map: &[u32; 7], id: u64) -> Option<VertexProgram> {
+fn translate(shader: &Shader, map: &[u32; 7], id: u64, fixed_bools: bool) -> Option<VertexProgram> {
     let mut t = Translator {
         sh: shader,
+        fixed_bools,
         out: String::new(),
         al: Some(0),
         loops: 0,
@@ -615,7 +675,12 @@ fn translate(shader: &Shader, map: &[u32; 7], id: u64) -> Option<VertexProgram> 
     source.push_str(&outputs(map));
     source.push_str(PLACEMENT);
     source.push_str("}\n");
-    Some(VertexProgram { id, source, inputs })
+    Some(VertexProgram {
+        id,
+        source,
+        inputs,
+        any_bools: !fixed_bools,
+    })
 }
 
 #[cfg(test)]
@@ -639,7 +704,7 @@ mod tests {
         // (Opcode 0, to register 0.)
         let add = 0x25 << 12;
         let mov = (0x13 << 26) | (0x01 << 21) | (0x01 << 12);
-        let p = translate(&shader(&[add, mov, 0x22 << 26]), &MAP, 7).expect("translated");
+        let p = translate(&shader(&[add, mov, 0x22 << 26]), &MAP, 7, false).expect("translated");
         assert!(p.id == 7 && p.inputs == [0, 1]);
         assert!(
             p.source.contains("layout(location = 1) in vec4 i1;"),
@@ -658,7 +723,7 @@ mod tests {
         let mov = (0x13 << 26) | (3 << 19) | (0x21 << 12);
         let mut sh = shader(&[(0x29 << 26) | (1 << 10), mov, 0x22 << 26]);
         sh.int_uniforms[0] = [1, 3, 2, 0];
-        let p = translate(&sh, &MAP, 0).expect("translated");
+        let p = translate(&sh, &MAP, 0, false).expect("translated");
         assert!(p.source.contains("o0 = c[4];"), "{}", p.source);
         assert!(p.source.contains("o0 = c[6];"), "{}", p.source);
     }
@@ -666,8 +731,52 @@ mod tests {
     #[test]
     fn what_is_not_translated_is_refused() {
         // A jump backwards on a comparison, and a geometry shader's emit.
-        assert!(translate(&shader(&[0x21 << 26, 0x2C << 26, 0x22 << 26]), &MAP, 0).is_none());
-        assert!(translate(&shader(&[0x2A << 26, 0x22 << 26]), &MAP, 0).is_none());
+        assert!(
+            translate(
+                &shader(&[0x21 << 26, 0x2C << 26, 0x22 << 26]),
+                &MAP,
+                0,
+                false
+            )
+            .is_none()
+        );
+        assert!(translate(&shader(&[0x2A << 26, 0x22 << 26]), &MAP, 0, false).is_none());
+    }
+
+    #[test]
+    fn boolean_constants_are_tested_by_the_program() {
+        let mov = |dst: u32, src: u32| (0x13 << 26) | (dst << 21) | (src << 12);
+        // ifu b3: o0 = v0; else: o0 = v1; then jmpu b5 over o1 = v2; end.
+        let branch = (0x27 << 26) | (3 << 22) | (2 << 10) | 1;
+        let jump = (0x2D << 26) | (5 << 22) | (5 << 10);
+        let code = [branch, mov(0, 0), mov(0, 1), jump, mov(1, 2), 0x22 << 26];
+        let mut sh = shader(&code);
+        let p = VertexProgram::new(&sh, &MAP, 0).expect("translated");
+        assert!(p.any_bools && p.inputs == [0, 1, 2]);
+        let body = &p.source[p.source.find("void program()").expect("program")..];
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}: {body}"));
+        assert!(at("if ((bools & 8) != 0) {") < at("o0 = i0;"));
+        assert!(at("o0 = i0;") < at("} else {") && at("} else {") < at("o0 = i1;"));
+        assert!(at("j0 = (bools & 32) != 0;") < at("o1 = i2;"));
+        // The same text whatever the constants are.
+        sh.bool_uniforms = 0xFFFF;
+        assert_eq!(
+            VertexProgram::new(&sh, &MAP, 0).expect("again").source,
+            p.source
+        );
+    }
+
+    #[test]
+    fn a_jump_backwards_never_taken_is_followed_with_the_constants_it_has() {
+        let mov = |dst: u32, src: u32| (0x13 << 26) | (dst << 21) | (src << 12);
+        // o0 = v0; jmpu b2 back to the start; end.
+        let sh = shader(&[mov(0, 0), (0x2D << 26) | (2 << 22), 0x22 << 26]);
+        let p = VertexProgram::new(&sh, &MAP, 0).expect("translated");
+        assert!(
+            !p.any_bools && !p.source.contains("bools &"),
+            "{}",
+            p.source
+        );
     }
 
     #[test]
@@ -675,8 +784,13 @@ mod tests {
         // jmpc to 2; o0 = v0; o1 = v1; end.
         let mov = |dst: u32, src: u32| (0x13 << 26) | (dst << 21) | (src << 12);
         let jump = (0x2C << 26) | (2 << 22) | (1 << 25) | (2 << 10);
-        let p = translate(&shader(&[jump, mov(0, 0), mov(1, 1), 0x22 << 26]), &MAP, 0)
-            .expect("translated");
+        let p = translate(
+            &shader(&[jump, mov(0, 0), mov(1, 1), 0x22 << 26]),
+            &MAP,
+            0,
+            false,
+        )
+        .expect("translated");
         let body = &p.source[p.source.find("void program()").expect("program")..];
         let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}: {body}"));
         assert!(at("j0 = cmp.x;") < at("if (!j0) {"));

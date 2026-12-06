@@ -57,6 +57,8 @@ data class SessionStatus(
     val notice: String? = null,
     /** While kept graphics programs are linked again before the game starts: done and total. */
     val preparing: Pair<Int, Int>? = null,
+    /** Files of the game read for the programs they foretell, and of how many: once, for a port made before ports kept them. */
+    val reading: Pair<Int, Int>? = null,
 )
 
 /**
@@ -164,6 +166,7 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
                 renderer = json.optString("renderer"),
                 notice = json.optString("notice").takeIf { !json.isNull("notice") },
                 preparing = json.optJSONArray("preparing")?.let { it.optInt(0) to it.optInt(1) },
+                reading = json.optJSONArray("reading")?.let { it.optInt(0) to it.optInt(1) },
             )
         }.getOrDefault(SessionStatus())
     }
