@@ -6,7 +6,11 @@
 //! targets, textures, the fragment programs it is given as GLSL, and the per-fragment tests.
 //!
 //! Written from the OpenGL 4.1 core and OpenGL ES 3.0 specifications and reference pages. Every
-//! call used is in both, except depth clamping, which only [`Profile::Desktop`] uses.
+//! call used is in both, except depth clamping, which only [`Profile::Desktop`] uses, and
+//! program pipelines (OpenGL 4.1, OpenGL ES 3.1), which are used where they exist: the
+//! programs of the vertex stages and of the fragment stage are then linked apart and joined
+//! for each draw, so that a game's programs are as many as its vertex programs plus its
+//! fragment programs and not as many as the pairs it makes of them.
 //!
 //! This is the one crate of the workspace where `unsafe` is allowed
 //! (`docs/adr/ADR-014-opengl-renderer.md`): every OpenGL call is a foreign function.
@@ -16,16 +20,15 @@ mod cgl;
 mod compiler;
 #[cfg(target_os = "android")]
 mod egl;
+mod pipeline;
 #[cfg(target_os = "android")]
 mod presenter;
-#[cfg(any(target_os = "macos", target_os = "android"))]
-mod trial;
 
 use glow::HasContext;
 use kitsune_gpu::lighting::Luts;
 use kitsune_gpu::pica::hw::{
-    Backend, Draw, FRAGMENT_DEPTH_DEFINE, HostInput, HostInputs, HostNumber, HostVertices,
-    SAME_SIDE_DEFINE, SAME_SIDE_SHADER, ScreenSource, TextureSource, VERTEX_FLOATS, VERTEX_SHADER,
+    Backend, Draw, FRAGMENT_DEPTH_DEFINE, HostInput, HostInputs, HostNumber, SAME_SIDE_DEFINE,
+    SAME_SIDE_SHADER, ScreenSource, TextureSource, VERTEX_FLOATS, VERTEX_SHADER,
 };
 use kitsune_gpu::screen::Image;
 use kitsune_gpu::texture::{Sampler, Texture, Wrap};
@@ -158,14 +161,17 @@ impl Profile {
     }
 
     /// The first lines of every shader: version, the depth define and default precisions.
-    /// `stages` asks for the version that has geometry shaders.
-    fn header(self, stages: bool) -> String {
+    /// `version` is the context's: the shaders are written in the newest language it has up
+    /// to the one with geometry shaders.
+    fn header(self, version: (u32, u32)) -> String {
         let (version, precision) = match self {
             Self::Desktop | Self::DesktopPortable => ("#version 410 core", ""),
             // Depth values and table indices need all the bits of a 32-bit float.
             Self::Es3 => (
-                if stages {
+                if version >= (3, 2) {
                     "#version 320 es"
+                } else if version >= (3, 1) {
+                    "#version 310 es"
                 } else {
                     "#version 300 es"
                 },
@@ -180,6 +186,33 @@ impl Profile {
         format!("{version}\n{define}{precision}")
     }
 }
+
+/// What OpenGL (not OpenGL ES) asks of a vertex shader linked without the fragment shader: to
+/// say again which of the built-in outputs it writes.
+const PER_VERTEX: &str = "\
+out gl_PerVertex {
+    vec4 gl_Position;
+#ifndef KITSUNE_FRAGMENT_DEPTH
+    float gl_ClipDistance[2];
+#endif
+};
+";
+
+/// The same for a geometry shader, which also reads them.
+const PER_VERTEX_BETWEEN: &str = "\
+in gl_PerVertex {
+    vec4 gl_Position;
+#ifndef KITSUNE_FRAGMENT_DEPTH
+    float gl_ClipDistance[2];
+#endif
+} gl_in[];
+out gl_PerVertex {
+    vec4 gl_Position;
+#ifndef KITSUNE_FRAGMENT_DEPTH
+    float gl_ClipDistance[2];
+#endif
+};
+";
 
 /// Vertex shader of the conversions below: one triangle that covers the whole target.
 const COVER_VERTEX: &str = "\
@@ -314,21 +347,26 @@ struct Staging {
     converted_fbo: glow::Framebuffer,
 }
 
-/// A linked fragment program and where its uniforms are.
+/// A linked program of a draw and where its uniforms are: those of the fragment stage
+/// (`values`, `fog`) or of the stages before it (`constants`, `place`, `depth`). A draw is
+/// made with one of each, joined in a pipeline; where there are no pipelines, with one program
+/// of all its stages.
 #[derive(Clone)]
-struct Linked {
+struct Part {
     program: glow::Program,
     values: Option<glow::UniformLocation>,
     fog: Option<glow::UniformLocation>,
-}
-
-/// A linked program of a draw whose vertices are shaded here, and where its uniforms are.
-#[derive(Clone)]
-struct HostLinked {
-    linked: Linked,
     constants: Option<glow::UniformLocation>,
     place: Option<glow::UniformLocation>,
     depth: Option<glow::UniformLocation>,
+}
+
+/// The programs of a pair, joined for drawing.
+#[derive(Clone)]
+struct Joined {
+    pipeline: u32,
+    vertex: Part,
+    fragment: Part,
 }
 
 /// Linked programs in files, as the graphics driver gives them back: linking one from its
@@ -345,9 +383,10 @@ struct KeptPrograms {
 /// A source nobody has asked for in this long is forgotten.
 const SOURCES_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(90 * 24 * 3600);
 
-/// What the file of a kept program's source starts with; then, for each shader, its kind and
+/// What the file of a kept program's source starts with (the number went up when programs
+/// stopped being whole pairs: those sources are of no use any more); then, for each shader, its kind and
 /// the length of its text as 32-bit numbers, and the text.
-const SOURCE_MAGIC: &[u8; 8] = b"KITSUSH1";
+const SOURCE_MAGIC: &[u8; 8] = b"KITSUSH2";
 
 /// A program's shaders in order: the kind of each and its whole text.
 pub(crate) type Stages = Vec<(u32, String)>;
@@ -447,21 +486,11 @@ fn source_bytes(stages: &[(u32, String)]) -> Vec<u8> {
 
 /// What draws whose vertices are shaded here ([`Draw::host`]) are made with.
 struct Host {
-    /// First lines of their shaders.
-    header: String,
-    /// The shader between vertex and fragment program that brings normal quaternions to one
-    /// side, compiled when first needed (`None` inside if it failed).
-    same_side: Option<Option<glow::Shader>>,
     vertex_array: glow::VertexArray,
     vertex_buffer: glow::Buffer,
     index_buffer: glow::Buffer,
     /// How many attributes of `vertex_array` are set up, and for how many in all.
     attributes: (usize, usize),
-    /// Compiled vertex shaders by program and whether `same_side` follows them.
-    shaders: HashMap<(u64, bool), Option<glow::Shader>>,
-    /// Linked programs by vertex program, fragment program and whether `same_side` is
-    /// between them; `None` for one that failed.
-    programs: HashMap<(u64, u64, bool), Option<HostLinked>>,
 }
 
 /// The OpenGL renderer.
@@ -472,6 +501,8 @@ pub struct Renderer {
     profile: Profile,
     /// First lines of every shader.
     header: String,
+    /// The functions of program pipelines, where the context has them.
+    pipelines: Option<pipeline::Functions>,
     /// What draws whose vertices are shaded here need, if the context can do it.
     host: Option<Host>,
     scale: usize,
@@ -508,7 +539,6 @@ pub struct Renderer {
     /// and those asked for that have not arrived.
     compiler: Option<compiler::Compiler>,
     awaited: std::collections::HashSet<compiler::Key>,
-    vertex_shader: Option<glow::Shader>,
     vertex_array: Option<glow::VertexArray>,
     vertex_buffer: Option<glow::Buffer>,
     /// Draws go to this framebuffer, which holds the current surfaces.
@@ -521,8 +551,18 @@ pub struct Renderer {
     current_color: Option<u32>,
     current_depth: Option<u32>,
     staging: HashMap<(usize, usize), Staging>,
-    /// Compiled programs by [`kitsune_gpu::pica::hw::Program::id`]; `None` for one that failed.
-    programs: HashMap<u64, Option<Linked>>,
+    /// The linked programs of draws by what each is of; `None` for one that failed.
+    parts: HashMap<compiler::Key, Option<Part>>,
+    /// The pipelines that join two of them, by the two.
+    joined: HashMap<(compiler::Key, compiler::Key), Option<Joined>>,
+    /// Whether every pipeline is given programs of its own, copied from the linked ones as
+    /// the driver gives them back. The driver of a phone (Adreno 740) draws wrongly, here
+    /// and there, with a program that is in two pipelines; a copy costs it next to nothing.
+    own_copies: bool,
+    /// The linked programs as the driver gave them back, for the copies.
+    binaries: HashMap<compiler::Key, Option<Arc<glow::ProgramBinary>>>,
+    /// Shaders compiled on this thread for the programs linked on it.
+    shaders: HashMap<(u32, String), glow::Shader>,
     /// Uploaded textures by the address of the decoded texture they were made from.
     textures: HashMap<usize, (Weak<Texture>, glow::Texture)>,
     samplers: HashMap<(u32, u32, bool), glow::Sampler>,
@@ -562,7 +602,7 @@ impl std::fmt::Debug for Renderer {
         f.debug_struct("Renderer")
             .field("scale", &self.scale)
             .field("surfaces", &(self.color.len() + self.depth.len()))
-            .field("programs", &self.programs.len())
+            .field("programs", &self.parts.len())
             .finish()
     }
 }
@@ -687,11 +727,16 @@ impl Renderer {
         profile: Profile,
         scale: usize,
     ) -> Self {
+        let version = (gl.version().major, gl.version().minor);
+        let pipelines = (profile != Profile::Es3 || version >= (3, 1))
+            .then(pipeline::Functions::load)
+            .flatten();
         let mut r = Self {
             gl,
             make_current,
             profile,
-            header: profile.header(false),
+            header: profile.header(version),
+            pipelines,
             host: None,
             scale: scale.clamp(1, 8),
             convert: None,
@@ -712,7 +757,6 @@ impl Renderer {
             spare_contexts: Vec::new(),
             compiler: None,
             awaited: std::collections::HashSet::new(),
-            vertex_shader: None,
             vertex_array: None,
             vertex_buffer: None,
             draw_fbo: None,
@@ -723,7 +767,11 @@ impl Renderer {
             current_color: None,
             current_depth: None,
             staging: HashMap::new(),
-            programs: HashMap::new(),
+            parts: HashMap::new(),
+            joined: HashMap::new(),
+            own_copies: profile == Profile::Es3,
+            binaries: HashMap::new(),
+            shaders: HashMap::new(),
             textures: HashMap::new(),
             samplers: HashMap::new(),
             lighting: None,
@@ -799,7 +847,6 @@ impl Renderer {
                 );
             }
         }
-        self.vertex_shader = self.compile(glow::VERTEX_SHADER, VERTEX_SHADER, "draw.vert");
         self.host = self.setup_host();
         self.convert = self.setup_convert();
         self.present = self.setup_present();
@@ -998,17 +1045,7 @@ impl Renderer {
 
     /// Compiles a shader, reporting a failure on standard error.
     fn compile(&self, kind: u32, source: &str, name: &str) -> Option<glow::Shader> {
-        self.compile_under(&self.header, kind, source, name)
-    }
-
-    /// Compiles `source` after the first lines `header`.
-    fn compile_under(
-        &self,
-        header: &str,
-        kind: u32,
-        source: &str,
-        name: &str,
-    ) -> Option<glow::Shader> {
+        let header = &self.header;
         if let Some(dir) = &self.dump {
             let _ = std::fs::write(dir.join(name), format!("{header}{source}"));
         }
@@ -1055,54 +1092,192 @@ impl Renderer {
         }
     }
 
-    /// The shaders of a draw's fragment program `fragment` with the fixed vertex shader.
-    fn plain_stages(&self, fragment: &str) -> Stages {
-        vec![
+    /// From now on every draw is made with one program of all its stages, as where there are
+    /// no pipelines (OpenGL ES 3.0), and the processor shades the vertices: for checking
+    /// that way of drawing on a context that has pipelines.
+    pub fn link_whole(&mut self) {
+        self.pipelines = None;
+        self.host = None;
+    }
+
+    /// The shaders of the program `key`: of the stages of `d` before the fragments, or of
+    /// its fragment program.
+    fn stages(&self, key: compiler::Key, d: &Draw<'_>) -> Stages {
+        let header = &self.header;
+        // Only OpenGL asks for it, and only of shaders linked without the fragment shader.
+        let apart = self.pipelines.is_some() && self.profile != Profile::Es3;
+        let per_vertex = if apart { PER_VERTEX } else { "" };
+        let fixed = || {
             (
                 glow::VERTEX_SHADER,
-                format!("{}{VERTEX_SHADER}", self.header),
-            ),
-            (glow::FRAGMENT_SHADER, format!("{}{fragment}", self.header)),
-        ]
-    }
-
-    /// The shaders of a draw whose vertices are shaded here, after the first lines `header`.
-    fn host_stages(header: &str, d: &Draw<'_>, h: &HostVertices<'_>) -> Stages {
-        let define = if h.same_side {
-            format!("#define {SAME_SIDE_DEFINE}\n")
-        } else {
-            String::new()
+                format!("{header}{per_vertex}{VERTEX_SHADER}"),
+            )
         };
-        let mut stages = vec![(
-            glow::VERTEX_SHADER,
-            format!("{header}{define}{}", h.program.source),
-        )];
-        if h.same_side {
-            stages.push((glow::GEOMETRY_SHADER, format!("{header}{SAME_SIDE_SHADER}")));
+        match (key, &d.host) {
+            (compiler::Key::Vertex(_, same_side), Some(h)) => {
+                let define = if same_side {
+                    format!("#define {SAME_SIDE_DEFINE}\n")
+                } else {
+                    String::new()
+                };
+                vec![(
+                    glow::VERTEX_SHADER,
+                    format!("{header}{define}{per_vertex}{}", h.program.source),
+                )]
+            }
+            (compiler::Key::Between, _) => {
+                let per_vertex = if apart { PER_VERTEX_BETWEEN } else { "" };
+                vec![(
+                    glow::GEOMETRY_SHADER,
+                    format!("{header}{per_vertex}{SAME_SIDE_SHADER}"),
+                )]
+            }
+            (compiler::Key::Fragment(_), _) => {
+                let fragment = (
+                    glow::FRAGMENT_SHADER,
+                    format!("{header}{}", d.program.fragment),
+                );
+                if self.pipelines.is_some() {
+                    vec![fragment]
+                } else {
+                    vec![fixed(), fragment]
+                }
+            }
+            _ => vec![fixed()],
         }
-        stages.push((
-            glow::FRAGMENT_SHADER,
-            format!("{header}{}", d.program.fragment),
-        ));
-        stages
     }
 
-    /// Compiles and links the fragment program `source` of a draw.
-    fn link(&self, id: u64, source: &str) -> Option<Linked> {
-        let stages = self.plain_stages(source);
+    /// The program `key` of the draw `d`, if it is there. One that is not is taken from the
+    /// port, or asked of the other threads, or linked here and now; `None` is one that
+    /// failed or that the other threads have not made yet: its draws are left out.
+    fn part(&mut self, key: compiler::Key, d: &Draw<'_>) -> Option<Part> {
+        if let Some(known) = self.parts.get(&key) {
+            return known.clone();
+        }
+        if self.awaited.contains(&key) {
+            return None;
+        }
+        let linking = std::time::Instant::now();
+        let stages = self.stages(key, d);
+        if let Some(dir) = &self.dump {
+            for (kind, text) in &stages {
+                let ending = match *kind {
+                    glow::VERTEX_SHADER => "vert",
+                    glow::GEOMETRY_SHADER => "geom",
+                    _ => "frag",
+                };
+                let name = match key {
+                    compiler::Key::Vertex(id, same_side) => {
+                        format!("{id:016x}-{}.{ending}", u8::from(same_side))
+                    }
+                    compiler::Key::Fragment(id) => format!("{id:016x}.{ending}"),
+                    _ => format!("draw.{ending}"),
+                };
+                let _ = std::fs::write(dir.join(name), text);
+            }
+        }
         let file = self.kept_file(&stages);
-        let program = match file.as_deref().and_then(|f| self.load_kept(f)) {
-            Some(program) => program,
-            None => {
-                let program =
-                    self.link_with(self.vertex_shader?, source, &format!("{id:016x}.frag"))?;
-                if let Some(file) = &file {
-                    keep_program(&self.gl, file, program, &stages);
-                }
+        let mut program = file.as_deref().and_then(|f| self.load_kept(f));
+        if program.is_none() {
+            let job = compiler::Job {
+                key,
+                stages,
+                file,
+                separable: self.pipelines,
+            };
+            let job = match &self.compiler {
+                // Made elsewhere: until it arrives its draws are left out.
+                Some(compiler) => match compiler.make(job) {
+                    Ok(()) => {
+                        self.awaited.insert(key);
+                        kitsune_gpu::pica::spent(kitsune_gpu::pica::PROGRAM_LINK, linking);
+                        return None;
+                    }
+                    Err(job) => job,
+                },
+                None => job,
+            };
+            program = compiler::make(&self.gl, &mut self.shaders, &job);
+        }
+        let part = program.map(|p| self.located(p));
+        kitsune_gpu::pica::spent(kitsune_gpu::pica::PROGRAM_LINK, linking);
+        self.parts.insert(key, part.clone());
+        part
+    }
+
+    /// A program of its own for one pipeline: a copy of the linked program `key`, made
+    /// from what the driver gives back of it. Where pipelines can share programs, or the
+    /// driver gives nothing back, it is `program` itself.
+    fn own(&mut self, key: compiler::Key, program: glow::Program) -> glow::Program {
+        if !self.own_copies {
+            return program;
+        }
+        let gl = &self.gl;
+        let binary = self.binaries.entry(key).or_insert_with(|| {
+            // SAFETY: the context is current and the program is a linked program of it;
+            // reading the error flag clears what a driver that gives no programs back
+            // left there.
+            let binary = unsafe {
+                let binary = gl.get_program_binary(program);
+                while gl.get_error() != glow::NO_ERROR {}
+                binary
+            };
+            binary.filter(|b| !b.buffer.is_empty()).map(Arc::new)
+        });
+        let Some(binary) = binary.clone() else {
+            return program;
+        };
+        // SAFETY: the context is current and has pipelines (only then are there pairs to
+        // join); the program is created here and deleted again if the driver refuses its
+        // own bytes, which it reads for their own length.
+        unsafe {
+            let Ok(copy) = gl.create_program() else {
+                return program;
+            };
+            if let Some(pipelines) = &self.pipelines {
+                pipelines.separable(copy);
+            }
+            gl.program_binary(copy, &binary);
+            let linked = gl.get_program_link_status(copy);
+            while gl.get_error() != glow::NO_ERROR {}
+            if linked {
+                copy
+            } else {
+                gl.delete_program(copy);
                 program
             }
+        }
+    }
+
+    /// The pipeline that joins the programs of the pair `keys`: `vertex`, the shader that
+    /// brings quaternions to one side if the pair has it, and `fragment`.
+    fn join(
+        &mut self,
+        keys: (compiler::Key, compiler::Key),
+        vertex: &Part,
+        between: Option<glow::Program>,
+        fragment: &Part,
+    ) -> Option<Joined> {
+        if let Some(known) = self.joined.get(&keys) {
+            return known.clone();
+        }
+        let vertex = self.own(keys.0, vertex.program);
+        let between = between.map(|b| self.own(compiler::Key::Between, b));
+        let fragment = self.own(keys.1, fragment.program);
+        // SAFETY: the context is current and has pipelines (their functions were found on
+        // it); these are separable programs of it, each linked of the stage it is given as.
+        let pipeline = unsafe {
+            self.pipelines
+                .as_ref()
+                .and_then(|p| p.join(vertex, between, fragment))
         };
-        self.linked(program)
+        let joined = pipeline.map(|pipeline| Joined {
+            pipeline,
+            vertex: self.located(vertex),
+            fragment: self.located(fragment),
+        });
+        self.joined.insert(keys, joined.clone());
+        joined
     }
 
     /// From now on programs are linked on other threads, and a draw whose program is not
@@ -1126,39 +1301,11 @@ impl Renderer {
     /// Takes in a program another thread has finished, or failed to make.
     fn arrived(&mut self, key: compiler::Key, program: Option<glow::Program>) {
         self.awaited.remove(&key);
-        match key {
-            compiler::Key::Plain(id) => {
-                let linked = program.and_then(|p| self.linked(p));
-                self.programs.insert(id, linked);
-            }
-            compiler::Key::Host(vertex, fragment, same_side) => {
-                let linked = program.and_then(|p| self.host_linked(p));
-                if let Some(host) = self.host.as_mut() {
-                    host.programs.insert((vertex, fragment, same_side), linked);
-                }
-            }
-            compiler::Key::Kept(_) => {}
+        if matches!(key, compiler::Key::Kept(_)) {
+            return;
         }
-    }
-
-    /// Asks the other threads for a program, once. Returns whether they will make it.
-    fn ask(
-        &mut self,
-        key: compiler::Key,
-        file: Option<std::path::PathBuf>,
-        stages: Vec<(u32, String)>,
-    ) -> bool {
-        if self.awaited.contains(&key) {
-            return true;
-        }
-        let asked = self
-            .compiler
-            .as_ref()
-            .is_some_and(|c| c.make(compiler::Job { key, stages, file }));
-        if asked {
-            self.awaited.insert(key);
-        }
-        asked
+        let part = program.map(|p| self.located(p));
+        self.parts.insert(key, part);
     }
 
     /// Keeps linked programs in files under `dir` from now on, and takes from there those
@@ -1171,7 +1318,7 @@ impl Renderer {
             (
                 gl.get_parameter_i32(glow::NUM_PROGRAM_BINARY_FORMATS),
                 format!(
-                    "{}\n{}\n{}\n{}",
+                    "{}\n{}\n{}\n{}\nprograms of stages",
                     gl.get_parameter_string(glow::VENDOR),
                     gl.get_parameter_string(glow::RENDERER),
                     gl.get_parameter_string(glow::VERSION),
@@ -1263,8 +1410,9 @@ impl Renderer {
                 key: compiler::Key::Kept(i),
                 stages,
                 file: Some(file),
+                separable: self.pipelines,
             };
-            if self.compiler.as_ref().is_some_and(|c| c.make(job)) {
+            if self.compiler.as_ref().is_some_and(|c| c.make(job).is_ok()) {
                 asked += 1;
             }
         }
@@ -1308,7 +1456,12 @@ impl Renderer {
         }
         let kept = self.kept_programs.as_ref()?;
         let kinds: Vec<[u8; 4]> = stages.iter().map(|(kind, _)| kind.to_le_bytes()).collect();
-        let mut parts: Vec<&[u8]> = Vec::with_capacity(2 * stages.len());
+        // A program linked for a pipeline is another one than the same shaders linked whole.
+        let mut parts: Vec<&[u8]> = vec![if self.pipelines.is_some() {
+            b"apart"
+        } else {
+            b"whole"
+        }];
         for ((_, text), kind) in stages.iter().zip(&kinds) {
             parts.push(kind);
             parts.push(text.as_bytes());
@@ -1330,6 +1483,9 @@ impl Renderer {
         // the driver refuses the bytes, which it reads for their own length.
         let program = unsafe {
             let program = gl.create_program().ok()?;
+            if let Some(pipelines) = &self.pipelines {
+                pipelines.separable(program);
+            }
             gl.program_binary(program, &binary);
             if gl.get_program_link_status(program) {
                 Some(program)
@@ -1355,168 +1511,49 @@ impl Renderer {
     }
 
     /// Where the uniforms of a draw's linked program are, with its texture units set.
-    fn linked(&self, program: glow::Program) -> Option<Linked> {
+    fn located(&self, program: glow::Program) -> Part {
         let gl = &self.gl;
-        // SAFETY: the context is current and the program was linked just above.
+        // SAFETY: the context is current and the program is a linked program of it.
         unsafe {
             gl.use_program(Some(program));
             for (unit, name) in ["tex0", "tex1", "tex2", "lut"].into_iter().enumerate() {
                 let location = gl.get_uniform_location(program, name);
                 gl.uniform_1_i32(location.as_ref(), unit as i32);
             }
-            Some(Linked {
+            gl.use_program(None);
+            Part {
                 program,
                 values: gl.get_uniform_location(program, "u"),
                 fog: gl.get_uniform_location(program, "fog_lut"),
-            })
+                constants: gl.get_uniform_location(program, "c"),
+                place: gl.get_uniform_location(program, "place"),
+                depth: gl.get_uniform_location(program, "depth"),
+            }
         }
     }
 
     /// What draws whose vertices are shaded here need, if this context has geometry shaders
-    /// (OpenGL ES from 3.2).
+    /// (OpenGL ES from 3.2) and pipelines.
     fn setup_host(&self) -> Option<Host> {
         let gl = &self.gl;
         let version = gl.version();
         if self.profile == Profile::Es3 && (version.major, version.minor) < (3, 2) {
             return None;
         }
+        self.pipelines.as_ref()?;
         // SAFETY: the context is current; the calls create objects of it and tie the index
         // buffer to the vertex array, then restore the binding every other draw relies on.
         unsafe {
             let host = Host {
-                header: self.profile.header(true),
-                same_side: None,
                 vertex_array: gl.create_vertex_array().ok()?,
                 vertex_buffer: gl.create_buffer().ok()?,
                 index_buffer: gl.create_buffer().ok()?,
                 attributes: (0, 0),
-                shaders: HashMap::new(),
-                programs: HashMap::new(),
             };
             gl.bind_vertex_array(Some(host.vertex_array));
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(host.index_buffer));
             gl.bind_vertex_array(self.vertex_array);
             Some(host)
-        }
-    }
-
-    /// The program of a draw whose vertices are shaded here: its vertex program, the shader
-    /// that brings quaternions to one side if asked for, and its fragment program.
-    fn host_program(&mut self, d: &Draw<'_>, h: &HostVertices<'_>) -> Option<HostLinked> {
-        let key = (h.program.id, d.program.id, h.same_side);
-        if let Some(known) = self.host.as_ref()?.programs.get(&key) {
-            return known.clone();
-        }
-        let linking = std::time::Instant::now();
-        if self.compiler.is_some() {
-            // A kept program is there at once; any other is made elsewhere, and until it
-            // arrives its draws are left out.
-            let header = self.host.as_ref()?.header.clone();
-            let stages = Self::host_stages(&header, d, h);
-            let file = self.kept_file(&stages);
-            if let Some(program) = file.as_deref().and_then(|f| self.load_kept(f)) {
-                let linked = self.host_linked(program);
-                self.host.as_mut()?.programs.insert(key, linked.clone());
-                kitsune_gpu::pica::spent(kitsune_gpu::pica::PROGRAM_LINK, linking);
-                return linked;
-            }
-            if self.ask(compiler::Key::Host(key.0, key.1, key.2), file, stages) {
-                return None;
-            }
-        }
-        let linked = self.link_host(d, h);
-        kitsune_gpu::pica::spent(kitsune_gpu::pica::PROGRAM_LINK, linking);
-        self.host.as_mut()?.programs.insert(key, linked.clone());
-        linked
-    }
-
-    fn link_host(&mut self, d: &Draw<'_>, h: &HostVertices<'_>) -> Option<HostLinked> {
-        let header = self.host.as_ref()?.header.clone();
-        let stages = Self::host_stages(&header, d, h);
-        let file = self.kept_file(&stages);
-        if let Some(program) = file.as_deref().and_then(|f| self.load_kept(f)) {
-            return self.host_linked(program);
-        }
-        let between = if h.same_side {
-            let known = self.host.as_ref()?.same_side;
-            let shader = known.unwrap_or_else(|| {
-                self.compile_under(
-                    &header,
-                    glow::GEOMETRY_SHADER,
-                    SAME_SIDE_SHADER,
-                    "side.geom",
-                )
-            });
-            self.host.as_mut()?.same_side = Some(shader);
-            Some(shader?)
-        } else {
-            None
-        };
-        let key = (h.program.id, h.same_side);
-        let vertex = match self.host.as_ref()?.shaders.get(&key) {
-            Some(known) => *known,
-            None => {
-                let define = if h.same_side {
-                    format!("#define {SAME_SIDE_DEFINE}\n")
-                } else {
-                    String::new()
-                };
-                let shader = self.compile_under(
-                    &format!("{header}{define}"),
-                    glow::VERTEX_SHADER,
-                    &h.program.source,
-                    &format!("{:016x}-{}.vert", h.program.id, u8::from(h.same_side)),
-                );
-                self.host.as_mut()?.shaders.insert(key, shader);
-                shader
-            }
-        }?;
-        let fragment = self.compile_under(
-            &header,
-            glow::FRAGMENT_SHADER,
-            &d.program.fragment,
-            &format!("{:016x}.frag", d.program.id),
-        )?;
-        let gl = &self.gl;
-        // SAFETY: the context is current; the shaders are live objects of it, and the program
-        // is deleted again if it does not link.
-        let program = unsafe {
-            let program = gl.create_program().ok()?;
-            gl.attach_shader(program, vertex);
-            if let Some(between) = between {
-                gl.attach_shader(program, between);
-            }
-            gl.attach_shader(program, fragment);
-            gl.link_program(program);
-            gl.delete_shader(fragment);
-            if !gl.get_program_link_status(program) {
-                eprintln!(
-                    "kitsune-gl: program does not link: {}",
-                    gl.get_program_info_log(program)
-                );
-                gl.delete_program(program);
-                return None;
-            }
-            program
-        };
-        if let Some(file) = &file {
-            keep_program(&self.gl, file, program, &stages);
-        }
-        self.host_linked(program)
-    }
-
-    /// Where the uniforms of a linked program that shades vertices are.
-    fn host_linked(&self, program: glow::Program) -> Option<HostLinked> {
-        let linked = self.linked(program)?;
-        let gl = &self.gl;
-        // SAFETY: the context is current and the program is a linked program of it.
-        unsafe {
-            Some(HostLinked {
-                linked,
-                constants: gl.get_uniform_location(program, "c"),
-                place: gl.get_uniform_location(program, "place"),
-                depth: gl.get_uniform_location(program, "depth"),
-            })
         }
     }
 
@@ -2138,48 +2175,49 @@ impl Renderer {
             self.collect_textures();
         }
         self.arrivals();
-        let host = match &d.host {
-            Some(h) => match self.host_program(d, h) {
-                Some(linked) => Some((h, linked)),
+        if d.host.is_some() && self.host.is_none() {
+            return;
+        }
+        let keys = (
+            match &d.host {
+                Some(h) => compiler::Key::Vertex(h.program.id, h.same_side),
+                None => compiler::Key::Plain,
+            },
+            compiler::Key::Fragment(d.program.id),
+        );
+        // Both are asked for before the draw is given up, so that neither waits for the other.
+        let fragment = self.part(keys.1, d);
+        let vertex = if self.pipelines.is_some() {
+            self.part(keys.0, d)
+        } else {
+            fragment.clone()
+        };
+        let between = match keys.0 {
+            compiler::Key::Vertex(_, true) => match self.part(compiler::Key::Between, d) {
+                Some(part) => Some(part.program),
                 None => return,
             },
-            None => None,
+            _ => None,
         };
-        let linked = match &host {
-            Some((_, host)) => host.linked.clone(),
-            None => {
-                if !self.programs.contains_key(&d.program.id) {
-                    let linking = std::time::Instant::now();
-                    if self.compiler.is_some() {
-                        let stages = self.plain_stages(&d.program.fragment);
-                        let file = self.kept_file(&stages);
-                        let kept = file.as_deref().and_then(|f| self.load_kept(f));
-                        match kept {
-                            Some(program) => {
-                                let linked = self.linked(program);
-                                self.programs.insert(d.program.id, linked);
-                            }
-                            None => {
-                                if self.ask(compiler::Key::Plain(d.program.id), file, stages) {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    kitsune_gpu::pica::spent(kitsune_gpu::pica::PROGRAM_LINK, linking);
-                }
-                if !self.programs.contains_key(&d.program.id) {
-                    let linking = std::time::Instant::now();
-                    let linked = self.link(d.program.id, &d.program.fragment);
-                    kitsune_gpu::pica::spent(kitsune_gpu::pica::PROGRAM_LINK, linking);
-                    self.programs.insert(d.program.id, linked);
-                }
-                let Some(Some(linked)) = self.programs.get(&d.program.id).cloned() else {
-                    return;
-                };
-                linked
-            }
+        let (Some(vertex), Some(fragment)) = (vertex, fragment) else {
+            return;
         };
+        let pipelines = self.pipelines;
+        // The first draw with two programs makes the driver finish joining them, and the
+        // driver of a phone does that one at a time with whatever the other threads are
+        // linking: the draw would wait for them. It is left out until they are done.
+        if pipelines.is_some() && !self.joined.contains_key(&keys) && !self.awaited.is_empty() {
+            return;
+        }
+        // What the draw is made with: the programs of its pipeline, or the one program.
+        let (pipeline, vertex, fragment) = match pipelines {
+            Some(_) => match self.join(keys, &vertex, between, &fragment) {
+                Some(joined) => (Some(joined.pipeline), joined.vertex, joined.fragment),
+                None => return,
+            },
+            None => (None, vertex, fragment),
+        };
+        let host = d.host.as_ref();
         // How the vertex array of such a draw is laid out now, and how this draw needs it.
         let attributes = self.host.as_ref().map_or((0, 0), |h| h.attributes);
         let wanted = d.host.as_ref().map_or(0, |h| h.program.inputs.len());
@@ -2221,12 +2259,32 @@ impl Renderer {
             gl.enable(glow::SCISSOR_TEST);
             let [x, y, w, h] = d.scissor.map(|v| v * scale);
             gl.scissor(x, y, w, h);
-            gl.use_program(Some(linked.program));
+            // With a pipeline no program is in use and each program is given its own
+            // uniforms; without, the one program is.
+            match (&pipelines, pipeline) {
+                (Some(pipelines), Some(pipeline)) => {
+                    gl.use_program(None);
+                    pipelines.bind(pipeline);
+                }
+                _ => gl.use_program(Some(fragment.program)),
+            }
+            let apart = pipeline.is_some();
+            let set = |part: &Part, at: &Option<glow::UniformLocation>, size, v: &[f32]| {
+                let at = at.as_ref();
+                match (apart, size) {
+                    (true, 2) => gl.program_uniform_2_f32_slice(part.program, at, v),
+                    (true, 3) => gl.program_uniform_3_f32_slice(part.program, at, v),
+                    (true, _) => gl.program_uniform_4_f32_slice(part.program, at, v),
+                    (false, 2) => gl.uniform_2_f32_slice(at, v),
+                    (false, 3) => gl.uniform_3_f32_slice(at, v),
+                    (false, _) => gl.uniform_4_f32_slice(at, v),
+                }
+            };
             if !d.uniforms.is_empty() {
-                gl.uniform_4_f32_slice(linked.values.as_ref(), d.uniforms.as_flattened());
+                set(&fragment, &fragment.values, 4, d.uniforms.as_flattened());
             }
             if let Some(fog) = d.fog_table {
-                gl.uniform_2_f32_slice(linked.fog.as_ref(), fog.as_flattened());
+                set(&fragment, &fragment.fog, 2, fog.as_flattened());
             }
             for (unit, slot) in units.iter().enumerate() {
                 gl.active_texture(glow::TEXTURE0 + unit as u32);
@@ -2269,10 +2327,10 @@ impl Renderer {
                 }
                 None => gl.disable(glow::BLEND),
             }
-            if let (Some((h, host)), Some((vertex_array, vertex_buffer))) = (&host, objects) {
-                gl.uniform_4_f32_slice(host.constants.as_ref(), h.constants.as_flattened());
-                gl.uniform_4_f32_slice(host.place.as_ref(), &h.place);
-                gl.uniform_3_f32_slice(host.depth.as_ref(), &h.depth);
+            if let (Some(h), Some((vertex_array, vertex_buffer))) = (host, objects) {
+                set(&vertex, &vertex.constants, 4, h.constants.as_flattened());
+                set(&vertex, &vertex.place, 4, &h.place);
+                set(&vertex, &vertex.depth, 3, &h.depth);
                 gl.bind_vertex_array(Some(vertex_array));
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(vertex_buffer));
                 match h.inputs {

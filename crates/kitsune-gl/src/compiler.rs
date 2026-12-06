@@ -10,13 +10,19 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
-/// Which program of the renderer a job is for: a draw's fragment program with the fixed vertex
-/// shader, or a vertex program, a fragment program and whether the shader that brings
-/// quaternions to one side is between them.
+/// Which program of the renderer a job is for. A draw is made with two of them, joined when
+/// it is drawn: one of the stages before the fragments and one of the fragment stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
-    Plain(u64),
-    Host(u64, u64, bool),
+    /// The fixed vertex shader of draws whose vertices the processor shaded.
+    Plain,
+    /// A vertex program, and whether the shader that brings quaternions to one side follows
+    /// it.
+    Vertex(u64, bool),
+    /// The shader that brings quaternions to one side.
+    Between,
+    /// A fragment program. Where there are no pipelines, with the fixed vertex shader.
+    Fragment(u64),
     /// None of the renderer's yet: one whose source is kept, linked to have its file.
     Kept(usize),
 }
@@ -28,6 +34,8 @@ pub(crate) struct Job {
     pub stages: Vec<(u32, String)>,
     /// Where to keep the linked program, if programs are kept.
     pub file: Option<PathBuf>,
+    /// What links it for use in a pipeline; without, it is linked as a program of its own.
+    pub separable: Option<crate::pipeline::Functions>,
 }
 
 /// Makes a context current on the thread that calls it and gives the functions of it.
@@ -68,6 +76,10 @@ impl Compiler {
                         };
                         let Ok(job) = job else { return };
                         let program = make(&gl, &mut shaders, &job);
+                        // SAFETY: the context is current on this thread. This makes the
+                        // driver complete the program before another context of the share
+                        // group is told of it.
+                        unsafe { gl.finish() };
                         if finished.send((job.key, program)).is_err() {
                             return;
                         }
@@ -78,9 +90,10 @@ impl Compiler {
         Some(Self { jobs, done })
     }
 
-    /// Asks for a program; it arrives through [`Compiler::finished`].
-    pub(crate) fn make(&self, job: Job) -> bool {
-        self.jobs.send(job).is_ok()
+    /// Asks for a program; it arrives through [`Compiler::finished`]. The job comes back if
+    /// no thread is left to take it.
+    pub(crate) fn make(&self, job: Job) -> Result<(), Job> {
+        self.jobs.send(job).map_err(|refused| refused.0)
     }
 
     /// The next program asked for to be ready (or to fail), waiting up to `patience` for it.
@@ -97,9 +110,9 @@ impl Compiler {
     }
 }
 
-/// Compiles and links `job`'s program on the calling thread's context, and keeps it in its
+/// Compiles and links `job`'s program on the context current on the calling thread, and keeps it in its
 /// file. `shaders` holds the shaders compiled before, by their kind and source.
-fn make(
+pub(crate) fn make(
     gl: &glow::Context,
     shaders: &mut HashMap<(u32, String), glow::Shader>,
     job: &Job,
@@ -139,10 +152,13 @@ fn make(
         compiled.push(shader);
     }
     // SAFETY: the context is current on this thread; the shaders are live objects of it, and
-    // the program is deleted again if it does not link. `finish` makes the driver complete
-    // the program before another context of the share group is told of it.
+    // the program is deleted again if it does not link. The functions of pipelines are only
+    // there on a context that has them.
     unsafe {
         let program = gl.create_program().ok()?;
+        if let Some(pipelines) = &job.separable {
+            pipelines.separable(program);
+        }
         for &shader in &compiled {
             gl.attach_shader(program, shader);
         }
@@ -161,7 +177,6 @@ fn make(
         if let Some(file) = &job.file {
             crate::keep_program(gl, file, program, &job.stages);
         }
-        gl.finish();
         Some(program)
     }
 }

@@ -46,6 +46,23 @@ Two workspace rules get in the way of a hardware renderer:
   `glow::Context`.
 - GLSL is written for the subset shared by OpenGL 4.1 core and OpenGL ES 3.0; the backend
   prepends the `#version` line and, on ES, the default precisions.
+- A draw's programs are linked one stage each and joined in a program pipeline where the
+  context has them (OpenGL 4.1, OpenGL ES 3.1): the vertex stage (the fixed shader, or a
+  vertex program of the game), the geometry stage that brings normal quaternions to one
+  side (one program for all lit meshes) and the fragment stage. A game then needs as many
+  linked programs as it has vertex programs plus fragment programs, not as many as the pairs
+  it makes of them, which is what lets them be made before the game runs. `glow` has no
+  pipeline functions; they are found by name (`kitsune-gl/src/pipeline.rs`). Without
+  pipelines (OpenGL ES 3.0) a draw is one program of all its stages and the processor shades
+  the vertices. Two things the driver of the AYN Thor (Adreno 740) asks for:
+  - every pipeline has program objects of its own, copied from the linked ones through the
+    bytes the driver gives back (`glGetProgramBinary`): with one program object in two
+    pipelines it draws some triangles with stale or undefined values. Desktop OpenGL shares
+    them;
+  - the first draw with a pair waits until the threads that link in the background are idle:
+    the driver does that draw's share of the linking one at a time with theirs.
+  Fragment programs declare every input of the interface, read or not: linked apart, the
+  stages fit by what they declare.
 - Only calls that both OpenGL 4.1 core and OpenGL ES 3.0 have, with one exception. What ES
   lacks is replaced for every context, so there is one path to test:
   - Texture border colours: the generated fragment program replaces what it sampled outside
@@ -114,6 +131,13 @@ Two workspace rules get in the way of a hardware renderer:
   tests, cross-compiled, pass on the Android emulator (OpenGL ES 3.0 through EGL, which that
   emulator translates to the Mac's own OpenGL).
 - The shaders generated for the game validate as GLSL ES 3.00 with `glslangValidator`.
+- Programs linked by stage: `kitsune-gl` test (every pairing of two vertex and two fragment
+  programs draws its own colour, and whole programs draw the same). The 54 local saved
+  states give the same state after 60 frames as with whole programs, and five of them the
+  same screens byte for byte after 300. On the AYN Thor four scenes looked at, cold and
+  with kept programs, match the build before (see `docs/STATUS.md` for what went wrong
+  first). The copies per pipeline only run on a driver that gives programs back, so not in
+  the Mac's tests.
 - Image comparison against the software rasteriser on saved game scenes, and between the Mac
   and the Android emulator (local, see `docs/STATUS.md`).
 - AYN Thor (Adreno GPU, Qualcomm's driver): two game scenes draw correctly at 2x. Not at full

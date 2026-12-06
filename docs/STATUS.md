@@ -168,8 +168,58 @@ Juntar un par no cuesta nada medible: no hay enlace escondido. Lo caro es el som
 de vértices (texto largo); el de fragmentos, que es el que más varía, cuesta 4 ms. Con esto
 el camino es enlazar por separado: en el port cabrían los ~2.200 de fragmentos (unos 10 s)
 y los de vértices (minutos, o menos si sus constantes booleanas pasan a ser valores), y al
-jugar un material nuevo costaría 4 ms en vez de 35-270. El renderizador aún enlaza pares:
-cambiarlo está **Pendiente**, y con ello comprobar la imagen y volver a medir en la app.
+jugar un material nuevo costaría 4 ms en vez de 35-270.
+
+**Hecho: el renderizador enlaza cada etapa por separado.** Donde hay tuberías de programas
+(OpenGL 4.1, OpenGL ES 3.1 o posterior) cada dibujo se hace con tres programas enlazados
+cada uno por su cuenta y unidos en una tubería: el de vértices (el fijo de los dibujos que
+sombrea el procesador, o uno traducido del juego), el que lleva los cuaterniones al mismo
+lado (uno solo, compartido, para las mallas iluminadas) y el de fragmentos. El port guarda
+un binario y una fuente por etapa, ya no por par; los guardados como pares se descartan
+solos al abrir el juego. Donde no hay tuberías (OpenGL ES 3.0, el emulador de Android) se
+sigue enlazando un programa entero por dibujo, con los vértices sombreados por el
+procesador. La medición de prueba (`trial_separable`) se retiró: lo que medía es ahora el
+propio renderizador.
+
+Lo que costó, todo visto en el Thor (Adreno 740) y nada en el Mac:
+
+- *Un programa suelto no puede estar en dos tuberías.* Con el mismo objeto de programa
+  montado en varias tuberías el controlador dibuja mal aquí y allá (triángulos negros en un
+  cartel, la textura del jugador hecha ruido, la hierba alta deshecha, el fondo del combate
+  a bloques), distinto de un arranque a otro. No lo arreglan las posiciones explícitas de
+  las variables entre etapas, ni fijar los uniformes de otra manera, ni volver a montar la
+  tubería en cada dibujo. Lo arregla que cada tubería tenga objetos propios: se copian del
+  enlazado con lo que el controlador devuelve de él (`glGetProgramBinary` y
+  `glProgramBinary`), que no recompila nada. En OpenGL de escritorio se comparten.
+- *El primer dibujo con un par espera a los hilos que enlazan.* El controlador hace de uno
+  en uno el trabajo de compilar: mientras los hilos de fondo enlazan, el primer dibujo con
+  un par nuevo se quedaba 45-195 ms esperando (fotogramas de hasta 0,3 s). Ahora ese primer
+  dibujo se omite hasta que los hilos terminan.
+- *Los programas de fragmentos deben declarar todas las entradas*, las lean o no: enlazado
+  aparte, lo que no se declara igual en las dos etapas llega indefinido (las pruebas de
+  `kitsune-gl` lo hacían mal; los programas generados ya lo cumplían).
+
+Comprobado: en el Mac, los 54 estados locales dan el mismo estado tras 60 fotogramas que
+antes del cambio y las capturas de 5 de ellos a 300 fotogramas son iguales byte a byte (L7
+`35688ee27a008880` y combate `3e5408f445406cef` a 600, como siempre). En el Thor, mirando la
+pantalla en cuatro estados (ruta con cartel, combate, hierba alta, ruta 104), en frío y con
+los programas ya guardados: igual que la versión anterior.
+
+Medido en el Thor (2x, mismos estados que arriba):
+
+| | antes (pares) | ahora (etapas) |
+|---|---|---|
+| Ruta con cartel: velocidad | 1,0 | 1,0 |
+| Ruta con cartel: CPU (un núcleo) | 60-62 % | 62 % |
+| Ruta con cartel: GPU ocupada | 12,0 % | 13,3 % |
+| Combate (L7): CPU / GPU | 58 % / 9,6 % | 60 % / 10,3 % |
+| Escena nueva sin nada guardado: peor fotograma | 61 ms | 33-55 ms |
+| Escena nueva sin nada guardado: hasta verse entera | unos 2 s | 2,3 s (26 programas) |
+
+Cuesta, pues, un punto de GPU y uno o dos de CPU. La escena nueva tarda lo mismo en
+completarse porque lo caro son los programas de vértices (unos 85 ms cada uno, y el
+controlador no los enlaza en paralelo): eso es lo que desaparece cuando se compilen al
+generar el port. Temperatura en sesión larga y partida real por escenas nuevas: **Pendiente**.
 
 Queda además compilar al generar el port y leer lo que no viene en listas (interfaz,
 `CGFX`, efectos). Nada de esto está aún en la app: el port sigue guardando solo lo que el

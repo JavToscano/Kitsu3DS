@@ -16,9 +16,11 @@ const H: usize = 8;
 const COLOR: u32 = 0x1800_0000;
 const DEPTH: u32 = 0x1810_0000;
 
-/// What a fragment program does about depth where the pipeline does not clamp it, as the
-/// generated programs do.
-const DEPTH_IN: &str = "#ifdef KITSUNE_FRAGMENT_DEPTH\nin float v_depth;\n#endif\n";
+/// What a fragment program reads, all of it and in these words whether it uses it or not, as
+/// the generated programs do: linked apart from the vertex program, that is how the two fit.
+/// Depth is there where the pipeline does not clamp it.
+const INPUTS: &str = "in vec4 v_color;\nin vec3 v_tc0;\nin vec4 v_tc12;\nin vec4 v_quat;\n\
+                      in vec3 v_view;\n#ifdef KITSUNE_FRAGMENT_DEPTH\nin float v_depth;\n#endif\n";
 const DEPTH_OUT: &str = "\n#ifdef KITSUNE_FRAGMENT_DEPTH\n\
                          gl_FragDepth = clamp(v_depth * gl_FragCoord.w, 0.0, 1.0);\n#endif\n";
 
@@ -27,7 +29,7 @@ fn flat(id: u64) -> Arc<Program> {
     Arc::new(Program {
         id,
         fragment: format!(
-            "uniform vec4 u[1];\n{DEPTH_IN}out vec4 frag;\nvoid main() {{ {DEPTH_OUT}frag = u[0]; }}\n"
+            "uniform vec4 u[1];\n{INPUTS}out vec4 frag;\nvoid main() {{ {DEPTH_OUT}frag = u[0]; }}\n"
         ),
     })
 }
@@ -37,7 +39,7 @@ fn textured(id: u64) -> Arc<Program> {
     Arc::new(Program {
         id,
         fragment: format!(
-            "uniform sampler2D tex0;\nin vec3 v_tc0;\n{DEPTH_IN}out vec4 frag;\n\
+            "uniform sampler2D tex0;\n{INPUTS}out vec4 frag;\n\
                    void main() {{ {DEPTH_OUT}frag = texture(tex0, vec2(v_tc0.x, 1.0 - v_tc0.y)); }}\n"
         ),
     })
@@ -229,9 +231,7 @@ fn a_colour_surface_is_sampled_in_place_with_its_rows_in_memory_order() {
 fn coloured(id: u64) -> Arc<Program> {
     Arc::new(Program {
         id,
-        fragment: format!(
-            "in vec4 v_color;\n{DEPTH_IN}out vec4 frag;\nvoid main() {{ {DEPTH_OUT}frag = v_color; }}\n"
-        ),
+        fragment: format!("{INPUTS}out vec4 frag;\nvoid main() {{ {DEPTH_OUT}frag = v_color; }}\n"),
     })
 }
 
@@ -304,6 +304,63 @@ fn kept_files(dir: &std::path::Path, ending: &str) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
+fn programs_are_joined_in_every_pairing_and_whole_programs_draw_the_same() {
+    let draw_all = |r: &mut Renderer| {
+        r.bind_color(COLOR, W, H, Some(&vec![[0; 4]; W * H]));
+        r.bind_depth(None, None);
+        let (flat, coloured, vertex) = (flat(41), coloured(42), passing(43));
+        // The fixed vertex shader with one fragment program; a translated vertex program
+        // with that one and with another, where the renderer shades vertices.
+        let first = quad(-1.0, -0.5, 0.5);
+        r.draw(&draw(&flat, &[[1.0, 0.0, 0.0, 1.0]], &first));
+        if r.shades_vertices() {
+            let second = corners(-0.5, 0.0, [0.0; 2], [0.0, 0.0, 1.0, 1.0]);
+            let mut d = draw(&flat, &[[0.0, 1.0, 0.0, 1.0]], &[]);
+            d.host = Some(host(&vertex, &second));
+            r.draw(&d);
+            let third = corners(0.0, 0.5, [0.0; 2], [0.0, 0.0, 1.0, 1.0]);
+            let mut d = draw(&coloured, &[], &[]);
+            d.host = Some(host(&vertex, &third));
+            r.draw(&d);
+        }
+        // The first pair again, with another colour: its uniforms are its own.
+        let fourth = quad(0.5, 1.0, 0.5);
+        r.draw(&draw(&flat, &[[1.0, 1.0, 0.0, 1.0]], &fourth));
+        r.read_color()
+    };
+    for portable in [false, true] {
+        let mut r = Renderer::headless_with(1, portable).expect("an OpenGL context");
+        assert!(r.shades_vertices());
+        let apart = draw_all(&mut r);
+        let quarter = W * H / 4;
+        for colour in [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+        ] {
+            let count = apart.iter().filter(|px| **px == colour).count();
+            assert_eq!(count, quarter, "{colour:?}, portable {portable}");
+        }
+        // As where there are no pipelines: one program of all the stages, and the vertices
+        // shaded by the processor.
+        let mut r = Renderer::headless_with(1, portable).expect("an OpenGL context");
+        r.link_whole();
+        assert!(!r.shades_vertices());
+        let whole = draw_all(&mut r);
+        for colour in [[255, 0, 0, 255], [255, 255, 0, 255]] {
+            let count = whole.iter().filter(|px| **px == colour).count();
+            assert_eq!(count, quarter, "{colour:?}, portable {portable}");
+        }
+        let same = |px: &&[u8; 4]| **px == [255, 0, 0, 255] || **px == [255, 255, 0, 255];
+        assert_eq!(
+            apart.iter().filter(same).collect::<Vec<_>>(),
+            whole.iter().filter(same).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn kept_sources_are_linked_again_for_a_driver_that_has_not_linked_them() {
     let dir = std::env::temp_dir().join(format!("kitsune-gl-sources-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -326,14 +383,14 @@ fn kept_sources_are_linked_again_for_a_driver_that_has_not_linked_them() {
     }
     let first = draw_both(&mut r);
     drop(r);
-    assert_eq!(kept_files(&dir, ".bin").len(), 2);
-    assert_eq!(kept_files(&dir, ".src").len(), 2);
+    assert_eq!(kept_files(&dir, ".bin").len(), 4);
+    assert_eq!(kept_files(&dir, ".src").len(), 4);
     // As after a new driver: the sources are there, what it linked is not. A file that is
     // not a source goes.
     for file in kept_files(&dir, ".bin") {
         std::fs::remove_file(file).expect("removing");
     }
-    std::fs::write(dir.join("src").join("nonsense.src"), b"KITSUSH1??").expect("writing");
+    std::fs::write(dir.join("src").join("nonsense.src"), b"KITSUSH2??").expect("writing");
     let mut r = Renderer::headless_with(1, false).expect("an OpenGL context");
     assert!(r.keep_programs(&dir));
     // Nothing is linked without the other threads.
@@ -342,12 +399,12 @@ fn kept_sources_are_linked_again_for_a_driver_that_has_not_linked_them() {
     let mut steps = Vec::new();
     assert_eq!(
         r.link_kept_sources(&mut |done, total| steps.push((done, total))),
-        2
+        4
     );
-    assert_eq!(steps, [(0, 2), (1, 2), (2, 2)]);
-    assert_eq!(kept_files(&dir, ".bin").len(), 2);
-    assert_eq!(kept_files(&dir, ".src").len(), 2);
-    // Both programs are there for the first draw that needs them, and nothing is left to do.
+    assert_eq!(steps, [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]);
+    assert_eq!(kept_files(&dir, ".bin").len(), 4);
+    assert_eq!(kept_files(&dir, ".src").len(), 4);
+    // The programs are there for the first draw that needs them, and nothing is left to do.
     assert_eq!(draw_both(&mut r), first);
     assert_eq!(r.link_kept_sources(&mut |_, _| panic!("no progress")), 0);
     let _ = std::fs::remove_dir_all(&dir);
@@ -386,8 +443,8 @@ fn programs_linked_in_the_background_arrive_and_draw() {
     }
     // What the other threads linked is kept like the rest.
     if kept {
-        assert_eq!(kept_files(&dir, ".bin").len(), 2);
-        assert_eq!(kept_files(&dir, ".src").len(), 2);
+        assert_eq!(kept_files(&dir, ".bin").len(), 4);
+        assert_eq!(kept_files(&dir, ".src").len(), 4);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -408,7 +465,8 @@ fn linked_programs_are_kept_and_taken_back() {
         }
         r.bind_color(COLOR, W, H, Some(&vec![[0; 4]; W * H]));
         r.bind_depth(None, None);
-        // One program of each kind: the fixed vertex shader's, and a translated one's.
+        // Four programs: the fixed vertex shader's and a translated one's, and the fragment
+        // program each is joined with.
         let fragment = flat(7);
         let quad = quad(-1.0, 0.0, 0.5);
         r.draw(&draw(&fragment, &[[1.0, 0.0, 0.0, 1.0]], &quad));
@@ -422,15 +480,15 @@ fn linked_programs_are_kept_and_taken_back() {
     let Some((first, kept)) = run(Some(0)) else {
         return;
     };
-    assert_eq!(kept, 2);
+    assert_eq!(kept, 4);
     // A file the driver cannot take is made again.
     let broken = kept_files(&dir, ".bin").remove(0);
     std::fs::write(&broken, b"KITSUPB1\x01\x00\x00\x00nonsense").expect("writing");
-    let (second, kept) = run(Some(2)).expect("the same driver");
-    assert_eq!(kept, 2);
+    let (second, kept) = run(Some(4)).expect("the same driver");
+    assert_eq!(kept, 4);
     assert_eq!(first, second);
     assert!(std::fs::read(&broken).expect("reading").len() > 20);
-    let (third, _) = run(Some(2)).expect("the same driver");
+    let (third, _) = run(Some(4)).expect("the same driver");
     assert_eq!(first, third);
     assert!(first.contains(&[255, 0, 0, 255]) && first.contains(&[0, 0, 255, 255]));
     let _ = std::fs::remove_dir_all(&dir);

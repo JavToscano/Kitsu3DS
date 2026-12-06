@@ -48,6 +48,9 @@ device. That compiler does not exist; today the game's code runs in the interpre
   until it is there. The alternative, linking where the draw is, stopped the game for one
   to two seconds whenever a scene brought its twenty programs. What is left out shows a
   moment late, once in the life of a port.
+- A kept program is one stage of a draw (its vertex program, or its fragment program), not
+  the pair: the renderer joins them when it draws (ADR-014), so what a game needs kept
+  grows with its materials plus its meshes' shaders, not with their combinations.
 - Next to each linked program the port keeps its source (`programs/src/`), which no driver
   change spoils. When a game is opened, the sources this driver has not linked (a new
   driver, a new version of the app) are all linked before the first frame, on the same two
@@ -133,4 +136,8 @@ device. That compiler does not exist; today the game's code runs in the interpre
   no linked program: 2059 and 2211 ms for the 21 right after installing the app, the
   progress seen on screen, then a first frame of 65-69 ms; 34 ms when the driver's own
   cache still had them. After a real system update, and with a long game's programs: Pending.
+- AYN Thor, programs kept by stage: a scene with nothing kept shows whole after 2.3 s (26
+  programs) with no frame over 55 ms; with them kept, no frame over 55 ms either and the
+  picture is the one of the build before in four scenes. Speed 1.0; one point more of GPU
+  load and one or two of CPU than with pairs (`docs/STATUS.md`).
 - Sound heard, sound latency, physical buttons pressed: Pending.

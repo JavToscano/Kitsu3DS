@@ -125,7 +125,9 @@ pub struct Program {
     /// The fragment shader. Uniforms: `u[N]` (vec4 values of [`Draw::uniforms`]), `tex0`,
     /// `tex1`, `tex2` (the texture units), `lut` (the lighting tables, when used) and
     /// `fog_lut[128]` (when used). Output: `frag`. With [`FRAGMENT_DEPTH_DEFINE`] defined it
-    /// also writes the fragment's depth.
+    /// also writes the fragment's depth. It declares every output of [`VERTEX_SHADER`] as an
+    /// input, in the same words, whether it reads it or not: a backend may link it apart
+    /// from the vertex shader, and then the two fit only if they name the same things.
     pub fragment: String,
 }
 
