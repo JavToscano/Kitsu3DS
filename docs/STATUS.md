@@ -131,9 +131,30 @@ como mucho dos programas (con luz y sin ella), que es lo que `foresee` genera.
   8,6 % → 9,6 % y 57 % → 58 %. Velocidad 1,0 en ambos. Temperatura en sesión larga:
   **Pendiente**.
 
-Queda: emparejar cada malla con su sombreador de vértices, compilar al generar el port, y
-leer lo que no viene en listas (interfaz, `CGFX`, efectos). Nada de esto está aún en la
-app: el port sigue guardando solo lo que el juego pide al correr. **Pendiente.**
+**Etapa 3: sombreadores de vértices.** Están en el cartucho como archivos de sombreador
+(`DVLB`, 291, muchos dentro de los propios modelos): instrucciones, descriptores, punto de
+entrada y a dónde va cada salida. `foresee` los lee y los traduce con el mismo traductor
+que al dibujar. Lo que elige qué instrucciones corren son las constantes booleanas, que
+están en la lista de dibujo de cada malla, y una constante entera que el juego pone al
+dibujar (cuántas luces: una o dos en la muestra).
+
+- Con las constantes de las mallas del mismo archivo que el sombreador: 168 programas
+  distintos, y salen 10 de los 32 que la muestra pidió. La malla y su sombreador suelen
+  estar en archivos distintos.
+- Con las constantes de todas las mallas del cartucho, con una luz y con dos: 2.437
+  programas distintos (1,5 s), y salen **los 32 de 32**. Sobran muchos: no se sabe qué
+  malla usa qué sombreador.
+
+Un programa enlazado es un par (vértices, fragmentos), y sin saber qué malla va con qué
+sombreador los pares posibles son demasiados (2.437 × 2.176). Dos salidas: leer en los
+modelos qué sombreador nombra cada material, o enlazar vértices y fragmentos por separado
+(programas separables de OpenGL ES 3.1) y juntarlos al dibujar, con lo que bastaría
+compilar unos y otros una vez (unos 4.600). La segunda no depende del formato del juego,
+pero hay que medir en el Thor qué cuesta juntar un par por primera vez. **Pendiente.**
+
+Queda además compilar al generar el port y leer lo que no viene en listas (interfaz,
+`CGFX`, efectos). Nada de esto está aún en la app: el port sigue guardando solo lo que el
+juego pide al correr.
 
 **Ajustes del juego que no se aplicaban.** En un dispositivo de dos pantallas la app enviaba
 siempre una pantalla del juego a cada display e ignoraba el diseño elegido y los controles

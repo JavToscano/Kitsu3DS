@@ -10,7 +10,9 @@
 //! with it off and with it on.
 
 use super::hw::fragment_code;
+use super::vertex_glsl::VertexProgram;
 use super::{Pica, REG_COUNT};
+use crate::shader::Shader;
 use crate::texture::{Sampler, Texture, TextureFormat, Wrap};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -100,6 +102,10 @@ pub struct Foreseer {
     pica: Pica,
     /// Stands for whatever texture a unit will have.
     texture: Arc<Texture>,
+    /// The shader files noted, each once.
+    shaders: Vec<(Shader, Vec<Entry>)>,
+    /// The boolean constants of the meshes noted.
+    bools: BTreeSet<u16>,
 }
 
 impl Default for Foreseer {
@@ -107,6 +113,8 @@ impl Default for Foreseer {
         Self {
             pica: Pica::new(),
             texture: Arc::new(Texture::new(TextureFormat::Rgba8, 8, 8, vec![0; 256])),
+            shaders: Vec::new(),
+            bools: BTreeSet::new(),
         }
     }
 }
@@ -155,6 +163,178 @@ impl Foreseer {
             }
         }
         materials
+    }
+}
+
+/// A vertex program in a shader file: what the game puts on the registers to use it.
+struct Entry {
+    /// First instruction.
+    main: usize,
+    /// The integer constants the file gives.
+    ints: [[u8; 4]; 4],
+    /// GPUREG_SH_OUTMAP_O0 to O6.
+    map: [u32; 7],
+}
+
+/// The vertex programs of the shader file (`DVLB`) that starts `data`: its instructions and
+/// operand descriptors, and its entries. `None` if it is not one, or is cut short.
+///
+/// Layout, all little-endian: `DVLB`, how many entries, and the offset of each; then
+/// `DVLP`, with (at 8) where its instruction words are and how many, and (at 16) the same
+/// for its operand descriptors, eight bytes each; each entry is `DVLE`, with its kind at 6
+/// (0 for a vertex program), its first instruction at 8, and at 24 and 40 where its tables
+/// of constants (20 bytes each) and of outputs (8 bytes each) are and how many they hold.
+fn shader_file(data: &[u8]) -> Option<(Shader, Vec<Entry>)> {
+    let u32_at = |at: usize| Some(word(data.get(at..at.checked_add(4)?)?, 0) as usize);
+    let u16_at = |at: usize| Some(u32_at(at)? & 0xFFFF);
+    if data.get(..4)? != b"DVLB" {
+        return None;
+    }
+    let count = u32_at(4)?.min(64);
+    let dvlp = 8 + 4 * count;
+    if data.get(dvlp..dvlp + 4)? != b"DVLP" {
+        return None;
+    }
+    let mut shader = Shader::default();
+    let (code, words) = (dvlp + u32_at(dvlp + 8)?, u32_at(dvlp + 12)?);
+    for (i, w) in shader.code.iter_mut().enumerate().take(words) {
+        *w = u32_at(code + 4 * i)? as u32;
+    }
+    let (descs, n) = (dvlp + u32_at(dvlp + 16)?, u32_at(dvlp + 20)?);
+    for (i, d) in shader.desc.iter_mut().enumerate().take(n) {
+        *d = u32_at(descs + 8 * i)? as u32;
+    }
+    let mut entries = Vec::new();
+    for i in 0..count {
+        let at = u32_at(8 + 4 * i)?;
+        if data.get(at..at + 4)? != b"DVLE" || data.get(at + 6)? != &0 {
+            continue;
+        }
+        let mut entry = Entry {
+            main: u32_at(at + 8)?,
+            ints: [[0; 4]; 4],
+            map: [0x1F1F_1F1F; 7],
+        };
+        let (constants, n) = (at + u32_at(at + 24)?, u32_at(at + 28)?);
+        for k in 0..n.min(256) {
+            let c = constants + 20 * k;
+            let (kind, reg) = (u16_at(c)?, u16_at(c + 2)?);
+            if kind == 1 && reg < 4 {
+                entry.ints[reg].copy_from_slice(data.get(c + 4..c + 8)?);
+            }
+        }
+        let (outputs, n) = (at + u32_at(at + 40)?, u32_at(at + 44)?);
+        for k in 0..n.min(64) {
+            let o = outputs + 8 * k;
+            let (kind, reg, mask) = (u16_at(o)?, u16_at(o + 2)?, u16_at(o + 4)?);
+            // What each kind of output carries, component after component.
+            let carried: &[u32] = match kind {
+                0 => &[0, 1, 2, 3],
+                1 => &[4, 5, 6, 7],
+                2 => &[8, 9, 10, 11],
+                3 => &[0xC, 0xD],
+                4 => &[0x10],
+                5 => &[0xE, 0xF],
+                6 => &[0x16, 0x17],
+                8 => &[0x12, 0x13, 0x14],
+                _ => &[],
+            };
+            let Some(word) = entry.map.get_mut(reg) else {
+                continue;
+            };
+            let components = (0..4).filter(|c| mask >> c & 1 != 0);
+            for (c, what) in components.zip(carried) {
+                *word = *word & !(0xFF << (8 * c)) | what << (8 * c);
+            }
+        }
+        entries.push(entry);
+    }
+    Some((shader, entries))
+}
+
+impl Foreseer {
+    /// The vertex programs the shader files in `data` hold, as the meshes in `data` use
+    /// them, added to `programs`: each is the text of a `VertexProgram`. Returns how many
+    /// shader files were found.
+    pub fn vertex_programs(&mut self, data: &[u8], programs: &mut BTreeSet<String>) -> usize {
+        let mut files = 0;
+        let mut bools: Option<BTreeSet<u16>> = None;
+        let mut at = 0;
+        while let Some(found) = data[at..].windows(4).position(|w| w == b"DVLB") {
+            at += found;
+            if let Some((mut shader, entries)) = shader_file(&data[at..]) {
+                files += 1;
+                // The boolean constants are the mesh's: every value a list here gives them.
+                let bools = bools.get_or_insert_with(|| {
+                    lists(data)
+                        .iter()
+                        .flat_map(|list| &list.writes)
+                        .filter(|w| w.0 == 0x2B0 && w.2 == 0xF && w.1 >> 16 == 0x7FFF)
+                        .map(|w| w.1 as u16)
+                        .collect()
+                });
+                for entry in &entries {
+                    shader.entry = entry.main;
+                    shader.int_uniforms = entry.ints;
+                    for &mesh in bools.iter() {
+                        shader.bool_uniforms = mesh;
+                        if let Some(p) = VertexProgram::new(&shader, &entry.map, 0) {
+                            programs.insert(p.source);
+                        }
+                    }
+                }
+            }
+            at += 4;
+        }
+        files
+    }
+}
+
+impl Foreseer {
+    /// Takes in the shader files and the meshes of `data`, for
+    /// [`Foreseer::every_vertex_program`]: a mesh need not be in the file its shader is in.
+    pub fn note(&mut self, data: &[u8]) {
+        let mut at = 0;
+        while let Some(found) = data[at..].windows(4).position(|w| w == b"DVLB") {
+            at += found;
+            if let Some((shader, entries)) = shader_file(&data[at..])
+                && !self
+                    .shaders
+                    .iter()
+                    .any(|(known, _)| known.code == shader.code && known.desc == shader.desc)
+            {
+                self.shaders.push((shader, entries));
+            }
+            at += 4;
+        }
+        for list in lists(data) {
+            for w in list.writes {
+                if w.0 == 0x2B0 && w.2 == 0xF && w.1 >> 16 == 0x7FFF {
+                    self.bools.insert(w.1 as u16);
+                }
+            }
+        }
+    }
+
+    /// Every vertex program of the shader files noted, with the boolean constants of every
+    /// mesh noted, under one light and under two.
+    pub fn every_vertex_program(&self, programs: &mut BTreeSet<String>) {
+        for (shader, entries) in &self.shaders {
+            let mut shader = shader.clone();
+            for entry in entries {
+                shader.entry = entry.main;
+                for first in [entry.ints[0], [0, 0, 1, 0], [1, 0, 0, 0]] {
+                    shader.int_uniforms = entry.ints;
+                    shader.int_uniforms[0] = first;
+                    for &mesh in &self.bools {
+                        shader.bool_uniforms = mesh;
+                        if let Some(p) = VertexProgram::new(&shader, &entry.map, 0) {
+                            programs.insert(p.source);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -209,5 +389,52 @@ mod tests {
         assert_eq!(fragment_programs(&[0xEE; 64], &mut programs), 0);
         assert_eq!(fragment_programs(&[], &mut programs), 0);
         assert_eq!(programs.len(), 2);
+    }
+
+    /// A shader file with one vertex program: `o0 = v0; end`, position from `o0`.
+    fn shader() -> Vec<u8> {
+        let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let mov = (0x13 << 26) | (0 << 21) | (0 << 12);
+        let mut file = b"DVLB".to_vec();
+        // One entry, 68 bytes on; then DVLP: code at 40 (2 words), descriptors at 48 (1).
+        file.extend(words(&[1, 68]));
+        file.extend(b"DVLP");
+        file.extend(words(&[0, 40, 2, 48, 1, 0, 0, 0, 0]));
+        file.extend(words(&[mov, 0x22 << 26]));
+        file.extend(words(&[0xF | (0x1B << 5) | (0x1B << 14) | (0x1B << 23), 0]));
+        assert_eq!(file.len(), 68);
+        // DVLE: a vertex program from instruction 0; no constants; one output at 64.
+        file.extend(b"DVLE");
+        file.extend(words(&[0, 0, 1, 0, 0, 64, 0, 0, 0, 64, 1, 0, 0, 0, 0]));
+        // Output: position, register 0, all four components.
+        file.extend([0, 0, 0, 0, 0xF, 0, 0, 0]);
+        file
+    }
+
+    #[test]
+    fn a_shader_file_gives_its_vertex_program_with_the_constants_of_a_mesh() {
+        let mut data = vec![0xEE; 8];
+        data.extend(shader());
+        while data.len() % 4 != 0 {
+            data.push(0xEE);
+        }
+        // A mesh's list: the boolean constants, then something else.
+        data.extend(command(0x2B0, &[0x7FFF_0001]));
+        data.extend(command(0x25F, &[1]));
+        let mut foreseer = Foreseer::default();
+        let mut programs = BTreeSet::new();
+        assert_eq!(foreseer.vertex_programs(&data, &mut programs), 1);
+        assert_eq!(programs.len(), 1);
+        let source = programs.iter().next().unwrap();
+        assert!(source.contains("o0 = i0;"), "{source}");
+        assert!(source.contains("pos.w = o0.w;"), "{source}");
+        // The same through what is noted, a file at a time.
+        let mut every = BTreeSet::new();
+        foreseer.note(&shader());
+        foreseer.note(&command(0x2B0, &[0x7FFF_0001, 0]).repeat(2));
+        foreseer.every_vertex_program(&mut every);
+        assert_eq!(every, programs);
+        // A file cut short gives nothing.
+        assert_eq!(foreseer.vertex_programs(&shader()[..80], &mut every), 0);
     }
 }

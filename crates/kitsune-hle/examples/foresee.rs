@@ -12,15 +12,18 @@ use std::collections::BTreeSet;
 /// The fragment shader of a kept source file, from its first uniform on (what comes before
 /// is the renderer's).
 fn fragment_of(bytes: &[u8]) -> Option<String> {
+    stage_of(bytes, 0x8B30, "uniform vec4 u[")
+}
+
+/// The shader of kind `wanted` in a kept source file, from the first `start` on.
+fn stage_of(bytes: &[u8], wanted: u32, start: &str) -> Option<String> {
     let mut rest = bytes.strip_prefix(b"KITSUSH1").unwrap_or(bytes);
     while rest.len() >= 8 {
         let kind = u32::from_le_bytes(rest[..4].try_into().ok()?);
         let len = u32::from_le_bytes(rest[4..8].try_into().ok()?) as usize;
         let text = std::str::from_utf8(rest.get(8..8 + len)?).ok()?;
-        if kind == 0x8B30 {
-            return text
-                .find("uniform vec4 u[")
-                .map(|at| text[at..].to_string());
+        if kind == wanted {
+            return text.find(start).map(|at| text[at..].to_string());
         }
         rest = &rest[8 + len..];
     }
@@ -42,6 +45,7 @@ fn main() {
     let mut foreseer = Foreseer::default();
     let mut programs = BTreeSet::new();
     let mut materials = 0;
+    let (mut vertex, mut shader_files) = (BTreeSet::new(), 0);
     // The game's own code holds lists too: what it draws without a model.
     if let Ok(code) = ncch.code(&src) {
         let before = programs.len();
@@ -54,6 +58,8 @@ fn main() {
             .expect("cannot read a file");
         unpack::each_piece(&data, &mut |piece| {
             materials += foreseer.fragment_programs(piece, &mut programs);
+            shader_files += foreseer.vertex_programs(piece, &mut vertex);
+            foreseer.note(piece);
         });
     }
     println!(
@@ -61,7 +67,30 @@ fn main() {
         programs.len(),
         started.elapsed().as_secs_f64()
     );
+    println!(
+        "{shader_files} shader files, {} distinct vertex programs",
+        vertex.len()
+    );
+    let near = vertex.len();
+    let started = std::time::Instant::now();
+    foreseer.every_vertex_program(&mut vertex);
+    println!(
+        "with every mesh's constants: {} distinct vertex programs ({near} from a shader's own file), {:.1} s",
+        vertex.len(),
+        started.elapsed().as_secs_f64()
+    );
     let Some(folder) = args.next() else { return };
+    let asked_vertex: BTreeSet<String> = std::fs::read_dir(&folder)
+        .expect("cannot list the folder")
+        .flatten()
+        .filter_map(|e| stage_of(&std::fs::read(e.path()).ok()?, 0x8B31, "layout(location"))
+        .filter(|s| s.contains("uniform vec4 c[96]"))
+        .collect();
+    println!(
+        "asked for: {} vertex programs, {} foretold",
+        asked_vertex.len(),
+        asked_vertex.iter().filter(|s| vertex.contains(*s)).count()
+    );
     let asked: BTreeSet<String> = std::fs::read_dir(folder)
         .expect("cannot list the folder")
         .flatten()
@@ -77,6 +106,16 @@ fn main() {
         unlit.len()
     );
     if let Some(dir) = args.next() {
+        for (i, s) in asked_vertex
+            .iter()
+            .filter(|s| !vertex.contains(*s))
+            .enumerate()
+        {
+            let _ = std::fs::write(format!("{dir}/vmissed-{i}.vert"), s);
+        }
+        for (i, s) in vertex.iter().enumerate() {
+            let _ = std::fs::write(format!("{dir}/vforetold-{i}.vert"), s);
+        }
         for (i, s) in unlit.iter().filter(|s| !programs.contains(**s)).enumerate() {
             let _ = std::fs::write(format!("{dir}/missed-{i}.frag"), s);
         }
