@@ -1083,6 +1083,11 @@ pub struct Pica {
     native: NativePrograms,
     /// Vertex programs as GLSL, for a backend that shades vertices itself.
     hosted: HostPrograms,
+    /// The colour buffer whose draws are left out (see [`Pica::leave_out`]), and how many
+    /// have been.
+    left_out: Option<(u32, u64)>,
+    /// `KITSUNE_HOST_WHY`: draws and vertices by who shaded them and why, since last told.
+    host_why: std::collections::BTreeMap<&'static str, (usize, usize)>,
     spare: Spare,
     fixed_index: usize,
     fixed_words: Vec<u32>,
@@ -1163,6 +1168,8 @@ impl Pica {
             gs: ShaderUnit::default(),
             native: NativePrograms::default(),
             hosted: HostPrograms::default(),
+            host_why: Default::default(),
+            left_out: None,
             spare: Spare::default(),
             fixed_index: 0,
             immediate: Vec::new(),
@@ -1949,6 +1956,16 @@ impl Pica {
     }
 
     /// Draws the vertices submitted in immediate mode since the last draw.
+    /// From now on, draws into the colour buffer at the virtual address `addr` are left out
+    /// (registers still change as the lists say); `None` ends it. Returns how many draws were
+    /// left out since the last call. For whoever knows that what is drawn there will not be
+    /// seen (the picture for the right eye, see `kitsune_hle::gsp`).
+    pub fn leave_out(&mut self, addr: Option<u32>) -> u64 {
+        let before = self.left_out.map_or(0, |(_, count)| count);
+        self.left_out = addr.map(|addr| (addr, 0));
+        before
+    }
+
     fn draw_immediate(&mut self, mem: &mut AddressSpace) -> Result<()> {
         let vertices = std::mem::take(&mut self.immediate);
         self.draw(mem, None, vertices)
@@ -1963,6 +1980,12 @@ impl Pica {
         immediate: Vec<[[f32; 4]; 16]>,
     ) -> Result<()> {
         self.stats.draws += 1;
+        if let Some((addr, count)) = &mut self.left_out
+            && phys_to_virt(self.regs[0x11D] << 3) == Some(*addr)
+        {
+            *count += 1;
+            return Ok(());
+        }
         // Textures first: reading one may have to write the render targets back (and drop them).
         let units = timed(1, || self.texture_units(mem));
         if !timed(2, || self.load_target(mem)) {
@@ -2044,6 +2067,26 @@ impl Pica {
         } else {
             None
         };
+        if crate::debug_env!("KITSUNE_HOST_WHY").is_some() {
+            let why = if host.is_some() {
+                "host"
+            } else if geometry {
+                "geometry"
+            } else if !self.hw_shades_vertices(drawn) {
+                "small"
+            } else if self.hosted.hold == HOST_HOLD {
+                "refused"
+            } else {
+                "held"
+            };
+            let tally = self.host_why.entry(why).or_default();
+            tally.0 += 1;
+            tally.1 += drawn;
+            if self.stats.draws.is_multiple_of(5000) {
+                eprintln!("host why: {:?}", self.host_why);
+                self.host_why.clear();
+            }
+        }
         // Vertex shader per unique vertex.
         let mut inputs = immediate;
         let mut spare = std::mem::take(&mut self.spare.vertex);

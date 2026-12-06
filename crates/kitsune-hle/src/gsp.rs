@@ -126,14 +126,115 @@ pub type SharedFrames = Arc<Mutex<FrameSink>>;
 #[derive(Clone, Copy, Debug)]
 struct FbDescription {
     left: u32,
+    right: u32,
     stride: u32,
     format: PixelFormat,
+}
+
+/// Whose eye a display transfer's output is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Eye {
+    Left,
+    Right,
+    /// Neither: the bottom screen, or a buffer not yet seen on the top one.
+    Other,
+}
+
+/// Frames in a row with the right eye after the left before the right eye is left out.
+const EYE_STREAK: u32 = 24;
+/// Times the right eye was left out wrongly after which it is not tried again.
+const EYE_FAULTS: u32 = 3;
+
+/// Leaving out the picture for the right eye.
+///
+/// A game with stereoscopic pictures draws the top screen twice a frame, into one render
+/// buffer, and transfers each to its framebuffer; many do so whatever the 3D slider says.
+/// Only the left one is shown here, so the other is work for nothing. A game asks for the
+/// transfer after its draws are done, so which eye a draw is for is not known when it comes;
+/// it is foretold from the frames before: when, time after time, the transfer that follows
+/// one for the left eye goes from the same buffer to a right framebuffer, the draws into
+/// that buffer after the next left one are left out, and so is the transfer. If it then
+/// goes another way, that picture lacks its draws (once) and the count starts again. A game
+/// that draws the right eye first is not helped.
+///
+/// None of this is in a saved state: after loading one, both eyes are drawn until the frames
+/// say again which is which.
+#[derive(Debug, Default)]
+struct Eyes {
+    /// Top framebuffers the game has put on display, for each eye.
+    left: Vec<u32>,
+    right: Vec<u32>,
+    /// The render buffer of the last display transfer, if it was for the left eye.
+    after_left: Option<u32>,
+    /// Left transfers in a row followed by one for the right eye from the same buffer.
+    streak: u32,
+    /// The render buffer whose draws are being left out.
+    leaving: Option<u32>,
+    faults: u32,
+}
+
+impl Eyes {
+    /// Notes the framebuffers of the top screen the game has on display.
+    fn shown(&mut self, left: u32, right: u32) {
+        if right == 0 || right == left {
+            return;
+        }
+        for (seen, addr) in [(&mut self.left, left), (&mut self.right, right)] {
+            if !seen.contains(&addr) {
+                if seen.len() >= 8 {
+                    seen.remove(0);
+                }
+                seen.push(addr);
+            }
+        }
+    }
+
+    /// A display transfer from `src` to the `len` bytes at `dst` is about to run, and
+    /// `left_out` draws were left out since the last one. Returns whether the transfer is to
+    /// be left out too, and the render buffer whose draws are to be left out until the next.
+    fn transfer(&mut self, src: u32, dst: u32, len: u32, left_out: u64) -> (bool, Option<u32>) {
+        // A framebuffer on display may start some lines into what the transfer writes.
+        let within = |seen: &[u32]| seen.iter().any(|&a| a >= dst && a - dst < len);
+        let eye = if within(&self.left) {
+            Eye::Left
+        } else if within(&self.right) {
+            Eye::Right
+        } else {
+            Eye::Other
+        };
+        let skip = self.leaving.take() == Some(src) && eye == Eye::Right;
+        if let Some(left) = self.after_left.take() {
+            self.streak = if eye == Eye::Right && src == left {
+                self.streak + 1
+            } else {
+                0
+            };
+        }
+        if !skip && left_out > 0 {
+            self.faults += 1;
+            self.streak = 0;
+        }
+        if kitsune_gpu::debug_env!("KITSUNE_EYES").is_some() {
+            eprintln!(
+                "eyes {src:#x} -> {dst:#x} {eye:?} streak {} skip {skip} left out {left_out}",
+                self.streak
+            );
+        }
+        if eye == Eye::Left {
+            self.after_left = Some(src);
+            if self.streak >= EYE_STREAK && self.faults < EYE_FAULTS {
+                self.leaving = Some(src);
+            }
+        }
+        (skip, self.leaving)
+    }
 }
 
 /// The graphics service.
 #[derive(Debug, Default)]
 pub struct Gsp {
     pica: Pica,
+    eyes: Eyes,
     sink: Option<SharedFrames>,
     dirty: bool,
     /// How many times the screens were shown.
@@ -220,6 +321,7 @@ impl Gsp {
         };
         Ok(Some(FbDescription {
             left,
+            right,
             stride,
             format,
         }))
@@ -238,6 +340,9 @@ impl Gsp {
         let Some(desc) = self.framebuffer_description(ctx, client, bottom)? else {
             return Ok(None);
         };
+        if !bottom {
+            self.eyes.shown(desc.left, desc.right);
+        }
         let width = if bottom { BOTTOM_WIDTH } else { TOP_WIDTH };
         // A hardware renderer may hold this screen larger than the console shows it.
         let shown = self.pica.show_scaled_screen(
@@ -278,6 +383,16 @@ impl Gsp {
     fn execute(&mut self, ctx: &mut ServiceContext<'_>, w: &[u32; 8]) {
         // A display transfer from what the hardware renderer drew can wait: the renderer
         // keeps the screen, and memory gets it if something asks.
+        if w[0] as u8 == 3 && kitsune_gpu::debug_env!("KITSUNE_BOTH_EYES").is_none() {
+            let left_out = self.pica.leave_out(None);
+            // At least two bytes a pixel.
+            let len = (w[4] & 0xFFFF) * (w[4] >> 16) * 2;
+            let (skip, next) = self.eyes.transfer(w[1], w[2], len, left_out);
+            self.pica.leave_out(next);
+            if skip {
+                return;
+            }
+        }
         if w[0] as u8 == 3 {
             let transfer = DisplayTransfer {
                 src: w[1],
@@ -698,6 +813,37 @@ impl HleService for Gsp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_right_eye_is_left_out_once_frames_repeat_and_a_change_is_noticed() {
+        let mut eyes = super::Eyes::default();
+        let (render, len) = (0x1F0F_8000, 0x3_4000);
+        let (left, right, bottom) = (0x1F00_0000, 0x1F03_4000, 0x1F06_8000);
+        // The framebuffers on display start some lines into what the transfers write.
+        eyes.shown(left + 0x2000, right + 0x2000);
+        for _ in 0..super::EYE_STREAK {
+            assert_eq!(eyes.transfer(render, left, len, 0), (false, None));
+            assert_eq!(eyes.transfer(render, right, len, 0), (false, None));
+            assert_eq!(eyes.transfer(0x1F10_4000, bottom, len, 0), (false, None));
+        }
+        // From now on the draws after the left eye's transfer are left out, and the right
+        // eye's transfer with them.
+        assert_eq!(eyes.transfer(render, left, len, 0), (false, Some(render)));
+        assert_eq!(eyes.transfer(render, right, len, 200), (true, None));
+        // The game stops drawing the right eye: one picture lacks its draws, and both eyes
+        // are drawn again until the frames repeat.
+        assert_eq!(eyes.transfer(render, left, len, 0), (false, Some(render)));
+        assert_eq!(eyes.transfer(render, left, len, 200), (false, None));
+        assert_eq!(eyes.faults, 1);
+        assert_eq!(eyes.transfer(render, right, len, 0), (false, None));
+        // A game with one picture a frame is never touched.
+        let mut mono = super::Eyes::default();
+        mono.shown(left, left);
+        mono.shown(left, 0);
+        for _ in 0..100 {
+            assert_eq!(mono.transfer(render, left, len, 0), (false, None));
+        }
+    }
+
     use super::*;
     use crate::testbed::TestBed;
     use kitsune_kernel::ResetType;

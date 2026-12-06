@@ -20,6 +20,43 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-06 (Mario Kart 7: carrera a velocidad completa en el Thor y guardado)
+
+**El ojo derecho no se dibuja.** Mario Kart 7 dibuja la pantalla superior dos veces por
+fotograma (una por ojo, en el mismo búfer) y transfiere cada una a su framebuffer, aunque
+el deslizador 3D esté a cero. Aquí solo se muestra el izquierdo. El juego pide la
+transferencia cuando ya ha dibujado, así que qué ojo es cada dibujo se deduce de los
+fotogramas anteriores (`Eyes` en `gsp.rs`): tras 24 fotogramas seguidos en que a la
+transferencia del ojo izquierdo le sigue una al derecho desde el mismo búfer, los dibujos a
+ese búfer después de la del izquierdo se omiten (`Pica::leave_out`), y la transferencia
+también. Si el juego cambia de patrón, una imagen sale sin sus dibujos (una vez) y la
+cuenta vuelve a empezar; a la tercera vez no se intenta más. No va en los estados
+guardados. `KITSUNE_BOTH_EYES=1` lo desactiva. Un juego que dibuje primero el ojo derecho
+no se beneficia.
+
+- Mac, carrera de demostración: 244 dibujos omitidos por fotograma; las pantallas tras 300
+  fotogramas son idénticas byte a byte con y sin la omisión.
+- **Thor, carrera de demostración: velocidad 0,96–1,04** (antes 0,52–0,57). Fotogramas
+  lentos de 17–18 ms (antes 26–39): listas 7, sombreador de vértices 2–3, preparación 5,
+  dibujo 2–3. Va justo: 1368 fotogramas pasaron de 16,7 ms en unos 3 minutos, casi todos
+  por 1 ms. Batería a 24,0 °C al medir. **Una carrera jugada, con más karts en pantalla o
+  una sesión larga: Pendiente.**
+- Omega Ruby: no dibuja dos ojos en los estados mirados (la omisión no se activa); 8
+  estados tras 300 fotogramas, pantallas idénticas a las de antes.
+- La memoria del framebuffer derecho queda sin actualizar. Ningún juego visto la lee.
+
+**Guardado.** En el Thor, al segundo arranque el juego decía que sus datos estaban
+corruptos y los borraba. Abre sus archivos con la opción de crear (quedan vacíos) y los
+escribe enteros; aquí una escritura más allá del final se rechazaba, así que nunca se
+guardó nada (el archivo de guardado tenía 141 bytes). Ahora una escritura más allá del
+final alarga el archivo (`savedata.rs`). **Si la consola deja crecer así también un archivo
+creado con tamaño no se sabe.** Comprobado en el Mac (dos arranques seguidos, el segundo
+no formatea) y en el Thor (tras aceptar el borrado del guardado roto, al reabrir ya no
+avisa; 41 525 bytes).
+
+`KITSUNE_HOST_WHY=1` cuenta cada 5000 dibujos quién sombreó sus vértices y por qué. En la
+carrera: 9 de cada 10 dibujos son de menos de 192 vértices y se sombrean en la CPU.
+
 ## Actualización 2026-12-06 (Mario Kart 7 y Shovel Knight arrancan)
 
 Dos juegos más, además de Omega Ruby. Lo visto y lo medido, por separado para Mac y Thor.

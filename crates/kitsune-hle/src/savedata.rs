@@ -18,6 +18,8 @@ pub const NOT_FOUND: ResultCode = ResultCode(0xC880_4478);
 pub const PARENT_MISSING: ResultCode = ResultCode(0xC880_4471);
 /// A write would exceed the file's size (documented).
 pub const WRITE_TOO_LARGE: ResultCode = ResultCode(0xE0E0_46D1);
+/// The longest a file can be here.
+const MAX_FILE: u64 = 256 << 20;
 /// Read at a position past the end of the file (documented).
 pub const BAD_POSITION: ResultCode = ResultCode(0xE0E0_46C1);
 /// Invalid path or archive id (documented).
@@ -122,7 +124,7 @@ impl SaveStorage {
             return Err(ALREADY_EXISTS);
         }
         let size = usize::try_from(size).map_err(|_| WRITE_TOO_LARGE)?;
-        if size > (256 << 20) {
+        if size as u64 > MAX_FILE {
             return Err(WRITE_TOO_LARGE);
         }
         self.files.insert(path, vec![0; size]);
@@ -246,14 +248,18 @@ impl SaveStorage {
         Ok(file[start..end].to_vec())
     }
 
-    /// Writes `data` at `offset`; the file cannot grow.
+    /// Writes `data` at `offset`. A write past the end makes the file longer (the bytes in
+    /// between are zero): Mario Kart 7 opens its files with the "create" flag, which makes
+    /// them empty, and writes them whole. Whether the console also lets a file made with a
+    /// size grow this way is not known.
     pub fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<(), ResultCode> {
         let file = self.files.get_mut(&normalize(path)).ok_or(NOT_FOUND)?;
         let end = offset
             .checked_add(data.len() as u64)
+            .filter(|&end| end <= MAX_FILE)
             .ok_or(WRITE_TOO_LARGE)?;
         if end > file.len() as u64 {
-            return Err(WRITE_TOO_LARGE);
+            file.resize(end as usize, 0);
         }
         file[offset as usize..end as usize].copy_from_slice(data);
         Ok(())
@@ -305,14 +311,17 @@ mod tests {
     }
 
     #[test]
-    fn files_have_a_fixed_size_and_zero_contents() {
+    fn files_start_with_zero_contents_and_grow_when_written_past_their_end() {
         let mut s = formatted();
         s.create_file("/data.bin", 8).unwrap();
         assert_eq!(s.read("/data.bin", 0, 100).unwrap(), vec![0; 8]);
         s.write("/data.bin", 2, &[1, 2, 3]).unwrap();
         assert_eq!(s.read("data.bin", 1, 4).unwrap(), vec![0, 1, 2, 3]);
-        assert_eq!(s.write("/data.bin", 6, &[1, 2, 3]), Err(WRITE_TOO_LARGE));
         assert_eq!(s.read("/data.bin", 9, 1), Err(BAD_POSITION));
+        // A write past the end makes the file longer.
+        s.write("/data.bin", 9, &[1, 2, 3]).unwrap();
+        assert_eq!(s.read("/data.bin", 6, 100).unwrap(), vec![0, 0, 0, 1, 2, 3]);
+        assert_eq!(s.write("/data.bin", MAX_FILE, &[1]), Err(WRITE_TOO_LARGE));
         assert_eq!(s.create_file("/data.bin", 1), Err(ALREADY_EXISTS));
     }
 
