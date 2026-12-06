@@ -22,6 +22,12 @@ carried over), and the implementation is written from those descriptions and fro
 hardware documentation. The clone is kept outside this repository. This covers Pocket Native
 only; the other projects named above stay as they were.
 
+The same day the owner asked for Azahar to be read as well, to look for further improvements.
+The same rules hold, and more strictly: Azahar is under the GPL, so nothing of it may enter
+this repository in any form; it is read into prose descriptions by a reader that reports no
+code, and what Kitsu3DS does is checked against the public hardware documentation before it is
+written. Citra and the rest stay as they were.
+
 ## Alternatives
 Upstream integration (ADR-002): faster, rejected by the owner.
 
