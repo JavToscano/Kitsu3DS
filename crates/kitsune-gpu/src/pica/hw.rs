@@ -2232,7 +2232,10 @@ pub(super) fn fragment_code(
     u.push(st.buffer_color);
     let at = u.len() - 1;
     w.write(|s| {
-        let _ = writeln!(s, "    vec4 s5 = u[{at}];\n    vec4 s7 = vec4(0.0);");
+        let _ = writeln!(
+            s,
+            "    vec4 s5 = u[{at}];\n    vec4 n5 = s5;\n    vec4 s7 = vec4(0.0);"
+        );
     });
     w.note(st.program.len() as u32);
     for cfg in &st.program {
@@ -2319,12 +2322,13 @@ pub(super) fn fragment_code(
                     cfg.scale[0], cfg.scale[3]
                 );
             }
-            body.push_str("        s7 = o;\n");
+            // The buffer takes a stage's result one stage late (see `texenv`).
+            body.push_str("        s7 = o;\n        s5 = n5;\n");
             if cfg.buffer_rgb {
-                body.push_str("        s5.rgb = o.rgb;\n");
+                body.push_str("        n5.rgb = o.rgb;\n");
             }
             if cfg.buffer_alpha {
-                body.push_str("        s5.a = o.a;\n");
+                body.push_str("        n5.a = o.a;\n");
             }
             body.push_str("    }\n");
         });

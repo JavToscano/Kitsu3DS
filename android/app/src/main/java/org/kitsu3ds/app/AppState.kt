@@ -347,18 +347,23 @@ class AppState(private val context: Context) {
         return true
     }
 
-    /** A stick or a hat of a controller while a game runs: both move like the D-pad. */
+    /**
+     * A stick or a hat of a controller while a game runs: the stick moves the console's circle
+     * pad, as far as it is pushed, and the hat is the D-pad.
+     */
     fun onMotion(event: MotionEvent): Boolean {
         val running = session ?: return false
         if (event.source and InputDevice.SOURCE_JOYSTICK != InputDevice.SOURCE_JOYSTICK) return false
-        val x = event.getAxisValue(MotionEvent.AXIS_X) + event.getAxisValue(MotionEvent.AXIS_HAT_X)
-        val y = event.getAxisValue(MotionEvent.AXIS_Y) + event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        // A stick at rest rarely reads exactly zero.
+        val rest = { v: Float -> if (kotlin.math.abs(v) < 0.12f) 0f else v }
+        running.setStick(rest(event.getAxisValue(MotionEvent.AXIS_X)), rest(event.getAxisValue(MotionEvent.AXIS_Y)))
+        val (x, y) = event.getAxisValue(MotionEvent.AXIS_HAT_X) to event.getAxisValue(MotionEvent.AXIS_HAT_Y)
         var bits = 0
         if (x < -0.5f) bits = bits or Pad.LEFT
         if (x > 0.5f) bits = bits or Pad.RIGHT
         if (y < -0.5f) bits = bits or Pad.UP
         if (y > 0.5f) bits = bits or Pad.DOWN
-        running.setStick(bits)
+        running.setHat(bits)
         return true
     }
 }

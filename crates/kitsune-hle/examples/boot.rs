@@ -171,6 +171,23 @@ fn main() {
             kitsune_hle::hid::button::from_name(name).expect("button name"),
         ));
     }
+    // `--stick <x>,<y>@<first frame>[:<frames>]` pushes the circle pad (each axis -156..=156).
+    for (i, _) in args.iter().enumerate().filter(|(_, a)| *a == "--stick") {
+        let parsed = args.get(i + 1).and_then(|spec| {
+            let (at, when) = spec.split_once('@')?;
+            let (x, y) = at.split_once(',')?;
+            let (start, len) = when.split_once(':').unwrap_or((when, "6"));
+            Some((
+                start.parse().ok()?,
+                len.parse().ok()?,
+                x.parse().ok()?,
+                y.parse().ok()?,
+            ))
+        });
+        script
+            .sticks
+            .push(parsed.expect("--stick <x>,<y>@<frame>[:<frames>]"));
+    }
     // `--touch <x>,<y>@<first frame>[:<frames>]` taps the bottom screen.
     for spec in args
         .iter()

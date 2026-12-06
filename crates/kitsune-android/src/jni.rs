@@ -188,9 +188,10 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionStart<'local>(
     java_string(&mut env, &result)
 }
 
-/// `sessionInput(id: Long, pad: Int, touchX: Int, touchY: Int)`
+/// `sessionInput(id: Long, pad: Int, touchX: Int, touchY: Int, stickX: Int, stickY: Int)`
 ///
-/// Sets the buttons held and the touch on the bottom screen (negative: no touch).
+/// Sets the buttons held, the touch on the bottom screen (negative: no touch) and where the
+/// circle pad is pushed (each axis -156..=156, up and right positive).
 // SAFETY: the exported name is the one the Java virtual machine looks up for
 // `org.kitsu3ds.app.Native.sessionInput`; nothing else in the process defines it.
 #[unsafe(no_mangle)]
@@ -201,13 +202,16 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionInput<'local>(
     pad: jint,
     touch_x: jint,
     touch_y: jint,
+    stick_x: jint,
+    stick_y: jint,
 ) {
     let _ = catch_unwind(|| {
         let touch = u16::try_from(touch_x).ok().zip(u16::try_from(touch_y).ok());
         if let Some(session) = session(id)
             && let Ok(session) = session.lock()
         {
-            session.set_input(pad as u32, touch);
+            let axis = |v: jint| v.clamp(-0x9C, 0x9C) as i16;
+            session.set_input(pad as u32, touch, (axis(stick_x), axis(stick_y)));
         }
     });
 }

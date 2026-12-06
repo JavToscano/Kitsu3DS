@@ -29,7 +29,7 @@ object Native {
         audioRate: Int,
     ): String
 
-    external fun sessionInput(id: Long, pad: Int, touchX: Int, touchY: Int)
+    external fun sessionInput(id: Long, pad: Int, touchX: Int, touchY: Int, stickX: Int, stickY: Int)
 
     external fun sessionSurface(id: Long, screen: Int, surface: android.view.Surface?)
 

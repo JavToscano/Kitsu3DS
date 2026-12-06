@@ -2163,6 +2163,61 @@ impl Pica {
                 r[0xC2]
             );
         }
+        if crate::debug_env!("KITSUNE_DRAW_LOG").is_some_and(|v| v == "2") {
+            let r = &self.regs;
+            let stage = |b: usize| {
+                format!(
+                    "{:x}/{:x}/{:x}/{:x}/{:x}",
+                    r[b],
+                    r[b + 1],
+                    r[b + 2],
+                    r[b + 3],
+                    r[b + 4]
+                )
+            };
+            eprintln!(
+                "  #{} tex {:x} t0 {:x}@{:x} f{:x} t1 {:x}@{:x} f{:x} t2 {:x}@{:x} f{:x} light {:x} cfg {:x} {:x} n {:x} tev {} | {} | {} | {} | {} | {} upd {:x} buf {:x}",
+                self.stats.draws,
+                r[0x80],
+                r[0x82],
+                r[0x85] << 3,
+                r[0x8E],
+                r[0x92],
+                r[0x95] << 3,
+                r[0x96],
+                r[0x9A],
+                r[0x9D] << 3,
+                r[0x9E],
+                r[0x8F],
+                r[0x1C3],
+                r[0x1C4],
+                r[0x1C2],
+                stage(0xC0),
+                stage(0xC8),
+                stage(0xD0),
+                stage(0xD8),
+                stage(0xF0),
+                stage(0xF8),
+                r[0xE0],
+                r[0xFD]
+            );
+            if r[0x80] & 0x2000 != 0 {
+                eprintln!(
+                    "   attr {:x} {:x} map {:x} {:x} n {:x} fixed {:?} outmap {:x?} lights {:x?} lutin {:x} {:x} {:x}",
+                    r[0x201],
+                    r[0x202],
+                    r[0x2BB],
+                    r[0x2BC],
+                    r[0x2B9],
+                    self.fixed,
+                    &r[0x50..0x57],
+                    &r[0x140..0x150],
+                    r[0x1D0],
+                    r[0x1D1],
+                    r[0x1D9]
+                );
+            }
+        }
         if self.trace {
             let r = &self.regs;
             let cached_target = self.target.as_ref().map_or(0, |t| t.addr);
@@ -3191,6 +3246,8 @@ struct FragBatch {
     /// 5 buffer, 6 stage constant, 7 previous stage (the pipeline's result at the end),
     /// 8 and 9 the primary and secondary colours of fragment lighting.
     slots: [[[f32; 4]; BATCH]; 10],
+    /// What the combiner buffer becomes after the next stage (see [`texenv`]).
+    next: [[f32; 4]; BATCH],
     /// Normal quaternion and view vector of each fragment, for lighting.
     quat: [[f32; 4]; BATCH],
     view: [[f32; 3]; BATCH],
@@ -3208,6 +3265,7 @@ impl FragBatch {
             depth: [0.0; BATCH],
             uv: [[[0.0; 2]; BATCH]; 3],
             slots: [[[0.0; 4]; BATCH]; 10],
+            next: [[0.0; 4]; BATCH],
             quat: [[0.0; 4]; BATCH],
             view: [[0.0; 3]; BATCH],
             inp: [[[0.0; 4]; BATCH]; 3],
@@ -3912,11 +3970,25 @@ fn compile_stages(stages: &[Stage; 6], update: u32, lit: bool) -> Vec<CStage> {
 fn texenv(st: &DrawState, fb: &mut FragBatch, n: usize) {
     const ZERO: [f32; 4] = [0.0; 4];
     let FragBatch {
-        slots, inp, tmp, ..
+        slots,
+        inp,
+        tmp,
+        next,
+        ..
     } = fb;
-    // The buffer and "previous" slots start out constant; filling them is skipped when the
-    // first stage to read them comes after one that wrote them.
-    let mut buffer_written = false;
+    // The "previous" slot starts out constant; filling it is skipped when the first stage
+    // does not read it. The buffer starts as its register says, and takes a stage's result
+    // one stage late: what a stage leaves for it is seen from the stage after the next (the
+    // stage right after reads that result as "previous" anyway). `next` holds what the buffer
+    // becomes once the following stage is over.
+    let buffered = st
+        .program
+        .iter()
+        .any(|cfg| cfg.buffer_rgb || cfg.buffer_alpha || cfg.reads(5));
+    if buffered {
+        slots[5][..n].fill(st.buffer_color);
+        next[..n].fill(st.buffer_color);
+    }
     if st.program.first().is_none_or(|first| first.reads(7)) {
         slots[7][..n].fill(ZERO);
     }
@@ -3924,10 +3996,6 @@ fn texenv(st: &DrawState, fb: &mut FragBatch, n: usize) {
         let n_in = cfg.n_in;
         if cfg.reads(6) {
             slots[6][..n].fill(cfg.constant);
-        }
-        if !buffer_written && cfg.reads(5) {
-            slots[5][..n].fill(st.buffer_color);
-            buffer_written = true;
         }
         for i in 0..n_in {
             let c = &slots[cfg.rgb_slot[i] as usize][..n];
@@ -3991,18 +4059,17 @@ fn texenv(st: &DrawState, fb: &mut FragBatch, n: usize) {
                 }
             }
         }
-        if cfg.buffer_rgb || cfg.buffer_alpha {
+        if buffered {
             let [_, _, _, _, _, buffer, _, previous, ..] = slots;
-            if !buffer_written && !(cfg.buffer_rgb && cfg.buffer_alpha) {
-                buffer[..n].fill(st.buffer_color);
-            }
-            buffer_written = true;
-            for (buf, o) in buffer[..n].iter_mut().zip(&previous[..n]) {
-                if cfg.buffer_rgb {
-                    buf[..3].copy_from_slice(&o[..3]);
-                }
-                if cfg.buffer_alpha {
-                    buf[3] = o[3];
+            buffer[..n].copy_from_slice(&next[..n]);
+            if cfg.buffer_rgb || cfg.buffer_alpha {
+                for (kept, o) in next[..n].iter_mut().zip(&previous[..n]) {
+                    if cfg.buffer_rgb {
+                        kept[..3].copy_from_slice(&o[..3]);
+                    }
+                    if cfg.buffer_alpha {
+                        kept[3] = o[3];
+                    }
                 }
             }
         }

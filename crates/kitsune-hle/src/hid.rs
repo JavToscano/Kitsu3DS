@@ -107,6 +107,12 @@ pub mod button {
     }
 }
 
+/// The farthest the circle pad reads on either axis (3dbrew, "HID Shared Memory").
+pub const CIRCLE_MOST: i16 = 0x9C;
+/// From how far along an axis the circle pad also counts as a direction held (bits 28 to 31
+/// of the pad state: right, left, up, down).
+const CIRCLE_HELD: i16 = 41;
+
 /// Scripted button presses: `(first frame, number of frames, button mask)`, in 60 Hz frames.
 #[derive(Debug, Default, Clone)]
 pub struct InputScript {
@@ -114,6 +120,9 @@ pub struct InputScript {
     pub presses: Vec<(u64, u64, u32)>,
     /// Touch-screen taps.
     pub touches: Vec<TouchPress>,
+    /// Pushes of the circle pad: `(first frame, number of frames, x, y)`, each axis from
+    /// -[`CIRCLE_MOST`] to [`CIRCLE_MOST`] with up and right positive.
+    pub sticks: Vec<(u64, u64, i16, i16)>,
 }
 
 impl InputScript {
@@ -123,6 +132,19 @@ impl InputScript {
             .iter()
             .find(|(start, len, _, _)| frame >= *start && frame < start + len)
             .map(|&(_, _, x, y)| (x, y))
+    }
+
+    /// Where the circle pad is pushed during `frame` (the centre when it is not).
+    pub fn stick(&self, frame: u64) -> (i16, i16) {
+        self.sticks
+            .iter()
+            .find(|(start, len, _, _)| frame >= *start && frame < start + len)
+            .map_or((0, 0), |&(_, _, x, y)| {
+                (
+                    x.clamp(-CIRCLE_MOST, CIRCLE_MOST),
+                    y.clamp(-CIRCLE_MOST, CIRCLE_MOST),
+                )
+            })
     }
 
     /// Buttons held during `frame`.
@@ -200,8 +222,8 @@ impl HleService for Hid {
     }
 
     /// Once per frame: appends a pad entry to the ring in shared memory and signals the pad
-    /// events. Only the pad section is maintained (touch, motion sensors and the circle pad stay
-    /// zero).
+    /// events. The pad section (buttons and circle pad) and the touch section are maintained;
+    /// the motion sensors stay zero.
     fn poll(&mut self, now: u64, ctx: &mut ServiceContext<'_>) -> Result<()> {
         self.next_update = kitsune_kernel::next_period(self.next_update, now, PAD_UPDATE_TICKS);
         let Some(h) = self.handles else {
@@ -216,6 +238,18 @@ impl HleService for Hid {
             .as_ref()
             .and_then(|i| i.lock().ok().map(|s| s.held(frame)))
             .unwrap_or(0);
+        let (stick_x, stick_y) = self
+            .input
+            .as_ref()
+            .and_then(|i| i.lock().ok().map(|s| s.stick(frame)))
+            .unwrap_or((0, 0));
+        // The circle pad also reads as four buttons, in the ring's entries only.
+        let buttons = pad;
+        let pad = pad
+            | u32::from(stick_x >= CIRCLE_HELD) << 28
+            | u32::from(stick_x <= -CIRCLE_HELD) << 29
+            | u32::from(stick_y >= CIRCLE_HELD) << 30
+            | u32::from(stick_y <= -CIRCLE_HELD) << 31;
         let (pressed, released) = (pad & !self.last_pad, self.last_pad & !pad);
         self.index = if self.started {
             (self.index + 1) % 8
@@ -236,9 +270,11 @@ impl HleService for Hid {
         }
         ctx.mem
             .kernel_write(base + 0x10, &self.index.to_le_bytes())?;
-        ctx.mem.kernel_write(base + 0x1C, &pad.to_le_bytes())?;
+        ctx.mem.kernel_write(base + 0x1C, &buttons.to_le_bytes())?;
         let entry = base + 0x28 + self.index * 0x10;
-        for (i, v) in [pad, pressed, released, 0].iter().enumerate() {
+        // The entry ends with the circle pad: x, then y, 16 bits each.
+        let circle = u32::from(stick_x as u16) | u32::from(stick_y as u16) << 16;
+        for (i, v) in [pad, pressed, released, circle].iter().enumerate() {
             ctx.mem
                 .kernel_write(entry + i as u32 * 4, &v.to_le_bytes())?;
         }

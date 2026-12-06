@@ -69,8 +69,10 @@ pub fn dma(mem: &mut AddressSpace, src: u32, dst: u32, size: u32) -> Result<()> 
 }
 
 /// Raw copy with gaps between lines. `in_line` and `out_line` are the registers' values: line
-/// width in bits 0..=15 and gap in bits 16..=31, both counted in 2-byte units (the page's worked
-/// example: 16 RGB8 pixels = 48 bytes = 24 units). A line width of 0 means one contiguous run.
+/// width in bits 0..=15 and gap in bits 16..=31, both counted in 16-byte units (3dbrew, "GPU/
+/// External Registers", transfer engine). A line width of 0 means one contiguous run. The two
+/// sides are each one stream of bytes broken at its own width: a source of many short lines
+/// may fill one long line of the destination.
 pub fn texture_copy(
     mem: &mut AddressSpace,
     src: u32,
@@ -85,12 +87,12 @@ pub fn texture_copy(
         &format!("src {src:#010x} size {size:#x}"),
     );
     let (in_w, in_gap) = (
-        ((in_line & 0xFFFF) * 2) as usize,
-        ((in_line >> 16) * 2) as usize,
+        ((in_line & 0xFFFF) * 16) as usize,
+        ((in_line >> 16) * 16) as usize,
     );
     let (out_w, out_gap) = (
-        ((out_line & 0xFFFF) * 2) as usize,
-        ((out_line >> 16) * 2) as usize,
+        ((out_line & 0xFFFF) * 16) as usize,
+        ((out_line >> 16) * 16) as usize,
     );
     let size = size as usize;
     if in_w == 0 || out_w == 0 {
@@ -285,15 +287,19 @@ mod tests {
     #[test]
     fn texture_copy_contiguous_and_with_gaps() {
         let mut m = mem();
-        let data: Vec<u8> = (0..32).collect();
+        let data: Vec<u8> = (0..128).collect();
         m.write_bytes(A, &data).unwrap();
         texture_copy(&mut m, A, B, 32, 0, 0).unwrap();
-        assert_eq!(m.read_bytes(B, 32).unwrap(), data);
-        // 8-byte lines (4 units) from the source, written with an 8-byte gap after each line.
-        texture_copy(&mut m, A, B + 0x100, 16, 4, 4 | (4 << 16)).unwrap();
-        assert_eq!(m.read_bytes(B + 0x100, 8).unwrap(), &data[0..8]);
-        assert_eq!(m.read_bytes(B + 0x108, 8).unwrap(), [0; 8]);
-        assert_eq!(m.read_bytes(B + 0x110, 8).unwrap(), &data[8..16]);
+        assert_eq!(m.read_bytes(B, 32).unwrap(), &data[..32]);
+        // 16-byte lines (1 unit) from the source, written with a 16-byte gap after each line.
+        texture_copy(&mut m, A, B + 0x100, 32, 1, 1 | (1 << 16)).unwrap();
+        assert_eq!(m.read_bytes(B + 0x100, 16).unwrap(), &data[0..16]);
+        assert_eq!(m.read_bytes(B + 0x110, 16).unwrap(), [0; 16]);
+        assert_eq!(m.read_bytes(B + 0x120, 16).unwrap(), &data[16..32]);
+        // Lines of different widths: 16-byte lines with a gap in, one 32-byte line out.
+        texture_copy(&mut m, A, B + 0x200, 32, 1 | (1 << 16), 2).unwrap();
+        assert_eq!(m.read_bytes(B + 0x200, 16).unwrap(), &data[0..16]);
+        assert_eq!(m.read_bytes(B + 0x210, 16).unwrap(), &data[32..48]);
     }
 
     /// Writes a 16x16 RGBA8 image whose red channel is the pixel index into `A`, tiled.

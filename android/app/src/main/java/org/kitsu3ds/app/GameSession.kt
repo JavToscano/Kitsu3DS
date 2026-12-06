@@ -14,6 +14,8 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.concurrent.thread
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /** The console's buttons, as the core's pad bits. */
 object Pad {
@@ -80,6 +82,11 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
     @Volatile private var touchPad = 0
     @Volatile private var keyPad = 0
     @Volatile private var stickPad = 0
+
+    // Where the circle pad is pushed, by a controller's stick and by the one on the screen:
+    // each axis from -1 to 1, right and down positive as Android gives them.
+    @Volatile private var keyStick = 0f to 0f
+    @Volatile private var touchStick = 0f to 0f
     @Volatile private var touch: Pair<Int, Int>? = null
     @Volatile private var alive = true
     private var hinting = false
@@ -124,7 +131,14 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
     }
 
     fun setTouchPad(bits: Int) { touchPad = bits; push() }
-    fun setStick(bits: Int) { stickPad = bits; push() }
+    /** Directions held on a controller's hat, as pad bits. */
+    fun setHat(bits: Int) { stickPad = bits; push() }
+
+    /** A controller's stick, each axis from -1 to 1 (right and down positive). */
+    fun setStick(x: Float, y: Float) { keyStick = x to y; push() }
+
+    /** The stick on the screen, likewise. */
+    fun setTouchStick(x: Float, y: Float) { touchStick = x to y; push() }
     fun key(bit: Int, down: Boolean) {
         keyPad = if (down) keyPad or bit else keyPad and bit.inv()
         push()
@@ -136,7 +150,15 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
     private fun push() {
         if (!alive) return
         val point = touch
-        Native.sessionInput(id, touchPad or keyPad or stickPad, point?.first ?: -1, point?.second ?: -1)
+        // Whichever stick is pushed farther moves the circle pad; the console counts up as
+        // positive and reads at most 156 on an axis.
+        val (a, b) = keyStick to touchStick
+        val (x, y) = if (hypot(a.first, a.second) >= hypot(b.first, b.second)) a else b
+        val reach = hypot(x, y).coerceAtLeast(1f)
+        Native.sessionInput(
+            id, touchPad or keyPad or stickPad, point?.first ?: -1, point?.second ?: -1,
+            (x / reach * CIRCLE_MOST).roundToInt(), (-y / reach * CIRCLE_MOST).roundToInt(),
+        )
     }
 
     fun setPaused(paused: Boolean) { if (alive) Native.sessionCommand(id, if (paused) 0 else 1, "") }
@@ -253,6 +275,9 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
 
     companion object {
         private const val RATE = 48_000
+
+        /** The farthest the console's circle pad reads on an axis. */
+        private const val CIRCLE_MOST = 156
 
         /** How often the frames' work is reported to the system. */
         private const val HINT_MILLIS = 50L

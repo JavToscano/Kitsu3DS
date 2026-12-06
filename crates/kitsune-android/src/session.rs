@@ -85,6 +85,7 @@ fn thread_number() -> u32 {
 struct Control {
     pad: u32,
     touch: Option<(u16, u16)>,
+    stick: (i16, i16),
     paused: bool,
     /// Frames to run per frame of real time (1 is normal).
     speed: u32,
@@ -178,10 +179,12 @@ impl Session {
     }
 
     /// Sets the buttons held (bits of [`kitsune_hle::hid::button`]) and the touch on the bottom
-    /// screen, in its 320x240 pixels.
-    pub fn set_input(&self, pad: u32, touch: Option<(u16, u16)>) {
+    /// screen, in its 320x240 pixels, and where the circle pad is pushed (each axis from
+    /// -[`kitsune_hle::hid::CIRCLE_MOST`] to it, up and right positive).
+    pub fn set_input(&self, pad: u32, touch: Option<(u16, u16)>, stick: (i16, i16)) {
         if let Ok(mut c) = self.control.lock() {
             c.pad = pad;
+            c.stick = stick;
             c.touch = touch.map(|(x, y)| (x.min(319), y.min(239)));
         }
     }
@@ -497,7 +500,7 @@ impl Machine {
         // reported with where its time went.
         let mut hitches = std::env::var_os("KITSUNE_HITCH_LOG").map(|_| Hitches::default());
         loop {
-            let (pad, touch, paused, speed, save, load) = {
+            let (pad, touch, stick, paused, speed, save, load) = {
                 let Ok(mut c) = control.lock() else {
                     return "the app's side of the session panicked".to_string();
                 };
@@ -507,6 +510,7 @@ impl Machine {
                 (
                     c.pad,
                     c.touch,
+                    c.stick,
                     c.paused,
                     c.speed.max(1),
                     c.save.take(),
@@ -542,6 +546,10 @@ impl Machine {
             if let Ok(mut script) = self.input.lock() {
                 script.presses.clear();
                 script.touches.clear();
+                script.sticks.clear();
+                if stick != (0, 0) {
+                    script.sticks.push((self.frame, 6, stick.0, stick.1));
+                }
                 if pad != 0 {
                     script.presses.push((self.frame, 6, pad));
                 }

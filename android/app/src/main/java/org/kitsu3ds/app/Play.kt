@@ -278,6 +278,9 @@ private class Held(private val session: GameSession) {
         bits[control] = value
         session.setTouchPad(bits.values.fold(0) { all, b -> all or b })
     }
+
+    /** The stick on the screen: each axis from -1 to 1, right and down positive. */
+    fun stick(x: Float, y: Float) = session.setTouchStick(x, y)
 }
 
 /** A button that holds its pad bit while a finger is on it (several can be held at once). */
@@ -305,7 +308,10 @@ private fun PadButton(held: Held, name: String, bit: Int, modifier: Modifier, sh
     ) { content() }
 }
 
-/** A round pad that reports the directions a finger pushes towards; `stick` draws the knob. */
+/**
+ * A round pad that reports where a finger pushes: as the console's circle pad, by how far, with
+ * `stick` (which also draws the knob), and otherwise as the directions of the D-pad.
+ */
 @Composable
 private fun DirectionPad(held: Held, name: String, size: Dp, stick: Boolean) {
     var push by remember { mutableStateOf(Offset.Zero) }
@@ -322,21 +328,23 @@ private fun DirectionPad(held: Held, name: String, size: Dp, stick: Boolean) {
                         val offset = (position - centre) / (this.size.width / 2f)
                         push = if (hypot(offset.x, offset.y) > 1f) offset / hypot(offset.x, offset.y) else offset
                         var bits = 0
-                        if (hypot(offset.x, offset.y) > 0.3f) {
+                        if (stick) {
+                            held.stick(push.x, push.y)
+                        } else if (hypot(offset.x, offset.y) > 0.3f) {
                             // Eight directions: an axis counts when it is at least 40 % of the other.
                             if (offset.x < 0 && abs(offset.x) > abs(offset.y) * 0.4f) bits = bits or Pad.LEFT
                             if (offset.x > 0 && abs(offset.x) > abs(offset.y) * 0.4f) bits = bits or Pad.RIGHT
                             if (offset.y < 0 && abs(offset.y) > abs(offset.x) * 0.4f) bits = bits or Pad.UP
                             if (offset.y > 0 && abs(offset.y) > abs(offset.x) * 0.4f) bits = bits or Pad.DOWN
                         }
-                        held.set(name, bits)
+                        if (!stick) held.set(name, bits)
                         val event = awaitPointerEvent(PointerEventPass.Main)
                         val change = event.changes.firstOrNull { it.id == first.id } ?: break
                         if (!change.pressed) break
                         position = change.position
                     }
                     push = Offset.Zero
-                    held.set(name, 0)
+                    if (stick) held.stick(0f, 0f) else held.set(name, 0)
                 }
             },
         contentAlignment = Alignment.Center,

@@ -20,6 +20,27 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-06 (Mario Kart 7: el carro ya no sale negro y la palanca mueve)
+
+Dos fallos que el usuario vio jugando en el Thor.
+
+- **Carro negro.** El búfer del combinador de texturas tomaba el resultado de una etapa en la
+  etapa siguiente; lo toma una etapa más tarde (la siguiente ya lo lee como "anterior"). El
+  carro guarda ahí su color base para sumarle el brillo dos etapas después y le llegaba el
+  brillo solo. Corregido en el rasterizador por software (`texenv`) y en los programas de
+  OpenGL. Visto en el Mac en la selección de personaje, con los dos renderizadores. Omega Ruby
+  no cambia: pantallas idénticas en 21 estados. Sin prueba unitaria propia todavía.
+- **Palanca.** El núcleo no escribía el circle pad en la memoria compartida del HID y la app
+  convertía la palanca en cruceta (que en Mario Kart 7 no gira). Ahora la palanca física y la de
+  pantalla llegan como circle pad analógico (±156 por eje, y como botones a partir de 41, según
+  3dbrew "HID Shared Memory"); la cruceta física sigue siendo la cruceta. `boot` acepta
+  `--stick x,y@fotograma[:fotogramas]`.
+- **Copia de texturas** (comando GX 4): los anchos de línea y huecos se contaban en unidades de
+  2 bytes; son de 16 (3dbrew, "GPU/External Registers"). Las copias que Mario Kart 7 hace en lo
+  probado no tienen huecos, así que no cambia lo que se ve ahí.
+- Pendiente en el Thor: que el usuario confirme carro y palanca en carrera (instalado, no
+  probado por mí en el dispositivo); Omega Ruby con la palanca como circle pad (no probado).
+
 ## Actualización 2026-12-06 (el sistema sabe cuánto cuesta cada fotograma: Mario Kart 7 deja de llegar tarde en el Thor)
 
 El dueño permitió leer el código de Pocket Native para sacar ideas (enmienda en ADR-013; nada se
