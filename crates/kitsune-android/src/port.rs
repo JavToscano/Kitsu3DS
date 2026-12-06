@@ -286,8 +286,15 @@ pub fn generate(
         }
         std::fs::write(building.join("port.json"), manifest.to_json())
             .map_err(|e| io("cannot write the manifest", e))?;
-        // A port generated again keeps the game's save data and the saved states.
-        for kept in ["save.bin", "states", "settings.json"] {
+        // A port generated again keeps the game's save data and the saved states, and what
+        // does not depend on how it was generated: its cover and the linked programs.
+        for kept in [
+            "save.bin",
+            "states",
+            "settings.json",
+            "cover.jpg",
+            "programs",
+        ] {
             let old = target.join(kept);
             if old.exists() {
                 std::fs::rename(&old, building.join(kept))

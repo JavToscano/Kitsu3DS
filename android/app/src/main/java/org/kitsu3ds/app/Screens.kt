@@ -238,7 +238,7 @@ fun PortsScreen(state: AppState, actions: Actions) {
                 )
                 val running = state.generation?.let { !it.finished && it.error == null } == true
                 PrimaryButton(if (running) "Generando…" else "Elegir archivo", icon = Icons.Plus, enabled = !running, onClick = actions.pickRom)
-                state.generation?.let { GenerationProgress(it) }
+                state.generation?.let { now -> GenerationProgress(now, state.ports.firstOrNull { it.dir == now.dir }) }
                 Label(
                     "El código del juego se traduce a código nativo del dispositivo mientras se juega; lo que el traductor aún no conoce lo ejecuta el intérprete. La traducción todavía no se guarda en el port: se rehace en cada sesión.",
                     size = 12.sp, color = Ink.Soft,
@@ -263,8 +263,9 @@ fun PortsScreen(state: AppState, actions: Actions) {
 }
 
 @Composable
-private fun GenerationProgress(generation: Generation) {
+private fun GenerationProgress(generation: Generation, port: Port?) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Forging(generation, port)
         GENERATION_STAGES.forEachIndexed { index, name ->
             val done = generation.finished || index < generation.stage
             val current = !generation.finished && index == generation.stage
@@ -282,7 +283,7 @@ private fun GenerationProgress(generation: Generation) {
                     )
                 )
                 Label(
-                    if (current && index == 2 && generation.error == null) "$name · ${(generation.fraction * 100).toInt()} %" else name,
+                    if (current && generation.fraction > 0f && generation.error == null) "$name · ${(generation.fraction * 100).toInt()} %" else name,
                     weight = if (current) FontWeight.SemiBold else FontWeight.Medium,
                     color = if (done || current) Ink.Text else Ink.Soft,
                 )

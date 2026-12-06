@@ -20,6 +20,37 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (sonido: volumen maestro, filtros y mezclas auxiliares; app: animación al generar)
+
+**Sonido.** El DSP aplica ahora lo que faltaba de la mezcla: las ganancias de cada entrada a
+las tres mezclas (principal y dos auxiliares, cuatro canales cada una), los dos filtros por
+entrada (un polo y dos polos, en coma fija), el volumen maestro y los de retorno de las
+auxiliares, el paso de una mezcla auxiliar por la aplicación cuando lo pide, la salida a un
+solo altavoz y el modo de recorte. Siguen sin hacerse los efectos propios del DSP (retardo,
+reverberación), el envolvente y el compresor.
+
+- En las cuatro escenas miradas (título, Villa Raíz, combate, camión) el juego deja el
+  volumen maestro en 1,0 y no usa filtros ni mezclas auxiliares, así que ahí **no cambia
+  nada**: el WAV de 600 fotogramas de cada una es idéntico byte a byte al de antes. Los picos
+  que saturaban en el camión son del propio juego (pide recorte por saturación).
+- Las posiciones de estos campos en la configuración del DSP y el orden de los coeficientes
+  de los filtros se comprueban solo con pruebas propias (5 nuevas): **ninguna escena del
+  juego vista los usa, y no se ha escuchado contra una consola. Pendiente.**
+- La música del título se dio por corregida el 2026-12-04 con medidas en el Mac; en el Thor
+  no se ha medido ni escuchado: **Pendiente**.
+
+**Animación al generar un port.** Mientras se genera, un cartucho en blanco flota, se llena
+de gris de abajo arriba con el avance, le pasa un brillo y suben chispas a los lados
+(`Forge.kt`); desde que el port está en la biblioteca (última etapa) su etiqueta es la
+carátula del juego, y al terminar se asienta con un rebote. La pantalla no se apaga mientras
+se genera. Un port generado otra vez conserva la carátula y los programas enlazados.
+
+Generar un port desde la app, visto en el Thor (dos veces): copia y lectura de sombreadores
+en unos 30 s; compilar los 2.390 programas, **unos 10 min con la caché del controlador
+vacía** (los 214 de vértices, unos 3 s cada uno; la pantalla se apagó a mitad, antes de este
+cambio) y 81 s con la caché llena. Los 165 s medidos antes eran con la caché del controlador
+a medias.
+
 ## Actualización 2026-12-05 (app: el cartucho entra en la ranura al abrir un juego)
 
 Al abrir un juego desde la biblioteca la app muestra su cartucho, con la carátula como

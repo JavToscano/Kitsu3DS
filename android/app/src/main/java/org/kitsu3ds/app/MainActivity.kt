@@ -64,8 +64,10 @@ class MainActivity : ComponentActivity() {
     private fun Root() {
         val session = state.session
         // The screen stays on while a game runs.
-        LaunchedEffect(session != null) {
-            if (session != null) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // So does it while a port is generated: that takes minutes, and a device asleep works slower.
+        val generating = state.generation?.running == true
+        LaunchedEffect(session != null, generating) {
+            if (session != null || generating) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             immerse(window, session != null)
         }

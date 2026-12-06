@@ -35,7 +35,12 @@ data class Generation(
     val fraction: Float = 0f,
     val error: String? = null,
     val finished: Boolean = false,
-)
+    /** The port's directory, once it is in the library (its programs may still be being linked). */
+    val dir: File? = null,
+) {
+    /** Whether it is still going on. */
+    val running: Boolean get() = !finished && error == null
+}
 
 /** A question the user has to answer before something is deleted. */
 data class Question(val title: String, val text: String, val confirm: String, val action: () -> Unit)
@@ -165,20 +170,29 @@ class AppState(private val context: Context) {
     fun generate(uri: Uri) {
         if (generation?.let { !it.finished && it.error == null } == true) return
         generation = Generation()
+        val before = ports.map { it.dir }.toSet()
         thread(name = "kitsu-port") {
             val result = runCatching {
                 val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
                     ?: error("no se pudo abrir el archivo")
                 // The core takes the descriptor over and closes it.
                 val answer = Native.generatePort(descriptor.detachFd(), library.portsDir.path) { stage, fraction ->
-                    main.post { generation = Generation(stage, fraction) }
+                    main.post {
+                        val now = generation ?: Generation()
+                        // The port is in the library from the last stage on: its cover is asked for then.
+                        if (stage == GENERATION_STAGES.lastIndex && now.stage != stage) refresh()
+                        val dir = now.dir ?: ports.firstOrNull { it.dir !in before }?.dir
+                        generation = now.copy(stage = stage, fraction = fraction, dir = dir)
+                    }
                 }
                 JSONObject(answer)
             }
             main.post {
                 val answer = result.getOrNull()
                 generation = when {
-                    answer?.optBoolean("ok") == true -> Generation(stage = GENERATION_STAGES.size, fraction = 1f, finished = true)
+                    answer?.optBoolean("ok") == true -> Generation(
+                        stage = GENERATION_STAGES.size, fraction = 1f, finished = true, dir = File(answer.optString("dir")),
+                    )
                     else -> Generation(
                         stage = generation?.stage ?: 0,
                         error = explain(answer?.optString("error") ?: result.exceptionOrNull()?.message ?: "error desconocido"),
