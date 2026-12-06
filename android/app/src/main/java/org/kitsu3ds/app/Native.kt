@@ -41,5 +41,8 @@ object Native {
 
     external fun sessionStatus(id: Long): String
 
+    /** The emulation thread's number (high half) and the longest frame since the last call, in microseconds (low half). */
+    external fun sessionWork(id: Long): Long
+
     external fun sessionStop(id: Long)
 }

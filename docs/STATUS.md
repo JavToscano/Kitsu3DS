@@ -20,6 +20,31 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-06 (el sistema sabe cuánto cuesta cada fotograma: Mario Kart 7 deja de llegar tarde en el Thor)
+
+El dueño permitió leer el código de Pocket Native para sacar ideas (enmienda en ADR-013; nada se
+copia, lo nuestro se escribe aquí). La primera idea aplicada usa solo una interfaz pública de
+Android: los avisos de rendimiento (`PerformanceHintManager`, Android 12 en adelante).
+
+- El hilo de emulación apunta su número de hilo y lo que tardó el trabajo de cada fotograma
+  (`Session::take_work`, `Native.sessionWork`); la app lo pasa al sistema cada 50 ms con un
+  objetivo de 15 ms por fotograma (`GameSession.hintLoad`). El sistema elige núcleo y frecuencia
+  por lo que el juego necesita, no por lo ocupado que se vio el hilo hace un momento.
+- Medido en el Thor, Mario Kart 7 desde el arranque hasta la carrera de demostración, 150 s, una
+  pasada de cada una (mismos ~9040 fotogramas):
+
+  | | fotogramas de más de 16,7 ms | velocidad en la carrera |
+  |---|---|---|
+  | antes | 585 (la mayoría de 17 a 19 ms) | 0,92 a 1,02 |
+  | con el aviso | 14 | 1,000 |
+
+- Pendiente: Omega Ruby y Shovel Knight con el aviso (no medidos); consumo de batería y
+  temperatura en sesiones largas (no medidos); una carrera jugada por el usuario.
+- Ideas de la misma lectura aún sin escribir: saltar el dibujo de fotogramas cuando se va tarde,
+  dibujar la pantalla de abajo menos veces cuando no cambia, que la omisión del ojo derecho se
+  recupere tras un fallo en vez de apagarse, unir dibujos seguidos de igual estado, y sombrear
+  vértices en la tarjeta gráfica también en dibujos pequeños.
+
 ## Actualización 2026-12-06 (tercer juego: Super Mario 3D Land USA entra al Mundo 1-1 en el Mac)
 
 Lo que pedía y no había, en orden:

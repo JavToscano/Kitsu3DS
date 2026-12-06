@@ -394,6 +394,28 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionStatus<'local>(
     java_string(&mut env, &result)
 }
 
+/// `sessionWork(id: Long): Long`
+///
+/// The emulation thread's number in the high half and, in the low half, the longest a frame's
+/// work has taken in microseconds since the last call (0 if none ran). The app passes both to
+/// the system's performance hints.
+// SAFETY: the exported name is the one the Java virtual machine looks up for
+// `org.kitsu3ds.app.Native.sessionWork`; nothing else in the process defines it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionWork<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    id: jlong,
+) -> jlong {
+    catch_unwind(|| {
+        let (thread, work) = session(id)
+            .and_then(|s| s.lock().ok().map(|s| s.take_work()))
+            .unwrap_or((0, 0));
+        (jlong::from(thread) << 32) | jlong::from(work)
+    })
+    .unwrap_or(0)
+}
+
 /// `sessionStop(id: Long)`
 ///
 /// Stops a session and frees it. The game's own save data is already on disk; nothing else is

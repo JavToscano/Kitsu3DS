@@ -1,9 +1,12 @@
 package org.kitsu3ds.app
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.Build
+import android.os.PerformanceHintManager
 import android.view.KeyEvent
 import android.view.Surface
 import org.json.JSONObject
@@ -79,6 +82,7 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
     @Volatile private var stickPad = 0
     @Volatile private var touch: Pair<Int, Int>? = null
     @Volatile private var alive = true
+    private var hinting = false
 
     private val audio = thread(name = "kitsu-audio") { playSound() }
 
@@ -188,6 +192,34 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
         synchronized(this) { Native.sessionStop(id) }
     }
 
+    /**
+     * Tells the system how long each frame's work takes against the time it has (Android's
+     * performance hints, from Android 12): the system then picks the cores and the clock speed
+     * for the emulation thread from what the game needs, not from how busy the thread looked a
+     * moment ago. Without it a frame that suddenly costs more runs late before the processor
+     * speeds up. Does nothing where the system has no such hints.
+     */
+    fun hintLoad(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || hinting) return
+        val manager = context.getSystemService(PerformanceHintManager::class.java) ?: return
+        hinting = true
+        thread(name = "kitsu-hints") {
+            var hints: PerformanceHintManager.Session? = null
+            while (alive) {
+                Thread.sleep(HINT_MILLIS)
+                val work = synchronized(this) { if (alive) Native.sessionWork(id) else 0L }
+                val (thread, micros) = (work ushr 32).toInt() to (work and 0xFFFF_FFFFL)
+                if (thread == 0 || micros == 0L) continue
+                if (hints == null) {
+                    hints = runCatching { manager.createHintSession(intArrayOf(thread), FRAME_NANOS) }.getOrNull()
+                        ?: return@thread
+                }
+                runCatching { hints.reportActualWorkDuration(micros * 1000) }
+            }
+            hints?.close()
+        }
+    }
+
     private fun playSound() {
         val frames = 480
         val format = AudioFormat.Builder()
@@ -221,6 +253,15 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
 
     companion object {
         private const val RATE = 48_000
+
+        /** How often the frames' work is reported to the system. */
+        private const val HINT_MILLIS = 50L
+
+        /**
+         * The time the system is asked to fit a frame's work in: a little under the 16.7 ms a
+         * frame lasts, so that a frame that fits does so with room.
+         */
+        private const val FRAME_NANOS = 15_000_000L
 
         private fun direct(bytes: Int): ByteBuffer =
             ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder())

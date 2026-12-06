@@ -63,6 +63,21 @@ pub struct Status {
     /// (once, for a port made before ports kept them): how many files are read, and of how
     /// many.
     pub reading: Option<(usize, usize)>,
+    /// The emulation thread as the system numbers it (0 where it cannot be told), for telling
+    /// the system which thread carries the load.
+    pub thread: u32,
+    /// The longest a frame's work has taken, in microseconds, since [`Session::take_work`] was
+    /// last called.
+    pub work: u32,
+}
+
+/// The calling thread's number in the system's own count: Linux and Android name it in the
+/// link `/proc/thread-self` (`<process>/task/<thread>`). 0 anywhere else.
+fn thread_number() -> u32 {
+    std::fs::read_link("/proc/thread-self")
+        .ok()
+        .and_then(|link| link.file_name()?.to_str()?.parse().ok())
+        .unwrap_or(0)
 }
 
 /// What the app tells the emulation thread.
@@ -115,6 +130,9 @@ impl Session {
                 // The interpreter and the services recurse little, but debug builds are hungry.
                 .stack_size(16 << 20)
                 .spawn(move || {
+                    if let Ok(mut s) = status.lock() {
+                        s.thread = thread_number();
+                    }
                     // Everything is built here: the kernel and the OpenGL context stay on the
                     // thread that uses them.
                     let machine = match Machine::load(&config, &frames, outputs, audio) {
@@ -236,6 +254,14 @@ impl Session {
                 ..Status::default()
             },
         }
+    }
+
+    /// The emulation thread's number and the longest a frame's work has taken, in
+    /// microseconds, since this was last called (0 if no frame ran).
+    pub fn take_work(&self) -> (u32, u32) {
+        self.status
+            .lock()
+            .map_or((0, 0), |mut s| (s.thread, std::mem::take(&mut s.work)))
     }
 
     /// Stops the emulation and waits for its thread.
@@ -556,6 +582,10 @@ impl Machine {
                 self.kernel.idle();
             }
             let now = Instant::now();
+            if let Ok(mut s) = status.lock() {
+                let work = (now - started).as_micros().min(u128::from(u32::MAX)) as u32;
+                s.work = s.work.max(work);
+            }
             if deadline > now {
                 std::thread::sleep(deadline - now);
             } else if now - deadline > Duration::from_millis(100) {
