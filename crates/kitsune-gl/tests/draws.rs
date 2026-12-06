@@ -4,7 +4,8 @@
 
 use kitsune_gl::Renderer;
 use kitsune_gpu::pica::hw::{
-    Backend, Draw, HostVertices, Program, StencilState, TextureSource, VERTEX_FLOATS, VertexProgram,
+    Backend, Draw, HostInput, HostInputs, HostNumber, HostVertices, Program, StencilState,
+    TextureSource, VERTEX_FLOATS, VertexProgram,
 };
 use kitsune_gpu::shader::Shader;
 use kitsune_gpu::texture::{Sampler, Wrap};
@@ -281,10 +282,95 @@ fn host<'a>(program: &'a Arc<VertexProgram>, inputs: &'a [f32]) -> HostVertices<
         // The target as it is; depth 0 at z = 0 and 1 at z = -w.
         place: [1.0, 0.0, 1.0, 0.0],
         depth: [-1.0, 0.0, 0.0],
-        inputs,
+        inputs: HostInputs::Floats(inputs),
         indices: &CORNERS,
         cull_clockwise: None,
         same_side: false,
+    }
+}
+
+#[test]
+fn the_renderer_reads_vertices_as_the_game_stored_them() {
+    for portable in [false, true] {
+        let mut r = Renderer::headless_with(2, portable).expect("an OpenGL context");
+        r.bind_color(COLOR, W, H, Some(&vec![[0; 4]; W * H]));
+        r.bind_depth(None, None);
+        let (fragment, vertex) = (coloured(0), passing(0));
+        // Four bytes that are not vertices, then per corner: x and y as 16-bit integers (z
+        // and w are left to be 0 and 1), red, green and blue as unsigned bytes (alpha left
+        // to be 1), and a signed byte nobody reads. The left half of the target, in red.
+        let mut bytes = vec![0xEEu8; 4];
+        for (x, y) in [(-1i16, -1i16), (0, -1), (0, 1), (-1, 1)] {
+            bytes.extend(x.to_le_bytes());
+            bytes.extend(y.to_le_bytes());
+            bytes.extend([1, 0, 0, 0x80]);
+        }
+        let position = HostInput::Stored {
+            offset: 4,
+            stride: 8,
+            kind: HostNumber::I16,
+            count: 2,
+        };
+        let stored = [
+            position,
+            HostInput::Stored {
+                offset: 8,
+                stride: 8,
+                kind: HostNumber::U8,
+                count: 3,
+            },
+        ];
+        let mut d = draw(&fragment, &[], &[]);
+        d.host = Some(HostVertices {
+            inputs: HostInputs::Bytes(&bytes, &stored),
+            ..host(&vertex, &[])
+        });
+        r.draw(&d);
+        // The right half from signed bytes, with one colour for every corner.
+        let bytes: Vec<u8> = [(0i8, -1i8), (1, -1), (1, 1), (0, 1)]
+            .iter()
+            .flat_map(|&(x, y)| [x as u8, y as u8])
+            .collect();
+        let fixed = [
+            HostInput::Stored {
+                offset: 0,
+                stride: 2,
+                kind: HostNumber::I8,
+                count: 2,
+            },
+            HostInput::Fixed([0.0, 0.0, 1.0, 1.0]),
+        ];
+        let mut d = draw(&fragment, &[], &[]);
+        d.host = Some(HostVertices {
+            inputs: HostInputs::Bytes(&bytes, &fixed),
+            ..host(&vertex, &[])
+        });
+        r.draw(&d);
+        // And floats afterwards are read as floats again: the lower half in green.
+        let lower: Vec<f32> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 0.0), (-1.0, 0.0)]
+            .iter()
+            .flat_map(|&(x, y)| [x, y, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0])
+            .collect();
+        let mut d = draw(&fragment, &[], &[]);
+        d.host = Some(host(&vertex, &lower));
+        r.draw(&d);
+        let pixels = r.read_color();
+        let (mut red, mut blue, mut green) = (0, 0, 0);
+        for px in &pixels {
+            match px {
+                [255, 0, 0, 255] => red += 1,
+                [0, 0, 255, 255] => blue += 1,
+                [0, 255, 0, 255] => green += 1,
+                other => panic!("a pixel is {other:?}, portable {portable}"),
+            }
+        }
+        assert_eq!((red, blue, green), (W * H / 4, W * H / 4, W * H / 2));
+        // Red is on the left and blue on the right, whichever way up the rows come.
+        for (i, px) in pixels.iter().enumerate() {
+            if *px != [0, 255, 0, 255] {
+                assert_eq!(px[0] == 255, i % W < W / 2, "pixel {i}");
+            }
+        }
     }
 }
 

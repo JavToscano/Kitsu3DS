@@ -227,9 +227,9 @@ pub struct HostVertices<'a> {
     pub place: [f32; 4],
     /// Value of the program's `depth`.
     pub depth: [f32; 3],
-    /// For each distinct vertex, four floats for each register of the program's `inputs`.
-    pub inputs: &'a [f32],
-    /// A triangle list: positions in `inputs`.
+    /// The registers of the program's `inputs` for each distinct vertex.
+    pub inputs: HostInputs<'a>,
+    /// A triangle list: which vertices of `inputs`.
     pub indices: &'a [u32],
     /// Triangles to drop by the way their corners go round on the window: clockwise
     /// (`Some(true)`), counter-clockwise (`Some(false)`) or none.
@@ -238,6 +238,50 @@ pub struct HostVertices<'a> {
     /// negated where they are on the other side from the first's (the same rotation, but
     /// interpolating towards it would pass through zero).
     pub same_side: bool,
+}
+
+/// Where the vertices of a [`HostVertices`] are.
+#[derive(Debug, Clone, Copy)]
+pub enum HostInputs<'a> {
+    /// Four floats for each register of the program's `inputs`, vertex after vertex.
+    Floats(&'a [f32]),
+    /// The game's own vertex buffers: the bytes, and for each register of the program's
+    /// `inputs` where its value is.
+    Bytes(&'a [u8], &'a [HostInput]),
+}
+
+/// Where one register of a vertex program gets its value from the game's vertex buffers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HostInput {
+    /// `count` numbers (1 to 4) stored as `kind`, little-endian, `offset` bytes into the
+    /// buffer for the first vertex and `stride` bytes further for each one after. Each
+    /// becomes the float of the same value; the components not stored are 0, 0 and 1.
+    /// `offset` and `stride` are multiples of the size of a number.
+    Stored {
+        /// Where the first vertex's numbers start.
+        offset: usize,
+        /// From one vertex's numbers to the next's.
+        stride: usize,
+        /// How each number is stored.
+        kind: HostNumber,
+        /// How many numbers.
+        count: u8,
+    },
+    /// The same value for every vertex.
+    Fixed([f32; 4]),
+}
+
+/// How a number is stored in a vertex buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostNumber {
+    /// A signed byte.
+    I8,
+    /// An unsigned byte.
+    U8,
+    /// A signed 16-bit integer.
+    I16,
+    /// A 32-bit float.
+    F32,
 }
 
 /// A renderer on the host's graphics hardware. Surfaces are identified by the physical address
@@ -420,7 +464,9 @@ struct Shaded {
 struct HostShaded {
     program: Arc<VertexProgram>,
     constants: Box<[[f32; 4]; 96]>,
+    /// The registers as floats, or (with `stored`) the game's vertex buffers.
     inputs: Vec<f32>,
+    stored: Option<(Vec<u8>, Vec<HostInput>)>,
     indices: Vec<u32>,
 }
 
@@ -1237,7 +1283,7 @@ impl Pica {
                 return;
             };
             if let Some(vertex) = job.host.take() {
-                let host = host_vertices(&job, vertex);
+                let host = host_vertices(&mut job, vertex);
                 let _ = sender.send(Shaded {
                     exact: [false; 3],
                     state: job.state,
@@ -1390,7 +1436,10 @@ impl Pica {
                 constants: &h.constants,
                 place,
                 depth: [depth[0], depth[1], f32::from(u8::from(st.w_buffer))],
-                inputs: &h.inputs,
+                inputs: match &h.stored {
+                    Some((bytes, inputs)) => HostInputs::Bytes(bytes, inputs),
+                    None => HostInputs::Floats(&h.inputs),
+                },
                 indices: &h.indices,
                 cull_clockwise: match st.cull {
                     1 => Some(!turned),
@@ -1803,15 +1852,53 @@ fn upright(src: &[u8], src_width: usize, width: usize, rows: usize, flip: bool) 
 
 /// The vertices of a draw for a backend that shades them: the registers `program` reads of
 /// each distinct vertex, and the draw's triangles as positions among those.
-fn host_vertices(job: &GeometryJob, program: Arc<VertexProgram>) -> HostShaded {
-    let mut inputs = Vec::with_capacity(job.inputs.len() * program.inputs.len() * 4);
-    for vertex in job.inputs.iter() {
-        for &reg in &program.inputs {
-            inputs.extend_from_slice(&vertex[reg as usize]);
+fn host_vertices(job: &mut GeometryJob, program: Arc<VertexProgram>) -> HostShaded {
+    let mut inputs = Vec::new();
+    let (stored, drawn) = match job.raw.take() {
+        Some(raw) => {
+            // Per register, as when the registers are filled here: an attribute of the
+            // buffers over a fixed one, the later over the earlier, and zero without any.
+            let places = program
+                .inputs
+                .iter()
+                .map(|&reg| {
+                    let stored = raw
+                        .attributes
+                        .iter()
+                        .rev()
+                        .find(|a| a.register == reg.into());
+                    let fixed = raw.fixed.iter().rev().find(|f| f.0 == usize::from(reg));
+                    match (stored, fixed) {
+                        (Some(a), _) => HostInput::Stored {
+                            offset: a.offset,
+                            stride: a.buffer,
+                            kind: [
+                                HostNumber::I8,
+                                HostNumber::U8,
+                                HostNumber::I16,
+                                HostNumber::F32,
+                            ][a.ty as usize & 3],
+                            count: a.count as u8,
+                        },
+                        (None, Some(&(_, value))) => HostInput::Fixed(value),
+                        (None, None) => HostInput::Fixed([0.0; 4]),
+                    }
+                })
+                .collect();
+            (Some((raw.bytes, places)), raw.indices)
         }
-    }
-    let order = |i: usize| job.order[i] as u32;
-    let n = job.order.len();
+        None => {
+            inputs.reserve(job.inputs.len() * program.inputs.len() * 4);
+            for vertex in job.inputs.iter() {
+                for &reg in &program.inputs {
+                    inputs.extend_from_slice(&vertex[reg as usize]);
+                }
+            }
+            (None, job.order.iter().map(|&i| i as u32).collect())
+        }
+    };
+    let order = |i: usize| drawn[i];
+    let n = drawn.len();
     let mut indices = Vec::with_capacity(3 * n);
     match job.mode {
         1 => {
@@ -1839,6 +1926,7 @@ fn host_vertices(job: &GeometryJob, program: Arc<VertexProgram>) -> HostShaded {
         program,
         constants: Box::new(job.shader.float_uniforms),
         inputs,
+        stored,
         indices,
     }
 }

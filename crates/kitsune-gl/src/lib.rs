@@ -21,8 +21,8 @@ mod presenter;
 use glow::HasContext;
 use kitsune_gpu::lighting::Luts;
 use kitsune_gpu::pica::hw::{
-    Backend, Draw, FRAGMENT_DEPTH_DEFINE, HostVertices, SAME_SIDE_DEFINE, SAME_SIDE_SHADER,
-    ScreenSource, TextureSource, VERTEX_FLOATS, VERTEX_SHADER,
+    Backend, Draw, FRAGMENT_DEPTH_DEFINE, HostInput, HostInputs, HostNumber, HostVertices,
+    SAME_SIDE_DEFINE, SAME_SIDE_SHADER, ScreenSource, TextureSource, VERTEX_FLOATS, VERTEX_SHADER,
 };
 use kitsune_gpu::screen::Image;
 use kitsune_gpu::texture::{Sampler, Texture, Wrap};
@@ -1763,22 +1763,67 @@ impl Renderer {
                 gl.uniform_3_f32_slice(host.depth.as_ref(), &h.depth);
                 gl.bind_vertex_array(Some(vertex_array));
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(vertex_buffer));
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes_of(h.inputs), glow::STREAM_DRAW);
-                if attributes != (wanted, wanted) {
-                    // Each register the program reads is four floats, one after another.
-                    for location in 0..wanted.max(attributes.0) {
-                        if location < wanted {
-                            gl.enable_vertex_attrib_array(location as u32);
-                            gl.vertex_attrib_pointer_f32(
-                                location as u32,
-                                4,
-                                glow::FLOAT,
-                                false,
-                                (wanted * 16) as i32,
-                                (location * 16) as i32,
-                            );
-                        } else {
-                            gl.disable_vertex_attrib_array(location as u32);
+                match h.inputs {
+                    HostInputs::Floats(floats) => {
+                        gl.buffer_data_u8_slice(
+                            glow::ARRAY_BUFFER,
+                            bytes_of(floats),
+                            glow::STREAM_DRAW,
+                        );
+                        if attributes != (wanted, wanted) {
+                            // Each register the program reads is four floats, one after
+                            // another.
+                            for location in 0..wanted.max(attributes.0) {
+                                if location < wanted {
+                                    gl.enable_vertex_attrib_array(location as u32);
+                                    gl.vertex_attrib_pointer_f32(
+                                        location as u32,
+                                        4,
+                                        glow::FLOAT,
+                                        false,
+                                        (wanted * 16) as i32,
+                                        (location * 16) as i32,
+                                    );
+                                } else {
+                                    gl.disable_vertex_attrib_array(location as u32);
+                                }
+                            }
+                        }
+                    }
+                    HostInputs::Bytes(bytes, places) => {
+                        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
+                        // The numbers are read where the game stored them: the conversion to
+                        // float and the missing components (0, 0, 1) are the vertex array's.
+                        for location in 0..wanted.max(attributes.0) {
+                            let at = location as u32;
+                            match places.get(location).filter(|_| location < wanted) {
+                                Some(&HostInput::Stored {
+                                    offset,
+                                    stride,
+                                    kind,
+                                    count,
+                                }) => {
+                                    gl.enable_vertex_attrib_array(at);
+                                    gl.vertex_attrib_pointer_f32(
+                                        at,
+                                        i32::from(count.clamp(1, 4)),
+                                        match kind {
+                                            HostNumber::I8 => glow::BYTE,
+                                            HostNumber::U8 => glow::UNSIGNED_BYTE,
+                                            HostNumber::I16 => glow::SHORT,
+                                            HostNumber::F32 => glow::FLOAT,
+                                        },
+                                        false,
+                                        stride as i32,
+                                        offset as i32,
+                                    );
+                                }
+                                Some(&HostInput::Fixed([x, y, z, w])) => {
+                                    gl.disable_vertex_attrib_array(at);
+                                    gl.vertex_attrib_4_f32(at, x, y, z, w);
+                                }
+                                None => gl.disable_vertex_attrib_array(at),
+                            }
                         }
                     }
                 }
@@ -1826,8 +1871,12 @@ impl Renderer {
             gl.depth_mask(true);
             gl.stencil_mask(0xFF);
         }
-        if let (Some(h), true) = (self.host.as_mut(), d.host.is_some()) {
-            h.attributes = (wanted, wanted);
+        if let (Some(h), Some(host)) = (self.host.as_mut(), &d.host) {
+            // After the game's own buffers nothing is where a draw of floats expects it.
+            h.attributes = match host.inputs {
+                HostInputs::Floats(_) => (wanted, wanted),
+                HostInputs::Bytes(..) => (wanted, usize::MAX),
+            };
         }
         self.check("draw");
     }

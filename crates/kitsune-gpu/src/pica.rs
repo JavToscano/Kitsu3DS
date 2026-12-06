@@ -564,6 +564,7 @@ fn shade_vertices(
 
 /// One attribute read from a vertex buffer: where it is inside a vertex, how it is stored and
 /// which shader input register receives it.
+#[derive(Clone, Copy)]
 struct BufferAttribute {
     buffer: usize,
     offset: usize,
@@ -608,6 +609,70 @@ impl VertexFetcher {
             regs[a.register] = value;
         }
         regs
+    }
+}
+
+/// The vertex buffers of a draw as the game wrote them, for a backend that shades the vertices
+/// itself and can read the numbers in them as they are stored.
+struct RawVertices {
+    /// The bytes of every buffer from the draw's lowest vertex to its highest, one buffer
+    /// after another, each starting on a multiple of four.
+    bytes: Vec<u8>,
+    /// Attributes in `bytes`: `buffer` is the stride, `offset` counts from the start of `bytes`.
+    attributes: Vec<BufferAttribute>,
+    /// Fixed attributes: (input register, value).
+    fixed: Vec<(usize, [f32; 4])>,
+    /// The draw's vertices in order, counted from the lowest.
+    indices: Vec<u32>,
+}
+
+impl RawVertices {
+    /// `fetcher`'s buffers put together for the vertices `indices` name. `None` when a number
+    /// in them does not start on a multiple of its own size, which graphics cards need not
+    /// accept.
+    fn new(fetcher: &VertexFetcher, indices: &[usize]) -> Option<Self> {
+        let aligned = fetcher.attributes.iter().all(|a| {
+            let size = [1usize, 1, 2, 4][a.ty as usize];
+            let stride = fetcher.buffers[a.buffer].1;
+            stride > 0 && stride.is_multiple_of(size) && a.offset.is_multiple_of(size)
+        });
+        if !aligned {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(
+            fetcher
+                .buffers
+                .iter()
+                .map(|(data, _)| data.len().next_multiple_of(4))
+                .sum(),
+        );
+        let starts: Vec<usize> = fetcher
+            .buffers
+            .iter()
+            .map(|(data, _)| {
+                let start = bytes.len();
+                bytes.extend_from_slice(data);
+                bytes.resize(bytes.len().next_multiple_of(4), 0);
+                start
+            })
+            .collect();
+        Some(Self {
+            bytes,
+            attributes: fetcher
+                .attributes
+                .iter()
+                .map(|a| BufferAttribute {
+                    buffer: fetcher.buffers[a.buffer].1,
+                    offset: starts[a.buffer] + a.offset,
+                    ..*a
+                })
+                .collect(),
+            fixed: fetcher.fixed.clone(),
+            indices: indices
+                .iter()
+                .map(|&ix| (ix - fetcher.first) as u32)
+                .collect(),
+        })
     }
 }
 
@@ -1923,9 +1988,39 @@ impl Pica {
         } else {
             (first..first + count).collect()
         };
+        let mode = (self.regs[0x25E] >> 8) & 3;
+        let geometry = self.regs[0x229] & 3 == 2;
+        let mut output_map = [0u32; 7];
+        output_map.copy_from_slice(&self.regs[0x50..0x57]);
+        // A backend that shades vertices itself takes the large draws (a character's model);
+        // the small ones (text, symbols) are placed here, to the pixel.
+        let drawn = if indexed.is_none() {
+            immediate.len()
+        } else {
+            indices.len()
+        };
+        let host = if !geometry && self.hw_shades_vertices(drawn) {
+            match self
+                .hosted
+                .program(&self.vs.shader, self.vs.stamp, &output_map)
+            {
+                Some(program) if self.hosted.hold == 0 => Some(program),
+                Some(_) => {
+                    self.hosted.hold -= 1;
+                    None
+                }
+                None => {
+                    self.hosted.hold = HOST_HOLD;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // Vertex shader per unique vertex.
         let mut inputs = immediate;
         let mut spare = std::mem::take(&mut self.spare.vertex);
+        let mut raw = None;
         let order: Vec<usize> = timed(3, || {
             if indexed.is_none() {
                 return (0..inputs.len()).collect();
@@ -1936,6 +2031,19 @@ impl Pica {
             let fetcher = (first <= last)
                 .then(|| self.vertex_fetcher(mem, first, last, &mut spare))
                 .flatten();
+            // The backend reads the buffers as they are, if it shades this draw and can.
+            if host.is_some()
+                && let Some(fetcher) = &fetcher
+            {
+                raw = RawVertices::new(fetcher, &indices);
+            }
+            if raw.is_some() {
+                if let Some(fetcher) = fetcher {
+                    spare.extend(fetcher.buffers.into_iter().map(|(data, _)| data));
+                    spare.truncate(16);
+                }
+                return Vec::new();
+            }
             // Where each vertex index already shaded sits in `inputs` (indices are 16-bit at
             // most, or a consecutive run).
             let mut slots = vec![usize::MAX; if first <= last { last - first + 1 } else { 0 }];
@@ -1961,8 +2069,6 @@ impl Pica {
             order
         });
         self.spare.vertex = spare;
-        let mode = (self.regs[0x25E] >> 8) & 3;
-        let geometry = self.regs[0x229] & 3 == 2;
         if self.trace {
             let r = &self.regs;
             let cached_target = self.target.as_ref().map_or(0, |t| t.addr);
@@ -2014,30 +2120,9 @@ impl Pica {
                 .or_default() += 1;
         }
         let (tw, th) = self.target.as_ref().map_or((0, 0), |t| (t.width, t.height));
-        let mut output_map = [0u32; 7];
-        output_map.copy_from_slice(&self.regs[0x50..0x57]);
-        // A backend that shades vertices itself takes the large draws (a character's model);
-        // the small ones (text, symbols) are placed here, to the pixel.
-        let host = if !geometry && self.hw_shades_vertices(order.len()) {
-            match self
-                .hosted
-                .program(&self.vs.shader, self.vs.stamp, &output_map)
-            {
-                Some(program) if self.hosted.hold == 0 => Some(program),
-                Some(_) => {
-                    self.hosted.hold -= 1;
-                    None
-                }
-                None => {
-                    self.hosted.hold = HOST_HOLD;
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let mut job = GeometryJob {
             host,
+            raw,
             native: self.native.code(&self.vs.shader, self.vs.stamp),
             shader: self.vs.share(),
             inputs: Arc::new(inputs),
@@ -2525,6 +2610,9 @@ struct GeometryJob {
     native: Option<Arc<Native>>,
     /// The vertex program as GLSL, when the backend is to shade this draw's vertices.
     host: Option<Arc<vertex_glsl::VertexProgram>>,
+    /// The vertex buffers as they are, when the backend reads them itself: `inputs` and
+    /// `order` are then empty.
+    raw: Option<RawVertices>,
     /// Shader input registers of each distinct vertex.
     inputs: Arc<Vec<VertexRegs>>,
     /// Parts of `inputs` being shaded elsewhere, in order and covering all of it (or empty):
@@ -3939,6 +4027,41 @@ mod bench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertex_buffers_are_handed_over_whole_when_their_numbers_are_aligned() {
+        let attribute = |buffer, offset, ty| BufferAttribute {
+            buffer,
+            offset,
+            ty,
+            count: 2,
+            register: buffer,
+        };
+        let fetcher = |second: BufferAttribute, stride| VertexFetcher {
+            fixed: vec![(5, [1.0, 2.0, 3.0, 4.0])],
+            attributes: vec![attribute(0, 0, 3), second],
+            buffers: vec![(vec![7; 18], 6), (vec![9; 8], stride)],
+            first: 10,
+        };
+        // Floats every six bytes are not aligned, whatever the second buffer holds.
+        assert!(RawVertices::new(&fetcher(attribute(1, 0, 2), 4), &[10, 12, 11]).is_none());
+        let aligned = |second, stride| {
+            let mut f = fetcher(second, stride);
+            f.buffers[0] = (vec![7; 18], 8);
+            f
+        };
+        // Nor 16-bit numbers at an odd place.
+        assert!(RawVertices::new(&aligned(attribute(1, 1, 2), 4), &[10]).is_none());
+        let raw = RawVertices::new(&aligned(attribute(1, 2, 2), 4), &[10, 12, 11])
+            .expect("aligned numbers");
+        // The second buffer starts on the next multiple of four after the first.
+        assert_eq!(raw.bytes.len(), 28);
+        assert_eq!(raw.bytes[17..21], [7, 0, 0, 9]);
+        let second = &raw.attributes[1];
+        assert_eq!((second.buffer, second.offset), (4, 22));
+        assert_eq!(raw.indices, [0, 2, 1]);
+        assert_eq!(raw.fixed, [(5, [1.0, 2.0, 3.0, 4.0])]);
+    }
 
     #[test]
     fn a_program_keeps_its_stamp_until_it_changes() {

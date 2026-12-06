@@ -20,6 +20,34 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (calor: los búferes de vértices van a la tarjeta tal cual)
+
+En los dibujos que sombrea la tarjeta, el hilo de emulación ya no convierte cada vértice a
+registros en coma flotante. Se copian los bytes de los búferes de vértices del juego (del
+vértice más bajo al más alto del dibujo) y se le dice a la tarjeta dónde está cada registro
+y cómo está guardado (bytes con o sin signo, enteros de 16 bits, flotantes; de 1 a 4
+números). La tarjeta los pasa a flotante y completa los componentes que faltan con 0, 0, 1,
+como la consola. Un atributo fijo es un solo valor para todo el dibujo. Si algún número no
+empieza en un múltiplo de su tamaño, o el dibujo no viene de búferes, se sigue como antes
+(`kitsune-gpu`: `RawVertices`, `HostInputs`; `kitsune-gl`; ADR-019).
+
+AYN Thor, 5 s, `simpleperf stat`, una medición de cada (antes = commit anterior):
+
+| Escena | Antes | Ahora |
+|---|---|---|
+| Combate, toda la app | 7,9 mil M de ciclos (67 % de un núcleo) | 6,9 (59 %) |
+| Combate, hilo de emulación | 6,1 | 5,3 |
+| Mundo (L7), toda la app | 60 % de un núcleo | 56 % |
+| Elección de inicial | 77 % | 71 % |
+
+Velocidad 1,0 en las tres. Imagen mirada en el dispositivo en L7 y en la elección de
+inicial: correcta.
+
+Comprobado en el Mac: 14 estados a 600 cuadros contra el commit anterior, las 28 imágenes
+idénticas; en cuatro de ellos se contó que todos los dibujos de la tarjeta fueron por el
+camino nuevo. Con `KITSUNE_HOST_VERTICES=0`, mismos hashes que en la actualización de abajo.
+295 pruebas (dos nuevas).
+
 ## Actualización 2026-12-05 (calor: menos trabajo por dibujo)
 
 Tras pasar los sombreadores de vértices a la tarjeta, lo que quedaba era trabajo fijo por

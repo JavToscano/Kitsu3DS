@@ -37,6 +37,14 @@ path bit for bit. The user asked for it knowing that.
 - A backend says whether it takes such draws (`Backend::shades_vertices`, default no).
   `kitsune-gl` does. What reaches it is each distinct vertex's input registers (only those
   the program reads) and the triangles as indices, instead of 22 floats per corner.
+- The vertices reach it as the game stored them: the bytes of its vertex buffers from the
+  draw's lowest vertex to its highest, and for each register the program reads where its
+  numbers are and how they are stored (signed or unsigned bytes, 16-bit integers, floats;
+  one to four of them). The graphics card turns them into floats and fills in the missing
+  components (0, 0, 1), which is what the console does. A register fed by a fixed attribute
+  gets one value for the whole draw. When a number does not start on a multiple of its own
+  size (which a graphics card need not accept), or the draw's vertices do not come from
+  buffers, the registers are filled here as floats, as before.
 - Only draws of 192 vertices or more go this way (`KITSUNE_HOST_VERTICES` sets the number;
   0 turns it off). Smaller draws are text and symbols placed to the pixel, for which the
   processor's exact positions decide whether a texture is filtered, and cost little.
@@ -84,6 +92,13 @@ path bit for bit. The user asked for it knowing that.
   OpenGL ES has): vertices shaded by the renderer land on the right pixels and depths, with
   and without the geometry shader; the half of a rectangle in front of `z = 0` is cut away;
   triangles are dropped by the way they go round.
+- `kitsune-gl` test, both profiles: a rectangle from 16-bit integers and unsigned bytes with
+  components left out, one from signed bytes with a fixed colour, and one from floats after
+  them, each on its pixels in its colour. `kitsune-gpu` test: buffers are put together on
+  multiples of four and refused when a number is not aligned.
+- Vertex buffers as stored against registers as floats, development Mac, fourteen states
+  after 600 frames: the 28 pictures identical; every draw the backend shaded took the
+  buffers as stored (counted in four of the states).
 - Development Mac, local game dump: screens after 400 frames from fourteen saved states,
   new path against the path through the processor: 15 of 28 pictures identical, the rest
   differ in 1 to 30 pixels of 384 000. With `KITSUNE_HOST_VERTICES=0` the state hashes
