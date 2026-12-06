@@ -6,7 +6,8 @@
 //! get then: the same text, by the same code, as when the game draws.
 //!
 //! What a list does not say (it is the game's code that decides it while running) is left as
-//! a blank console has it; fragment lighting, for one, is off.
+//! a blank console has it, but for fragment lighting: a material's program is given both
+//! with it off and with it on.
 
 use super::hw::fragment_code;
 use super::{Pica, REG_COUNT};
@@ -99,9 +100,6 @@ pub struct Foreseer {
     pica: Pica,
     /// Stands for whatever texture a unit will have.
     texture: Arc<Texture>,
-    /// Whether the materials are taken to be drawn with fragment lighting on, under one
-    /// light that shines from a direction.
-    pub lit: bool,
 }
 
 impl Default for Foreseer {
@@ -109,7 +107,6 @@ impl Default for Foreseer {
         Self {
             pica: Pica::new(),
             texture: Arc::new(Texture::new(TextureFormat::Rgba8, 8, 8, vec![0; 256])),
-            lit: false,
         }
     }
 }
@@ -134,12 +131,6 @@ impl Foreseer {
             {
                 apply(&mut pica.regs, next, 0x200);
             }
-            if self.lit {
-                pica.regs[0x8F] = 1;
-                pica.regs[0x1C3] |= 0x8000_0000;
-                pica.regs[0x1C4] = 0xFF7F_FFFF;
-                pica.regs[0x149] = 1;
-            }
             let r = &pica.regs;
             let units =
                 [(0, 0x83, 0x81), (1, 0x93, 0x91), (2, 0x9B, 0x99)].map(|(unit, param, border)| {
@@ -153,9 +144,14 @@ impl Foreseer {
                         (texture.clone(), sampler)
                     })
                 });
-            let state = pica.draw_state(units, 240, 400);
-            if let Some(source) = fragment_code(&state, true).2 {
-                programs.insert(source);
+            // Whether fragment lighting is on is the game's to say while it draws; how the
+            // lights are set up does not change the text, so both cases are all there is.
+            for lit in [0, 1] {
+                pica.regs[0x8F] = lit;
+                let state = pica.draw_state(units.clone(), 240, 400);
+                if let Some(source) = fragment_code(&state, true).2 {
+                    programs.insert(source);
+                }
             }
         }
         materials

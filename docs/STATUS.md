@@ -114,9 +114,26 @@ al dibujar, así que el texto sale idéntico o no sale. La herramienta `foresee`
   cada etapa suelta) y efectos que arma el programa (contornos, posprocesado; en el código
   ejecutable no hay listas de material).
 
-Queda: que el programa de fragmentos no dependa de la luz de la escena (o leerla de los
-materiales), emparejar cada malla con su sombreador de vértices, y compilar al generar el
-port. Nada de esto está aún en la app. **Pendiente.**
+**Etapa 2: el programa de fragmentos ya no depende de la escena.** Cuántas luces hay y de
+qué tipo, qué tablas se leen y cómo, dónde está el mapa de relieve, y si hay niebla y de
+qué clase, eran texto del programa; ahora son valores (72 en el arreglo de uniformes para
+las luces, 2 para la niebla) y el texto es el mismo en cualquier escena. Así un material da
+como mucho dos programas (con luz y sin ella), que es lo que `foresee` genera.
+
+- Imagen: 51 de los 54 estados locales dan la misma suma de estado que antes tras 60
+  cuadros; los 3 de la pantalla de título difieren en 33 píxeles de 691.200, en un nivel de
+  255 (redondeo del compilador de la tarjeta). L7 y combate, píxel a píxel iguales.
+- Acierto con la misma muestra (ahora 122 programas pedidos, antes 129): **78 de 122**. En
+  modelos (vértices en la tarjeta) 53 de 65; en dibujos pequeños 25 de 57. El cartucho da
+  2.176 programas de fragmentos distintos.
+- Coste en el AYN Thor (una medición de 10 s de cada, mismo estado, antes → después):
+  combate, tarjeta gráfica ocupada 10,0 % → 12,0 %, CPU 61 % → 60-62 % de un núcleo; L7,
+  8,6 % → 9,6 % y 57 % → 58 %. Velocidad 1,0 en ambos. Temperatura en sesión larga:
+  **Pendiente**.
+
+Queda: emparejar cada malla con su sombreador de vértices, compilar al generar el port, y
+leer lo que no viene en listas (interfaz, `CGFX`, efectos). Nada de esto está aún en la
+app: el port sigue guardando solo lo que el juego pide al correr. **Pendiente.**
 
 **Ajustes del juego que no se aplicaban.** En un dispositivo de dos pantallas la app enviaba
 siempre una pantalla del juego a cada display e ignoraba el diseño elegido y los controles

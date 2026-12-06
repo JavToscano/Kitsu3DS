@@ -2145,6 +2145,17 @@ fn fragment_program(st: &DrawState) -> (String, Vec<[f32; 4]>) {
     (source.unwrap_or_default(), u)
 }
 
+/// The texture coordinates of `unit` in a fragment program, before the flip.
+fn unit_coords(st: &DrawState, unit: usize) -> &'static str {
+    match unit {
+        0 if st.tex0_projected => "(v_tc0.z != 0.0 ? v_tc0.xy / v_tc0.z : v_tc0.xy)",
+        0 => "v_tc0.xy",
+        1 => "v_tc12.xy",
+        _ if st.tex2_uses_tc1 => "v_tc12.xy",
+        _ => "v_tc12.zw",
+    }
+}
+
 /// The fragment program of a draw (see [`fragment_program`]): the key of its source, the
 /// values of its `u` array and, if `written`, the source. Two draws with the same key have
 /// the same source, so one already written need not be written again.
@@ -2159,7 +2170,7 @@ pub(super) fn fragment_code(
     w.write(|s| s.push_str("    vec4 s0 = v_color;\n    vec4 s4 = vec4(0.0);\n"));
     w.note(u32::from(st.tex0_projected) | u32::from(st.tex2_uses_tc1) << 1);
     for unit in 0..3 {
-        let Some((_, sampler)) = st.units[unit].as_ref().filter(|_| st.uses_tex[unit]) else {
+        let Some((_, sampler)) = st.units[unit].as_ref().filter(|_| st.combines_tex[unit]) else {
             w.note(0);
             w.write(|s| {
                 let _ = writeln!(s, "    vec4 s{} = vec4(0.0);", unit + 1);
@@ -2176,13 +2187,7 @@ pub(super) fn fragment_code(
         }
         let at = u.len().wrapping_sub(1);
         w.write(|s| {
-            let coords = match unit {
-                0 if st.tex0_projected => "(v_tc0.z != 0.0 ? v_tc0.xy / v_tc0.z : v_tc0.xy)",
-                0 => "v_tc0.xy",
-                1 => "v_tc12.xy",
-                _ if st.tex2_uses_tc1 => "v_tc12.xy",
-                _ => "v_tc12.zw",
-            };
+            let coords = unit_coords(st, unit);
             let _ = writeln!(
                 s,
                 "    vec2 c{unit} = {coords};\n    vec4 s{n} = texture(tex{unit}, vec2(c{unit}.x, 1.0 - c{unit}.y));",
@@ -2207,9 +2212,10 @@ pub(super) fn fragment_code(
     let lighting = st.lighting.as_ref().filter(|_| st.uses_light);
     match lighting {
         Some(lighting) => {
-            let texel = lighting.bump_unit().map(|unit| unit + 1);
-            w.note(1 + texel.unwrap_or(0) as u32);
-            lighting.glsl(&mut u, texel, &mut w);
+            w.note(1);
+            let flipped = |c: &str| format!("vec2(({c}).x, 1.0 - ({c}).y)");
+            let coords = [0, 1, 2].map(|unit| flipped(unit_coords(st, unit)));
+            lighting.glsl(&mut u, [&coords[0], &coords[1], &coords[2]], &mut w);
         }
         None => {
             w.note(0);
@@ -2317,37 +2323,37 @@ pub(super) fn fragment_code(
         });
     }
     w.write(|s| s.push_str("    vec4 color = s7;\n"));
-    let fog = st.fog_mode == 1 || st.fog_lut.is_some();
-    w.note(
-        u32::from(st.fog_mode == 1)
-            | u32::from(st.fog_lut.is_some()) << 1
-            | u32::from(st.fog_zflip) << 2,
-    );
-    if fog {
-        u.push([st.fog_color[0], st.fog_color[1], st.fog_color[2], 0.0]);
-        u.push([st.fog_slope, st.fog_offset, 0.0, 0.0]);
-        let (color, linear) = (u.len() - 2, u.len() - 1);
-        w.write(|body| {
-            let _ = writeln!(
-                body,
-                "    float fd = frag_depth;{}",
-                if st.fog_zflip { " fd = 1.0 - fd;" } else { "" }
-            );
-            // Linear fog first and the table after it, as the software pipeline applies them.
-            if st.fog_mode == 1 {
-                let _ = writeln!(
-                    body,
-                    "    float fl = clamp(u[{linear}].x * fd + u[{linear}].y, 0.0, 1.0);\n    color.rgb = fl * color.rgb + (1.0 - fl) * u[{color}].rgb;"
-                );
-            }
-            if st.fog_lut.is_some() {
-                let _ = writeln!(
-                    body,
-                    "    float fp = fd * 128.0;\n    int fi = min(int(fp), 127);\n    vec2 fe = fog_lut[fi];\n    float ft = clamp(fe.x + fe.y * (fp - float(fi)), 0.0, 1.0);\n    color.rgb = ft * color.rgb + (1.0 - ft) * u[{color}].rgb;"
-                );
-            }
-        });
-    }
+    // Whether there is fog, and of which kind, is a value and not text: a game turns fog on
+    // for a scene while it draws, which its files do not tell. Linear fog first and the
+    // table after it, as the software pipeline applies them.
+    let flag = |on: bool| if on { 1.0 } else { 0.0 };
+    u.push([
+        st.fog_color[0],
+        st.fog_color[1],
+        st.fog_color[2],
+        flag(st.fog_mode == 1),
+    ]);
+    u.push([
+        st.fog_slope,
+        st.fog_offset,
+        flag(st.fog_zflip),
+        flag(st.fog_lut.is_some()),
+    ]);
+    let (color, linear) = (u.len() - 2, u.len() - 1);
+    w.write(|body| {
+        let _ = writeln!(
+            body,
+            "    float fd = u[{linear}].z > 0.5 ? 1.0 - frag_depth : frag_depth;\n    \
+             if (u[{color}].w > 0.5) {{\n        \
+             float fl = clamp(u[{linear}].x * fd + u[{linear}].y, 0.0, 1.0);\n        \
+             color.rgb = fl * color.rgb + (1.0 - fl) * u[{color}].rgb;\n    }}\n    \
+             if (u[{linear}].w > 0.5) {{\n        \
+             float fp = fd * 128.0;\n        int fi = min(int(fp), 127);\n        \
+             vec2 fe = fog_lut[fi];\n        \
+             float ft = clamp(fe.x + fe.y * (fp - float(fi)), 0.0, 1.0);\n        \
+             color.rgb = ft * color.rgb + (1.0 - ft) * u[{color}].rgb;\n    }}"
+        );
+    });
     let at = st.alpha_test;
     w.note((at & 1) | ((at >> 4) & 7) << 1);
     if at & 1 != 0 {
@@ -2377,9 +2383,7 @@ pub(super) fn fragment_code(
         if lighting.is_some() {
             source.push_str(crate::lighting::GLSL_TABLE_READ);
         }
-        if st.fog_lut.is_some() {
-            source.push_str("uniform vec2 fog_lut[128];\n");
-        }
+        source.push_str("uniform vec2 fog_lut[128];\n");
         source.push_str(
             "in vec4 v_color;\nin vec3 v_tc0;\nin vec4 v_tc12;\nin vec4 v_quat;\nin vec3 v_view;\n\
              #ifdef KITSUNE_FRAGMENT_DEPTH\nin float v_depth;\n#endif\n\

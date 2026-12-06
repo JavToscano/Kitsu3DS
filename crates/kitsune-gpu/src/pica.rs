@@ -2463,6 +2463,7 @@ impl Pica {
         let lighting = self.lighting();
         let program = compile_stages(&stages, r[0xE0], lighting.is_some());
         let uses_light = lighting.is_some() && program.iter().any(|c| c.reads(8) || c.reads(9));
+        let combines_tex = uses_tex;
         if let Some(unit) = lighting
             .as_ref()
             .and_then(Lighting::bump_unit)
@@ -2478,6 +2479,7 @@ impl Pica {
             tex2_uses_tc1: r[0x80] & (1 << 13) != 0,
             tex0_projected: (r[0x83] >> 28) & 7 == 3,
             uses_tex,
+            combines_tex,
             alpha_test: r[0x104],
             depth_ctl: r[0x107],
             depth_write: r[0x115] & 2 != 0,
@@ -3403,7 +3405,10 @@ struct DrawState {
     tex2_uses_tc1: bool,
     /// Texture unit 0 is a projected texture: its coordinates are divided by their `w`.
     tex0_projected: bool,
+    /// The units whose texel a combiner stage reads or, with lighting, the bump map is.
     uses_tex: [bool; 3],
+    /// The units whose texel a combiner stage reads.
+    combines_tex: [bool; 3],
     alpha_test: u32,
     depth_ctl: u32,
     depth_write: bool,

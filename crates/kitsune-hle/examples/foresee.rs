@@ -40,7 +40,6 @@ fn main() {
     let romfs = ncch.romfs(&src).expect("no readable RomFS");
     let started = std::time::Instant::now();
     let mut foreseer = Foreseer::default();
-    foreseer.lit = std::env::var_os("FORESEE_LIT").is_some();
     let mut programs = BTreeSet::new();
     let mut materials = 0;
     // The game's own code holds lists too: what it draws without a model.

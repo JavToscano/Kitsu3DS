@@ -52,7 +52,16 @@ vec3 lit_norm(vec3 v) {
     float len = length(v);
     return len > 0.0 ? v / len : v;
 }
+float lut_use(int table, vec4 how, float li[5], float otherwise) {
+    if (how.x < 0.5) return otherwise;
+    int from = int(how.y);
+    return lut_read(table, from < 5 ? li[from] : 0.0, how.z > 0.5) * how.w;
+}
 ";
+
+/// How many values [`Lighting::glsl`] appends to the uniform array: the environment's own
+/// eight, and eight for each of the eight lights there can be.
+pub(crate) const GLSL_UNIFORMS: usize = 8 + 8 * 8;
 
 /// How one of the shared look-up tables is used.
 #[derive(Clone, Copy, Debug)]
@@ -142,12 +151,6 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 fn normalize(v: [f32; 3]) -> [f32; 3] {
     let len = dot(v, v).sqrt();
     if len > 0.0 { v.map(|c| c / len) } else { v }
-}
-
-/// Appends a colour or vector to the uniform values and returns its place among them.
-fn push3(u: &mut Vec<[f32; 4]>, c: [f32; 3]) -> usize {
-    u.push([c[0], c[1], c[2], 0.0]);
-    u.len() - 1
 }
 
 /// GLSL being written, or only what it would be: a hardware backend's programs are written
@@ -306,157 +309,119 @@ impl Lighting {
 
     /// [`Lighting::shade`] as GLSL statements for a hardware backend: they read the varyings
     /// `v_quat` and `v_view` and the tables through [`GLSL_TABLE_READ`], and declare the primary
-    /// and secondary colours as `s8` and `s9`. Colours, positions and attenuation parameters are
-    /// appended to `u` and read from the uniform array of the same name, so environments that
-    /// differ only in those share the text. `texel` is the slot (`s1` to `s3`) of the bump
-    /// map's colour.
-    pub(crate) fn glsl(&self, u: &mut Vec<[f32; 4]>, texel: Option<usize>, w: &mut Glsl) {
+    /// and secondary colours as `s8` and `s9`. `coords` are the texture coordinates of the
+    /// three units, for the bump map.
+    ///
+    /// The text is the same for every environment: how many lights there are and of what
+    /// kind, which tables are read and how, and where the bump map is are values, appended
+    /// to `u` ([`GLSL_UNIFORMS`] of them) and read from the uniform array of the same name.
+    /// A game sets its lights up while it draws, so a text that depended on them could not
+    /// be known from its files.
+    pub(crate) fn glsl(&self, u: &mut Vec<[f32; 4]>, coords: [&str; 3], w: &mut Glsl) {
         use std::fmt::Write as _;
-        let table = |use_: &Option<LutUse>| {
-            use_.as_ref().map(|t| {
-                let input = if t.input < 5 {
-                    format!("li[{}]", t.input)
-                } else {
-                    "0.0".to_string()
-                };
-                format!(
-                    "(lut_read({}, {input}, {}) * {:?})",
-                    t.table, t.abs, t.scale
-                )
-            })
+        let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        let table = |use_: &Option<LutUse>| match use_ {
+            Some(t) => [1.0, t.input as f32, flag(t.abs), t.scale],
+            None => [0.0; 4],
         };
-        // Everything the text below depends on, but for the places in `u`, which follow.
-        let note = |w: &mut Glsl, use_: &Option<LutUse>| match use_ {
-            Some(t) => {
-                w.note(1 + u32::from(t.abs));
-                w.note(t.table as u32);
-                w.note(t.input);
-                w.note(t.scale.to_bits());
-            }
-            None => w.note(0),
-        };
-        let bump = match (self.bump, texel) {
-            (Some((_, recompute_z)), Some(slot)) => Some((slot, recompute_z)),
-            _ => None,
-        };
-        w.note(bump.map_or(0, |(slot, z)| 1 + u32::from(z) + 2 * slot as u32));
+        let base = u.len();
+        u.push([
+            self.ambient[0],
+            self.ambient[1],
+            self.ambient[2],
+            self.lights.len() as f32,
+        ]);
+        u.push([
+            self.bump.map_or(0.0, |(unit, _)| unit as f32 + 1.0),
+            flag(self.bump.is_some_and(|(_, recompute_z)| recompute_z)),
+            flag(self.clamp_highlights),
+            (self.fresnel_to & 3) as f32,
+        ]);
         for use_ in [&self.d0, &self.d1, &self.fresnel]
             .into_iter()
             .chain(&self.reflection)
         {
-            note(w, use_);
+            u.push(table(use_));
         }
-        w.note(u32::from(self.clamp_highlights) | (self.fresnel_to & 3) << 1);
-        w.note(self.lights.len() as u32);
-        let ambient = push3(u, self.ambient);
+        for light in &self.lights {
+            let with = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
+            u.push(with(light.position, flag(light.directional)));
+            u.push(with(light.spot_dir, flag(light.two_sided)));
+            u.push(match light.distance {
+                Some((t, bias, scale)) => [bias, scale, 1.0, t as f32],
+                None => [0.0; 4],
+            });
+            u.push(table(&light.spot));
+            u.push(with(
+                light.ambient,
+                light.spot.map_or(0.0, |t| t.table as f32),
+            ));
+            u.push(with(light.diffuse, flag(light.geometric[0])));
+            u.push(with(light.specular0, flag(light.geometric[1])));
+            u.push(with(light.specular1, 0.0));
+        }
+        u.resize(base + GLSL_UNIFORMS, [0.0; 4]);
         w.write(|s| {
-            s.push_str(
-                "    float ql = length(v_quat);\n    \
-                 vec4 q = ql > 0.0 ? v_quat / ql : vec4(0.0, 0.0, 0.0, 1.0);\n",
-            );
-            match bump {
-                Some((slot, recompute_z)) => {
-                    let _ = writeln!(s, "    vec3 nl = 2.0 * s{slot}.rgb - 1.0;");
-                    if recompute_z {
-                        s.push_str("    nl.z = sqrt(max(1.0 - nl.x * nl.x - nl.y * nl.y, 0.0));\n");
-                    }
-                }
-                None => s.push_str("    vec3 nl = vec3(0.0, 0.0, 1.0);\n"),
-            }
-            let _ = writeln!(
+            let _ = write!(
                 s,
-                "    vec3 qn = cross(q.xyz, nl);\n    \
+                "    float ql = length(v_quat);\n    \
+                 vec4 q = ql > 0.0 ? v_quat / ql : vec4(0.0, 0.0, 0.0, 1.0);\n    \
+                 vec3 nl = vec3(0.0, 0.0, 1.0);\n    \
+                 if (u[{b1}].x > 0.5) {{\n        \
+                 vec4 bt = u[{b1}].x < 1.5 ? texture(tex0, {c0}) : u[{b1}].x < 2.5 ? texture(tex1, {c1}) : texture(tex2, {c2});\n        \
+                 nl = 2.0 * bt.rgb - 1.0;\n        \
+                 if (u[{b1}].y > 0.5) nl.z = sqrt(max(1.0 - nl.x * nl.x - nl.y * nl.y, 0.0));\n    \
+                 }}\n    \
+                 vec3 qn = cross(q.xyz, nl);\n    \
                  vec3 n = lit_norm(nl + 2.0 * (q.w * qn + cross(q.xyz, qn)));\n    \
                  vec3 v = lit_norm(v_view);\n    \
                  float li[5] = float[5](0.0, 0.0, 0.0, 0.0, 0.0);\n    \
-                 vec4 pri = vec4(u[{ambient}].xyz, 1.0);\n    \
-                 vec4 sec = vec4(0.0, 0.0, 0.0, 1.0);"
-            );
-        });
-        for light in &self.lights {
-            w.note(
-                u32::from(light.directional)
-                    | u32::from(light.two_sided) << 1
-                    | u32::from(light.geometric[0]) << 2
-                    | u32::from(light.geometric[1]) << 3,
-            );
-            note(w, &light.spot);
-            w.note(light.distance.map_or(0, |(t, ..)| 1 + t as u32));
-            let position = push3(u, light.position);
-            let spot_dir = push3(u, light.spot_dir);
-            let distance = light.distance.map(|(t, bias, scale)| {
-                u.push([bias, scale, 0.0, 0.0]);
-                (t, u.len() - 1)
-            });
-            let colours = [
-                light.ambient,
-                light.diffuse,
-                light.specular0,
-                light.specular1,
-            ]
-            .map(|c| push3(u, c));
-            w.write(|s| {
-                let _ = writeln!(
-                    s,
-                    "    {{\n        vec3 tl = u[{position}].xyz{};\n        \
-                     vec3 l = lit_norm(tl);\n        vec3 hv = l + v;\n        \
-                     vec3 h = lit_norm(hv);\n        float ln = dot(l, n);\n        \
-                     li = float[5](dot(n, h), dot(v, h), dot(n, v), ln, dot(l, u[{spot_dir}].xyz));",
-                    if light.directional { "" } else { " + v_view" },
-                );
-                let spot = table(&light.spot).unwrap_or_else(|| "1.0".into());
-                let distance = match distance {
-                    Some((t, at)) => format!(
-                        "lut_read({t}, clamp(u[{at}].x + u[{at}].y * length(tl), 0.0, 1.0), true)"
-                    ),
-                    None => "1.0".into(),
-                };
-                let term = |k: usize| if light.geometric[k] { " * geo" } else { "" };
-                let red = table(&self.reflection[0]).unwrap_or_else(|| "1.0".into());
-                let _ = writeln!(
-                    s,
-                    "        float att = {spot} * {distance};\n        \
-                     float diff = {};\n        float hs = dot(hv, hv);\n        \
-                     float geo = hs > 0.0 ? clamp(ln / hs, 0.0, 1.0) : 0.0;\n        \
-                     float d0 = {}{};\n        float d1 = {}{};\n        float rr = {red};\n        \
-                     vec3 refl = vec3(rr, {}, {});\n        float hl = {};\n        \
-                     pri.rgb += (u[{}].xyz + u[{}].xyz * diff) * att;\n        \
-                     sec.rgb += (u[{}].xyz * d0 + u[{}].xyz * refl * d1) * hl * att;\n    }}",
-                    if light.two_sided {
-                        "abs(ln)"
-                    } else {
-                        "max(ln, 0.0)"
-                    },
-                    table(&self.d0).unwrap_or_else(|| "1.0".into()),
-                    term(0),
-                    table(&self.d1).unwrap_or_else(|| "1.0".into()),
-                    term(1),
-                    table(&self.reflection[1]).unwrap_or_else(|| "rr".into()),
-                    table(&self.reflection[2]).unwrap_or_else(|| "rr".into()),
-                    if self.clamp_highlights {
-                        "(ln <= 0.0 ? 0.0 : 1.0)"
-                    } else {
-                        "1.0"
-                    },
-                    colours[0],
-                    colours[1],
-                    colours[2],
-                    colours[3],
-                );
-            });
-        }
-        w.write(|s| {
-            if let Some(fresnel) = table(&self.fresnel) {
-                let _ = writeln!(s, "    float fr = clamp({fresnel}, 0.0, 1.0);");
-                if self.fresnel_to & 1 != 0 {
-                    s.push_str("    pri.a = fr;\n");
-                }
-                if self.fresnel_to & 2 != 0 {
-                    s.push_str("    sec.a = fr;\n");
-                }
-            }
-            s.push_str(
-                "    vec4 s8 = clamp(pri, 0.0, 1.0);\n    vec4 s9 = clamp(sec, 0.0, 1.0);\n",
+                 vec4 pri = vec4(u[{base}].xyz, 1.0);\n    \
+                 vec4 sec = vec4(0.0, 0.0, 0.0, 1.0);\n    \
+                 for (int i = 0; i < int(u[{base}].w); i++) {{\n        \
+                 int k = {first} + 8 * i;\n        \
+                 vec3 tl = u[k].xyz + (u[k].w > 0.5 ? vec3(0.0) : v_view);\n        \
+                 vec3 l = lit_norm(tl);\n        vec3 hv = l + v;\n        \
+                 vec3 h = lit_norm(hv);\n        float ln = dot(l, n);\n        \
+                 li = float[5](dot(n, h), dot(v, h), dot(n, v), ln, dot(l, u[k + 1].xyz));\n        \
+                 float att = lut_use(int(u[k + 4].w), u[k + 3], li, 1.0);\n        \
+                 if (u[k + 2].z > 0.5) att *= lut_read(int(u[k + 2].w), clamp(u[k + 2].x + u[k + 2].y * length(tl), 0.0, 1.0), true);\n        \
+                 float diff = u[k + 1].w > 0.5 ? abs(ln) : max(ln, 0.0);\n        \
+                 float hs = dot(hv, hv);\n        \
+                 float geo = hs > 0.0 ? clamp(ln / hs, 0.0, 1.0) : 0.0;\n        \
+                 float d0 = lut_use({d0}, u[{t0}], li, 1.0);\n        \
+                 if (u[k + 5].w > 0.5) d0 *= geo;\n        \
+                 float d1 = lut_use({d1}, u[{t1}], li, 1.0);\n        \
+                 if (u[k + 6].w > 0.5) d1 *= geo;\n        \
+                 float rr = lut_use({rr}, u[{t3}], li, 1.0);\n        \
+                 vec3 refl = vec3(rr, lut_use({rg}, u[{t4}], li, rr), lut_use({rb}, u[{t5}], li, rr));\n        \
+                 float hl = u[{b1}].z > 0.5 && ln <= 0.0 ? 0.0 : 1.0;\n        \
+                 pri.rgb += (u[k + 4].xyz + u[k + 5].xyz * diff) * att;\n        \
+                 sec.rgb += (u[k + 6].xyz * d0 + u[k + 7].xyz * refl * d1) * hl * att;\n    \
+                 }}\n    \
+                 if (u[{t2}].x > 0.5) {{\n        \
+                 float fr = clamp(lut_use({fr}, u[{t2}], li, 0.0), 0.0, 1.0);\n        \
+                 if (mod(u[{b1}].w, 2.0) > 0.5) pri.a = fr;\n        \
+                 if (u[{b1}].w > 1.5) sec.a = fr;\n    \
+                 }}\n    \
+                 vec4 s8 = clamp(pri, 0.0, 1.0);\n    vec4 s9 = clamp(sec, 0.0, 1.0);\n",
+                b1 = base + 1,
+                c0 = coords[0],
+                c1 = coords[1],
+                c2 = coords[2],
+                first = base + 8,
+                t0 = base + 2,
+                t1 = base + 3,
+                t2 = base + 4,
+                t3 = base + 5,
+                t4 = base + 6,
+                t5 = base + 7,
+                d0 = LUT_D0,
+                d1 = LUT_D1,
+                fr = LUT_FR,
+                rr = LUT_RR,
+                rg = LUT_RG,
+                rb = LUT_RB,
             );
         });
     }
