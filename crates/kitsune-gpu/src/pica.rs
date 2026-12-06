@@ -658,6 +658,10 @@ impl ProgramKey {
 /// A program and its host code, if it has any.
 type Translated = (Arc<ProgramKey>, Option<Arc<Native>>);
 
+/// What the draw before used: the stamp of its program ([`ShaderUnit::stamp`]) and what was
+/// found for it.
+type Last<T> = Option<(u64, T)>;
+
 /// Most vertex programs whose host code is kept; past it all are forgotten and made again as
 /// they come.
 const NATIVE_KEPT: usize = 256;
@@ -667,19 +671,19 @@ const NATIVE_KEPT: usize = 256;
 #[derive(Default)]
 struct NativePrograms {
     /// The program of the last draw: most draws use the one before's.
-    last: Option<Translated>,
+    last: Last<Option<Arc<Native>>>,
     known: HashMap<u64, Vec<Translated>>,
     count: usize,
 }
 
 impl NativePrograms {
     /// Host code for `shader` as it is now, if it can have any.
-    fn code(&mut self, shader: &Shader) -> Option<Arc<Native>> {
+    fn code(&mut self, shader: &Shader, stamp: u64) -> Option<Arc<Native>> {
         if crate::debug_env!("KITSUNE_SHADER_INTERPRET").is_some() {
             return None;
         }
-        if let Some((key, code)) = &self.last
-            && key.is(shader)
+        if let Some((same, code)) = &self.last
+            && *same == stamp
         {
             return code.clone();
         }
@@ -702,8 +706,8 @@ impl NativePrograms {
             self.count += 1;
             entry
         });
-        let code = entry.1.clone();
-        self.last = Some(entry);
+        let code = entry.1;
+        self.last = Some((stamp, code.clone()));
         code
     }
 }
@@ -720,7 +724,7 @@ type Hosted = (
 #[derive(Default)]
 struct HostPrograms {
     /// The program of the last draw: most draws use the one before's.
-    last: Option<Hosted>,
+    last: Last<([u32; 7], Option<Arc<vertex_glsl::VertexProgram>>)>,
     known: HashMap<u64, Vec<Hosted>>,
     /// Programs made so far: the next one's identifier.
     made: u64,
@@ -740,11 +744,12 @@ impl HostPrograms {
     fn program(
         &mut self,
         shader: &Shader,
+        stamp: u64,
         map: &[u32; 7],
     ) -> Option<Arc<vertex_glsl::VertexProgram>> {
-        if let Some((key, same, program)) = &self.last
-            && same == map
-            && key.is(shader)
+        if let Some((same, (mapped, program))) = &self.last
+            && *same == stamp
+            && mapped == map
         {
             return program.clone();
         }
@@ -764,8 +769,8 @@ impl HostPrograms {
             self.known.entry(hash).or_default().push(entry.clone());
             entry
         });
-        let program = entry.2.clone();
-        self.last = Some(entry);
+        let program = entry.2;
+        self.last = Some((stamp, (*map, program.clone())));
         program
     }
 }
@@ -783,7 +788,6 @@ struct Spare {
 }
 
 /// One programmable shader unit's configuration: its program, uniforms and upload cursors.
-#[derive(Default)]
 struct ShaderUnit {
     shader: Shader,
     float_index: usize,
@@ -791,6 +795,34 @@ struct ShaderUnit {
     float_f32: bool,
     code_index: usize,
     desc_index: usize,
+    /// A number no other program has had: a new one each time anything but the float
+    /// constants changes, so that two draws with the same number have the same program
+    /// without comparing it.
+    stamp: u64,
+    /// `shader` as it is now, for the threads that shade: copied once per change and not per
+    /// draw.
+    shared: Option<Arc<Shader>>,
+}
+
+/// A number for [`ShaderUnit::stamp`] that has not been given before.
+fn fresh_stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Default for ShaderUnit {
+    fn default() -> Self {
+        Self {
+            shader: Shader::default(),
+            float_index: 0,
+            float_words: Vec::new(),
+            float_f32: false,
+            code_index: 0,
+            desc_index: 0,
+            stamp: fresh_stamp(),
+            shared: None,
+        }
+    }
 }
 
 impl ShaderUnit {
@@ -798,12 +830,26 @@ impl ShaderUnit {
     /// shader block starts at 0x2B0, the geometry shader block at 0x280).
     fn write(&mut self, offset: usize, v: u32, value: u32) {
         match offset {
-            0x00 => self.shader.bool_uniforms = v as u16,
-            0x01..=0x04 => {
-                self.shader.int_uniforms[offset - 1] =
-                    [v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8];
+            0x00 => {
+                if self.shader.bool_uniforms != v as u16 {
+                    self.shader.bool_uniforms = v as u16;
+                    self.changed();
+                }
             }
-            0x0A => self.shader.entry = (v & 0xFFFF) as usize,
+            0x01..=0x04 => {
+                let bytes = v.to_le_bytes();
+                if self.shader.int_uniforms[offset - 1] != bytes {
+                    self.shader.int_uniforms[offset - 1] = bytes;
+                    self.changed();
+                }
+            }
+            0x0A => {
+                let entry = (v & 0xFFFF) as usize;
+                if self.shader.entry != entry {
+                    self.shader.entry = entry;
+                    self.changed();
+                }
+            }
             0x10 => {
                 self.float_index = (v & 0xFF) as usize;
                 self.float_f32 = v >> 31 != 0;
@@ -812,20 +858,39 @@ impl ShaderUnit {
             0x11..=0x18 => self.uniform_word(value),
             0x1B => self.code_index = (v & 0x1FF) as usize,
             0x1C..=0x23 => {
-                if self.code_index < self.shader.code.len() {
+                if self.code_index < self.shader.code.len()
+                    && self.shader.code[self.code_index] != value
+                {
                     self.shader.code[self.code_index] = value;
+                    self.changed();
                 }
                 self.code_index += 1;
             }
             0x25 => self.desc_index = (v & 0x7F) as usize,
             0x26..=0x2D => {
-                if self.desc_index < self.shader.desc.len() {
+                if self.desc_index < self.shader.desc.len()
+                    && self.shader.desc[self.desc_index] != value
+                {
                     self.shader.desc[self.desc_index] = value;
+                    self.changed();
                 }
                 self.desc_index += 1;
             }
             _ => {}
         }
+    }
+
+    /// The program is no longer the one it was (anything but its float constants).
+    fn changed(&mut self) {
+        self.stamp = fresh_stamp();
+        self.shared = None;
+    }
+
+    /// The program and its constants as they are now, to hand to another thread.
+    fn share(&mut self) -> Arc<Shader> {
+        self.shared
+            .get_or_insert_with(|| Arc::new(self.shader.clone()))
+            .clone()
     }
 
     fn uniform_word(&mut self, value: u32) {
@@ -844,22 +909,40 @@ impl ShaderUnit {
             } else {
                 unpack_f24x4(&w)
             };
-            if self.float_index < crate::shader::FLOAT_UNIFORMS {
+            if self.float_index < crate::shader::FLOAT_UNIFORMS
+                && self.shader.float_uniforms[self.float_index].map(f32::to_bits)
+                    != comps.map(f32::to_bits)
+            {
                 self.shader.float_uniforms[self.float_index] = comps;
+                self.shared = None;
             }
             self.float_index += 1;
         }
     }
 }
 
-kitsune_memory::impl_state!(ShaderUnit {
-    shader,
-    float_index,
-    float_words,
-    float_f32,
-    code_index,
-    desc_index
-});
+impl kitsune_memory::state::State for ShaderUnit {
+    fn save(&self, w: &mut kitsune_memory::state::Writer) {
+        self.shader.save(w);
+        self.float_index.save(w);
+        self.float_words.save(w);
+        self.float_f32.save(w);
+        self.code_index.save(w);
+        self.desc_index.save(w);
+    }
+
+    fn load(r: &mut kitsune_memory::state::Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            shader: r.get()?,
+            float_index: r.get()?,
+            float_words: r.get()?,
+            float_f32: r.get()?,
+            code_index: r.get()?,
+            desc_index: r.get()?,
+            ..Self::default()
+        })
+    }
+}
 kitsune_memory::impl_state!(Stats {
     lists,
     draws,
@@ -1420,8 +1503,9 @@ impl Pica {
             *self.reg_hits.entry(id as u32).or_default() += 1;
         }
         match id {
-            // Colour/depth buffer geometry changes: write back and drop cached targets.
-            0x116 | 0x117 | 0x11C | 0x11D | 0x11E => {
+            // Colour/depth buffer geometry changes: write back and drop cached targets. Games
+            // write the same values again at the head of every list, which changes nothing.
+            0x116 | 0x117 | 0x11C | 0x11D | 0x11E if v != old => {
                 self.flush(mem)?;
                 self.target = None;
                 self.depth = None;
@@ -1935,7 +2019,10 @@ impl Pica {
         // A backend that shades vertices itself takes the large draws (a character's model);
         // the small ones (text, symbols) are placed here, to the pixel.
         let host = if !geometry && self.hw_shades_vertices(order.len()) {
-            match self.hosted.program(&self.vs.shader, &output_map) {
+            match self
+                .hosted
+                .program(&self.vs.shader, self.vs.stamp, &output_map)
+            {
                 Some(program) if self.hosted.hold == 0 => Some(program),
                 Some(_) => {
                     self.hosted.hold -= 1;
@@ -1951,8 +2038,8 @@ impl Pica {
         };
         let mut job = GeometryJob {
             host,
-            native: self.native.code(&self.vs.shader),
-            shader: Arc::new(self.vs.shader.clone()),
+            native: self.native.code(&self.vs.shader, self.vs.stamp),
+            shader: self.vs.share(),
             inputs: Arc::new(inputs),
             shading: Vec::new(),
             shaded: None,
@@ -1960,7 +2047,7 @@ impl Pica {
             mode,
             output_map,
             geometry: geometry.then(|| GeometryStage {
-                shader: Arc::new(self.gs.shader.clone()),
+                shader: self.gs.share(),
                 n_attr: ((self.regs[0x289] & 0xF) + 1) as usize,
                 vs_outputs: ((self.regs[0x24A] & 0xF) + 1) as usize,
                 perm: u64::from(self.regs[0x28B]) | (u64::from(self.regs[0x28C]) << 32),
@@ -3852,6 +3939,38 @@ mod bench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_keeps_its_stamp_until_it_changes() {
+        let mut unit = ShaderUnit::default();
+        let other = ShaderUnit::default();
+        assert_ne!(unit.stamp, other.stamp);
+        // Code written for the first time changes the program; the same words again do not.
+        unit.write(0x1B, 0, 0);
+        unit.write(0x1C, 0x8800_0000, 0x8800_0000);
+        let stamp = unit.stamp;
+        let shared = unit.share();
+        unit.write(0x1B, 0, 0);
+        unit.write(0x1C, 0x8800_0000, 0x8800_0000);
+        unit.write(0x0A, 0, 0);
+        assert_eq!(unit.stamp, stamp);
+        assert!(Arc::ptr_eq(&shared, &unit.share()));
+        // A float constant leaves the program alone but not what the shading threads get.
+        unit.write(0x10, 0x8000_0003, 0x8000_0003);
+        for word in [1.0f32, 2.0, 3.0, 4.0] {
+            unit.write(0x11, word.to_bits(), word.to_bits());
+        }
+        assert_eq!(unit.stamp, stamp);
+        let shared = unit.share();
+        assert_eq!(shared.float_uniforms[3], [4.0, 3.0, 2.0, 1.0]);
+        // The entry point, a boolean or an integer constant make another program.
+        unit.write(0x0A, 4, 4);
+        assert_ne!(unit.stamp, stamp);
+        assert_eq!(unit.share().entry, 4);
+        let stamp = unit.stamp;
+        unit.write(0x00, 1, 1);
+        assert_ne!(unit.stamp, stamp);
+    }
 
     #[test]
     fn the_fog_table_is_decoded_and_interpolated() {

@@ -20,6 +20,50 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (calor: menos trabajo por dibujo)
+
+Tras pasar los sombreadores de vértices a la tarjeta, lo que quedaba era trabajo fijo por
+dibujo. Cuatro cambios en `kitsune-gpu`, ninguno cambia la imagen:
+
+- **El programa de fragmentos se guarda entre dibujos** (`pica/hw.rs`, `lighting.rs`). Antes
+  se escribía su texto GLSL en cada dibujo (más de la mitad del tiempo de los hilos de
+  geometría). Ahora una primera pasada calcula solo una clave de lo que decide el texto y el
+  texto se escribe una vez por clave. `KITSUNE_CHECK_FRAGMENTS=1` lo vuelve a escribir
+  siempre y compara.
+- **Los dibujos pequeños se preparan en el hilo que los emite** (64 vértices o menos, y los
+  que sombrea la tarjeta; `KITSUNE_HERE_VERTICES` fija el número). Despertar un hilo, que
+  además cae en un núcleo lento, costaba más que el trabajo. Los hilos de geometría quedan
+  para los dibujos grandes que aún se sombrean en el procesador.
+- **Reescribir los registros del búfer de color o de profundidad con el mismo valor ya no
+  suelta los búferes.** El juego lo hace al principio de cada lista, y volver a tomarlos
+  obliga a calcular la huella de medio megabyte de memoria cada vez.
+- **El programa de vértices lleva un sello** que cambia cuando cambia algo que no sean sus
+  constantes en coma flotante: dos dibujos con el mismo sello usan el mismo programa sin
+  compararlo, y la copia para los hilos se hace una vez por cambio y no por dibujo.
+
+AYN Thor, 5 s, `simpleperf stat`, una medición de cada (antes = commit anterior, la tabla de
+la actualización de abajo):
+
+| Escena | Antes | Ahora |
+|---|---|---|
+| Combate, toda la app | 11,0 mil M de ciclos (107 % de un núcleo) | 7,9 (67 %) |
+| Combate, hilos de geometría | 3,9 | 0,27 |
+| Combate, hilo de emulación | 6,4 | 6,1 |
+| Mundo (L7), toda la app | 95 % de un núcleo | 60 % |
+| Elección de inicial | 119 % | 77 % |
+
+Velocidad 1,0 en las tres. Con el avance rápido (tope 2,0x): combate 2,0, mundo 2,0,
+elección de inicial 1,8 a 2,05 (antes de estos cambios rondaba 1,8). Es decir, a velocidad
+normal sobra margen: los 60 cuadros por segundo del juego se sostienen en estas escenas.
+
+Comprobado en el Mac: 14 estados a 600 cuadros, con y sin `KITSUNE_HOST_VERTICES=0`, contra
+el commit anterior: las 56 imágenes idénticas. Los hashes de estado sí cambian (el tercer
+cambio mueve dos bytes de los 57 MB del estado de L7, entre los datos de las superficies; el
+resto es igual). Nuevos, con `KITSUNE_HOST_VERTICES=0` y 600 cuadros: L7 `35688ee27a008880`,
+combate `3e5408f445406cef`. 293 pruebas (una nueva, la del sello).
+
+Sigue **Pendiente**: temperatura en sesiones largas, otros juegos, otros dispositivos.
+
 ## Actualización 2026-12-05 (calor: los sombreadores de vértices pasan a la tarjeta gráfica)
 
 Los dibujos grandes (192 vértices o más: modelos y escenario) ya no se sombrean en el

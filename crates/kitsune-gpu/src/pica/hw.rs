@@ -16,7 +16,7 @@ pub use super::vertex_glsl::VertexProgram;
 use super::{
     DepthTarget, DrawState, GeometryJob, NATTR, Pica, SUBPIXEL, Target, Vertex, clip, phys_to_virt,
 };
-use crate::lighting::Luts;
+use crate::lighting::{Glsl, Luts};
 use crate::screen::{Image, SCREEN_HEIGHT};
 use crate::texture::{Sampler, Texture};
 use crate::transfer::DisplayTransfer;
@@ -410,7 +410,7 @@ struct Shaded {
     host: Option<HostShaded>,
     vertices: Vec<f32>,
     triangles: u64,
-    fragment: String,
+    program: Arc<Program>,
     uniforms: Vec<[f32; 4]>,
     /// The texture units drawn texel for pixel (see [`texel_for_pixel`]).
     exact: [bool; 3],
@@ -427,6 +427,32 @@ struct HostShaded {
 /// Draws of fewer vertices than this are shaded here even when the backend could: they are
 /// the ones placed to the pixel (text, symbols), and cost little.
 const HOST_LEAST: usize = 192;
+
+/// Fragment programs by the key of their source ([`fragment_code`]).
+type Programs = Arc<Mutex<HashMap<(u64, u64), Arc<Program>>>>;
+
+/// The fragment program of a draw and the values of its `u` array; the program is written
+/// only if `programs` does not have it yet.
+fn fragment(programs: &Programs, st: &DrawState) -> Option<(Arc<Program>, Vec<[f32; 4]>)> {
+    let (key, uniforms, _) = fragment_code(st, false);
+    let known = programs.lock().ok()?.get(&key).cloned();
+    if let Some(program) = known {
+        if crate::debug_env!("KITSUNE_CHECK_FRAGMENTS").is_some()
+            && fragment_code(st, true).2.as_ref() != Some(&program.fragment)
+        {
+            eprintln!("kitsune-gpu: two fragment programs under one key");
+        }
+        return Some((program, uniforms));
+    }
+    // Written outside the lock; if another thread got there first, its copy is the one kept.
+    let fragment = fragment_code(st, true).2?;
+    let mut programs = programs.lock().ok()?;
+    let id = programs.len() as u64;
+    let program = programs
+        .entry(key)
+        .or_insert_with(|| Arc::new(Program { id, fragment }));
+    Some((program.clone(), uniforms))
+}
 
 /// What waits its turn to reach the backend, in the order it was issued.
 enum Pending {
@@ -506,6 +532,20 @@ impl Tasks {
 /// The waiting tasks and what wakes the workers when one arrives. `None` once the owner is gone
 /// and the workers should end.
 type TaskQueue = (Mutex<Option<Tasks>>, Condvar);
+
+/// The most vertices of a draw prepared on the thread that issues it and not on a worker
+/// (`KITSUNE_HERE_VERTICES` sets it).
+fn here_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        crate::debug_env!("KITSUNE_HERE_VERTICES")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(HERE_MOST)
+    })
+}
+
+/// See [`here_most`].
+const HERE_MOST: usize = 64;
 
 /// Runs a waiting task of the queue on the calling thread: the oldest part to shade, or with
 /// `any` the oldest draw to assemble when there is no part. Returns whether there was one.
@@ -614,7 +654,9 @@ pub(super) struct Tracking {
     pub(super) late_depth: HashMap<u32, DepthTarget>,
     /// Display transfers memory has not received, by the physical address they write to.
     late_screens: HashMap<u32, LateScreen>,
-    programs: HashMap<String, Arc<Program>>,
+    /// The fragment programs written so far, by the key of their source: shared with the
+    /// threads that prepare draws.
+    programs: Programs,
     screens: HashMap<u32, ScaledScreen>,
     workers: Option<Workers>,
     /// The fewest vertices of a draw the backend shades itself, once asked (never, if it
@@ -1148,6 +1190,10 @@ impl Pica {
         // thread can take one; the task that assembles the draw comes after them in the queue
         // and so only ever waits for parts that are already being worked on.
         let mut job = job;
+        // A draw with little to do (one the backend shades, or a few vertices) is prepared
+        // here: waking a thread for it costs more than the work, and the thread woken sits on
+        // a slow core.
+        let here = job.host.is_some() || job.inputs.len() <= here_most();
         if job.host.is_none() && job.inputs.len() >= 2 * SHADE_PART {
             for start in (0..job.inputs.len()).step_by(SHADE_PART) {
                 let range = start..(start + SHADE_PART).min(job.inputs.len());
@@ -1169,6 +1215,7 @@ impl Pica {
         }
         let (sender, result) = mpsc::channel();
         let queue = workers.queue.clone();
+        let programs = self.hw.programs.clone();
         let task: Task = Box::new(move || {
             // Whoever assembles the draw shades parts (its own or another draw's) for as long
             // as there are any, and sleeps only for parts other threads are in the middle of.
@@ -1185,16 +1232,19 @@ impl Pica {
                     }
                 }
             });
-            let (fragment, uniforms) = fragment_program(&job.state);
-            if let Some(program) = job.host.take() {
-                let host = host_vertices(&job, program);
+            // (Without a program the draw is dropped: the receiver sees the sender gone.)
+            let Some((program, uniforms)) = fragment(&programs, &job.state) else {
+                return;
+            };
+            if let Some(vertex) = job.host.take() {
+                let host = host_vertices(&job, vertex);
                 let _ = sender.send(Shaded {
                     exact: [false; 3],
                     state: job.state,
                     triangles: (host.indices.len() / 3) as u64,
                     host: Some(host),
                     vertices: Vec::new(),
-                    fragment,
+                    program,
                     uniforms,
                 });
                 return;
@@ -1209,11 +1259,15 @@ impl Pica {
                 state: job.state,
                 vertices,
                 triangles,
-                fragment,
+                program,
                 uniforms,
             });
         });
-        workers.send(false, task);
+        if here {
+            task();
+        } else {
+            workers.send(false, task);
+        }
         self.hw.pending.push_back(Pending::Draw { result, sources });
         // Hand over what is ready, and do not let the queue grow without bound.
         let wait = self.hw.pending.len() > 512;
@@ -1302,19 +1356,7 @@ impl Pica {
         if shaded.vertices.is_empty() && shaded.host.is_none() {
             return;
         }
-        let program = match self.hw.programs.get(&shaded.fragment) {
-            Some(program) => program.clone(),
-            None => {
-                let program = Arc::new(Program {
-                    id: self.hw.programs.len() as u64,
-                    fragment: shaded.fragment.clone(),
-                });
-                self.hw
-                    .programs
-                    .insert(shaded.fragment.clone(), program.clone());
-                program
-            }
-        };
+        let program = &shaded.program;
         let dm = st.depth_ctl;
         let mask = (dm >> 8) & 0xF;
         let color_mask = [0, 1, 2, 3].map(|c| st.color_write && mask & (1 << c) != 0);
@@ -1357,7 +1399,7 @@ impl Pica {
                 },
                 same_side: st.lighting.is_some(),
             }),
-            program: &program,
+            program,
             uniforms: &shaded.uniforms,
             fog_table: st.fog_lut.as_deref(),
             lighting_tables: st
@@ -2007,195 +2049,258 @@ fn combine(func: u8, zero_five: &str) -> String {
 /// Writes the fragment program of a draw: its GLSL source and the values of its `u` array.
 /// Everything that is structure (which stages, sources, functions, tests) is in the source;
 /// colours and other numbers are uniforms, so draws that differ only in those share a program.
+#[cfg(test)]
 fn fragment_program(st: &DrawState) -> (String, Vec<[f32; 4]>) {
-    let mut u: Vec<[f32; 4]> = Vec::new();
-    let mut body = String::new();
-    let mut uses_lut = false;
+    let (_, u, source) = fragment_code(st, true);
+    (source.unwrap_or_default(), u)
+}
+
+/// The fragment program of a draw (see [`fragment_program`]): the key of its source, the
+/// values of its `u` array and, if `written`, the source. Two draws with the same key have
+/// the same source, so one already written need not be written again.
+fn fragment_code(st: &DrawState, written: bool) -> ((u64, u64), Vec<[f32; 4]>, Option<String>) {
+    let mut u: Vec<[f32; 4]> = Vec::with_capacity(16);
+    let mut w = Glsl::new(written);
     // Slots, as the software combiner numbers them: 0 vertex colour, 1-3 textures, 4 zero,
     // 5 the combiner buffer, 6 the stage's constant, 7 the previous stage, 8-9 lighting.
-    body.push_str("    vec4 s0 = v_color;\n    vec4 s4 = vec4(0.0);\n");
+    w.write(|s| s.push_str("    vec4 s0 = v_color;\n    vec4 s4 = vec4(0.0);\n"));
+    w.note(u32::from(st.tex0_projected) | u32::from(st.tex2_uses_tc1) << 1);
     for unit in 0..3 {
-        let coords = match unit {
-            0 if st.tex0_projected => {
-                "(v_tc0.z != 0.0 ? v_tc0.xy / v_tc0.z : v_tc0.xy)".to_string()
-            }
-            0 => "v_tc0.xy".to_string(),
-            1 => "v_tc12.xy".to_string(),
-            _ if st.tex2_uses_tc1 => "v_tc12.xy".to_string(),
-            _ => "v_tc12.zw".to_string(),
+        let Some((_, sampler)) = st.units[unit].as_ref().filter(|_| st.uses_tex[unit]) else {
+            w.note(0);
+            w.write(|s| {
+                let _ = writeln!(s, "    vec4 s{} = vec4(0.0);", unit + 1);
+            });
+            continue;
         };
-        if let Some((_, sampler)) = st.units[unit].as_ref().filter(|_| st.uses_tex[unit]) {
+        // Outside a unit clamped to its border, the border colour (OpenGL ES has no such
+        // wrap mode, so the program does it everywhere).
+        let border = [sampler.wrap_s, sampler.wrap_t]
+            .map(|wrap| wrap == crate::texture::Wrap::ClampToBorder);
+        w.note(1 | u32::from(border[0]) << 1 | u32::from(border[1]) << 2);
+        if border != [false; 2] {
+            u.push(sampler.border.map(|c| f32::from(c) / 255.0));
+        }
+        let at = u.len().wrapping_sub(1);
+        w.write(|s| {
+            let coords = match unit {
+                0 if st.tex0_projected => "(v_tc0.z != 0.0 ? v_tc0.xy / v_tc0.z : v_tc0.xy)",
+                0 => "v_tc0.xy",
+                1 => "v_tc12.xy",
+                _ if st.tex2_uses_tc1 => "v_tc12.xy",
+                _ => "v_tc12.zw",
+            };
             let _ = writeln!(
-                body,
+                s,
                 "    vec2 c{unit} = {coords};\n    vec4 s{n} = texture(tex{unit}, vec2(c{unit}.x, 1.0 - c{unit}.y));",
                 n = unit + 1
             );
-            // Outside a unit clamped to its border, the border colour (OpenGL ES has no such
-            // wrap mode, so the program does it everywhere).
-            let outside: Vec<String> = [(sampler.wrap_s, "x"), (sampler.wrap_t, "y")]
+            let outside: Vec<String> = border
                 .iter()
-                .filter(|(wrap, _)| *wrap == crate::texture::Wrap::ClampToBorder)
+                .zip(["x", "y"])
+                .filter(|(clamped, _)| **clamped)
                 .map(|(_, axis)| format!("c{unit}.{axis} < 0.0 || c{unit}.{axis} > 1.0"))
                 .collect();
             if !outside.is_empty() {
-                u.push(sampler.border.map(|c| f32::from(c) / 255.0));
                 let _ = writeln!(
-                    body,
-                    "    if ({}) s{} = u[{}];",
+                    s,
+                    "    if ({}) s{} = u[{at}];",
                     outside.join(" || "),
                     unit + 1,
-                    u.len() - 1
                 );
             }
-        } else {
-            let _ = writeln!(body, "    vec4 s{} = vec4(0.0);", unit + 1);
-        }
+        });
     }
-    match st.lighting.as_ref().filter(|_| st.uses_light) {
+    let lighting = st.lighting.as_ref().filter(|_| st.uses_light);
+    match lighting {
         Some(lighting) => {
-            uses_lut = true;
-            let texel = lighting.bump_unit().map(|unit| format!("s{}", unit + 1));
-            body.push_str(&lighting.glsl(&mut u, texel.as_deref()));
+            let texel = lighting.bump_unit().map(|unit| unit + 1);
+            w.note(1 + texel.unwrap_or(0) as u32);
+            lighting.glsl(&mut u, texel, &mut w);
         }
-        None => body.push_str("    vec4 s8 = vec4(0.0);\n    vec4 s9 = vec4(0.0);\n"),
+        None => {
+            w.note(0);
+            w.write(|s| s.push_str("    vec4 s8 = vec4(0.0);\n    vec4 s9 = vec4(0.0);\n"));
+        }
     }
     u.push(st.buffer_color);
-    let _ = writeln!(
-        body,
-        "    vec4 s5 = u[{}];\n    vec4 s7 = vec4(0.0);",
-        u.len() - 1
-    );
+    let at = u.len() - 1;
+    w.write(|s| {
+        let _ = writeln!(s, "    vec4 s5 = u[{at}];\n    vec4 s7 = vec4(0.0);");
+    });
+    w.note(st.program.len() as u32);
     for cfg in &st.program {
         u.push(cfg.constant);
-        let constant = format!("u[{}]", u.len() - 1);
-        let slot = |s: u8| {
-            if s == 6 {
-                constant.clone()
-            } else {
-                format!("s{s}")
-            }
-        };
-        body.push_str("    {\n");
-        for (i, name) in ["a", "b", "c"].iter().enumerate() {
-            let invert = |expr: String, inverted: bool| {
-                if inverted {
-                    format!("(1.0 - {expr})")
+        let at = u.len() - 1;
+        for i in 0..3 {
+            let sel = cfg.rgb_sel[i];
+            w.note(
+                u32::from(cfg.rgb_slot[i])
+                    | u32::from(sel[0]) << 8
+                    | u32::from(sel[1]) << 12
+                    | u32::from(sel[2]) << 16
+                    | u32::from(cfg.sign[i][0] < 0.0) << 20
+                    | u32::from(cfg.sign[i][3] < 0.0) << 21,
+            );
+            w.note(u32::from(cfg.a_slot[i]) | u32::from(cfg.a_sel[i]) << 8);
+        }
+        w.note(
+            u32::from(cfg.f_rgb)
+                | u32::from(cfg.f_alpha) << 8
+                | u32::from(cfg.clamp) << 16
+                | u32::from(cfg.buffer_rgb) << 17
+                | u32::from(cfg.buffer_alpha) << 18,
+        );
+        w.note(cfg.scale[0].to_bits());
+        w.note(cfg.scale[3].to_bits());
+        w.write(|body| {
+            let constant = format!("u[{at}]");
+            let slot = |s: u8| {
+                if s == 6 {
+                    constant.clone()
                 } else {
-                    expr
+                    format!("s{s}")
                 }
             };
-            let rgb = invert(
-                format!("{}.{}", slot(cfg.rgb_slot[i]), swizzle(cfg.rgb_sel[i])),
-                cfg.sign[i][0] < 0.0,
-            );
-            let alpha = invert(
-                format!(
-                    "{}.{}",
-                    slot(cfg.a_slot[i]),
-                    ['r', 'g', 'b', 'a'][cfg.a_sel[i] as usize]
-                ),
-                cfg.sign[i][3] < 0.0,
-            );
-            let _ = writeln!(body, "        vec4 {name} = vec4({rgb}, {alpha});");
-        }
-        if (6..=7).contains(&cfg.f_rgb) {
-            body.push_str(
-                "        float d = clamp(4.0 * dot(a.rgb - 0.5, b.rgb - 0.5), 0.0, 1.0);\n",
-            );
-            if cfg.f_rgb == 7 {
-                body.push_str("        vec4 o = vec4(d);\n");
+            body.push_str("    {\n");
+            for (i, name) in ["a", "b", "c"].iter().enumerate() {
+                let invert = |expr: String, inverted: bool| {
+                    if inverted {
+                        format!("(1.0 - {expr})")
+                    } else {
+                        expr
+                    }
+                };
+                let rgb = invert(
+                    format!("{}.{}", slot(cfg.rgb_slot[i]), swizzle(cfg.rgb_sel[i])),
+                    cfg.sign[i][0] < 0.0,
+                );
+                let alpha = invert(
+                    format!(
+                        "{}.{}",
+                        slot(cfg.a_slot[i]),
+                        ['r', 'g', 'b', 'a'][cfg.a_sel[i] as usize]
+                    ),
+                    cfg.sign[i][3] < 0.0,
+                );
+                let _ = writeln!(body, "        vec4 {name} = vec4({rgb}, {alpha});");
+            }
+            if (6..=7).contains(&cfg.f_rgb) {
+                body.push_str(
+                    "        float d = clamp(4.0 * dot(a.rgb - 0.5, b.rgb - 0.5), 0.0, 1.0);\n",
+                );
+                if cfg.f_rgb == 7 {
+                    body.push_str("        vec4 o = vec4(d);\n");
+                } else {
+                    let _ = writeln!(
+                        body,
+                        "        vec4 o = vec4(vec3(d), ({}).a);",
+                        combine(cfg.f_alpha, "0.5")
+                    );
+                }
             } else {
                 let _ = writeln!(
                     body,
-                    "        vec4 o = vec4(vec3(d), ({}).a);",
+                    "        vec4 o = vec4(({}).rgb, ({}).a);",
+                    combine(cfg.f_rgb, "0.5"),
                     combine(cfg.f_alpha, "0.5")
                 );
             }
-        } else {
-            let _ = writeln!(
-                body,
-                "        vec4 o = vec4(({}).rgb, ({}).a);",
-                combine(cfg.f_rgb, "0.5"),
-                combine(cfg.f_alpha, "0.5")
-            );
-        }
-        if cfg.clamp {
-            let _ = writeln!(
-                body,
-                "        o = clamp(clamp(o, 0.0, 1.0) * vec4(vec3({:?}), {:?}), 0.0, 1.0);",
-                cfg.scale[0], cfg.scale[3]
-            );
-        }
-        body.push_str("        s7 = o;\n");
-        if cfg.buffer_rgb {
-            body.push_str("        s5.rgb = o.rgb;\n");
-        }
-        if cfg.buffer_alpha {
-            body.push_str("        s5.a = o.a;\n");
-        }
-        body.push_str("    }\n");
+            if cfg.clamp {
+                let _ = writeln!(
+                    body,
+                    "        o = clamp(clamp(o, 0.0, 1.0) * vec4(vec3({:?}), {:?}), 0.0, 1.0);",
+                    cfg.scale[0], cfg.scale[3]
+                );
+            }
+            body.push_str("        s7 = o;\n");
+            if cfg.buffer_rgb {
+                body.push_str("        s5.rgb = o.rgb;\n");
+            }
+            if cfg.buffer_alpha {
+                body.push_str("        s5.a = o.a;\n");
+            }
+            body.push_str("    }\n");
+        });
     }
-    body.push_str("    vec4 color = s7;\n");
+    w.write(|s| s.push_str("    vec4 color = s7;\n"));
     let fog = st.fog_mode == 1 || st.fog_lut.is_some();
+    w.note(
+        u32::from(st.fog_mode == 1)
+            | u32::from(st.fog_lut.is_some()) << 1
+            | u32::from(st.fog_zflip) << 2,
+    );
     if fog {
         u.push([st.fog_color[0], st.fog_color[1], st.fog_color[2], 0.0]);
         u.push([st.fog_slope, st.fog_offset, 0.0, 0.0]);
         let (color, linear) = (u.len() - 2, u.len() - 1);
-        let _ = writeln!(
-            body,
-            "    float fd = frag_depth;{}",
-            if st.fog_zflip { " fd = 1.0 - fd;" } else { "" }
-        );
-        // Linear fog first and the table after it, as the software pipeline applies them.
-        if st.fog_mode == 1 {
+        w.write(|body| {
             let _ = writeln!(
                 body,
-                "    float fl = clamp(u[{linear}].x * fd + u[{linear}].y, 0.0, 1.0);\n    color.rgb = fl * color.rgb + (1.0 - fl) * u[{color}].rgb;"
+                "    float fd = frag_depth;{}",
+                if st.fog_zflip { " fd = 1.0 - fd;" } else { "" }
             );
-        }
-        if st.fog_lut.is_some() {
-            let _ = writeln!(
-                body,
-                "    float fp = fd * 128.0;\n    int fi = min(int(fp), 127);\n    vec2 fe = fog_lut[fi];\n    float ft = clamp(fe.x + fe.y * (fp - float(fi)), 0.0, 1.0);\n    color.rgb = ft * color.rgb + (1.0 - ft) * u[{color}].rgb;"
-            );
-        }
+            // Linear fog first and the table after it, as the software pipeline applies them.
+            if st.fog_mode == 1 {
+                let _ = writeln!(
+                    body,
+                    "    float fl = clamp(u[{linear}].x * fd + u[{linear}].y, 0.0, 1.0);\n    color.rgb = fl * color.rgb + (1.0 - fl) * u[{color}].rgb;"
+                );
+            }
+            if st.fog_lut.is_some() {
+                let _ = writeln!(
+                    body,
+                    "    float fp = fd * 128.0;\n    int fi = min(int(fp), 127);\n    vec2 fe = fog_lut[fi];\n    float ft = clamp(fe.x + fe.y * (fp - float(fi)), 0.0, 1.0);\n    color.rgb = ft * color.rgb + (1.0 - ft) * u[{color}].rgb;"
+                );
+            }
+        });
     }
     let at = st.alpha_test;
+    w.note((at & 1) | ((at >> 4) & 7) << 1);
     if at & 1 != 0 {
         u.push([((at >> 8) & 0xFF) as f32, 0.0, 0.0, 0.0]);
-        let reference = format!("u[{}].x", u.len() - 1);
-        let a8 = "floor(clamp(color.a, 0.0, 1.0) * 255.0 + 0.5)";
-        match (at >> 4) & 7 {
-            0 => body.push_str("    discard;\n"),
-            1 => {}
-            func => {
-                let op = ["", "", "==", "!=", "<", "<=", ">", ">="][func as usize];
-                let _ = writeln!(body, "    if (!({a8} {op} {reference})) discard;");
+        let place = u.len() - 1;
+        w.write(|body| {
+            let reference = format!("u[{place}].x");
+            let a8 = "floor(clamp(color.a, 0.0, 1.0) * 255.0 + 0.5)";
+            match (at >> 4) & 7 {
+                0 => body.push_str("    discard;\n"),
+                1 => {}
+                func => {
+                    let op = ["", "", "==", "!=", "<", "<=", ">", ">="][func as usize];
+                    let _ = writeln!(body, "    if (!({a8} {op} {reference})) discard;");
+                }
             }
+        });
+    }
+    w.write(|s| s.push_str("    frag = clamp(color, 0.0, 1.0);\n"));
+    let key = w.key();
+    let source = w.into_text().map(|body| {
+        let mut source = String::with_capacity(body.len() + 1024);
+        let _ = writeln!(source, "uniform vec4 u[{}];", u.len().max(1));
+        source.push_str(
+            "uniform sampler2D tex0;\nuniform sampler2D tex1;\nuniform sampler2D tex2;\n",
+        );
+        if lighting.is_some() {
+            source.push_str(crate::lighting::GLSL_TABLE_READ);
         }
-    }
-    body.push_str("    frag = clamp(color, 0.0, 1.0);\n");
-    let mut source = String::with_capacity(body.len() + 1024);
-    let _ = writeln!(source, "uniform vec4 u[{}];", u.len().max(1));
-    source.push_str("uniform sampler2D tex0;\nuniform sampler2D tex1;\nuniform sampler2D tex2;\n");
-    if uses_lut {
-        source.push_str(crate::lighting::GLSL_TABLE_READ);
-    }
-    if st.fog_lut.is_some() {
-        source.push_str("uniform vec2 fog_lut[128];\n");
-    }
-    source.push_str(
-        "in vec4 v_color;\nin vec3 v_tc0;\nin vec4 v_tc12;\nin vec4 v_quat;\nin vec3 v_view;\n\
-         #ifdef KITSUNE_FRAGMENT_DEPTH\nin float v_depth;\n#endif\n\
-         out vec4 frag;\nvoid main() {\n\
-         #ifdef KITSUNE_FRAGMENT_DEPTH\n    \
-         float frag_depth = clamp(v_depth * gl_FragCoord.w, 0.0, 1.0);\n    \
-         gl_FragDepth = frag_depth;\n\
-         #else\n    float frag_depth = clamp(gl_FragCoord.z, 0.0, 1.0);\n#endif\n",
-    );
-    source.push_str(&body);
-    source.push_str("}\n");
-    (source, u)
+        if st.fog_lut.is_some() {
+            source.push_str("uniform vec2 fog_lut[128];\n");
+        }
+        source.push_str(
+            "in vec4 v_color;\nin vec3 v_tc0;\nin vec4 v_tc12;\nin vec4 v_quat;\nin vec3 v_view;\n\
+             #ifdef KITSUNE_FRAGMENT_DEPTH\nin float v_depth;\n#endif\n\
+             out vec4 frag;\nvoid main() {\n\
+             #ifdef KITSUNE_FRAGMENT_DEPTH\n    \
+             float frag_depth = clamp(v_depth * gl_FragCoord.w, 0.0, 1.0);\n    \
+             gl_FragDepth = frag_depth;\n\
+             #else\n    float frag_depth = clamp(gl_FragCoord.z, 0.0, 1.0);\n#endif\n",
+        );
+        source.push_str(&body);
+        source.push_str("}\n");
+        source
+    });
+    (key, u, source)
 }
 
 #[cfg(test)]
