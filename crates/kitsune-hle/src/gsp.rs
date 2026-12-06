@@ -146,8 +146,14 @@ enum Eye {
 
 /// Frames in a row with the right eye after the left before the right eye is left out.
 const EYE_STREAK: u32 = 24;
-/// Times the right eye was left out wrongly after which it is not tried again.
+/// Times the right eye was left out wrongly, each soon after the one before, after which it
+/// is not tried again.
 const EYE_FAULTS: u32 = 3;
+/// Pictures rightly left out in a row (ten seconds of them) after which earlier faults are
+/// forgotten: a game that changes what it draws now and then, at a menu or between scenes,
+/// costs one picture each time and keeps the saving; one that goes wrong again and again
+/// within moments does not suit this and is left alone.
+const EYE_FORGIVEN: u32 = 600;
 
 /// Leaving out the picture for the right eye.
 ///
@@ -175,6 +181,8 @@ struct Eyes {
     /// The render buffer whose draws are being left out.
     leaving: Option<u32>,
     faults: u32,
+    /// Pictures rightly left out since the last fault.
+    kept: u32,
 }
 
 impl Eyes {
@@ -214,9 +222,15 @@ impl Eyes {
                 0
             };
         }
-        if !skip && left_out > 0 {
-            self.faults += 1;
-            self.streak = 0;
+        if skip {
+            self.kept += 1;
+        } else if left_out > 0 {
+            self.faults = if self.kept >= EYE_FORGIVEN {
+                1
+            } else {
+                self.faults + 1
+            };
+            (self.streak, self.kept) = (0, 0);
         }
         if kitsune_gpu::debug_env!("KITSUNE_EYES").is_some() {
             eprintln!(
@@ -883,6 +897,32 @@ mod tests {
         assert_eq!(eyes.transfer(render, left, len, 200), (false, None));
         assert_eq!(eyes.faults, 1);
         assert_eq!(eyes.transfer(render, right, len, 0), (false, None));
+        // Faults that come after a long good run are forgotten; three close together end it.
+        let mut eyes = super::Eyes::default();
+        eyes.shown(left, right);
+        let fault_after = |eyes: &mut super::Eyes, good: u32| {
+            for _ in 0..super::EYE_STREAK {
+                eyes.transfer(render, left, len, 0);
+                eyes.transfer(render, right, len, 0);
+            }
+            for _ in 0..good {
+                assert_eq!(eyes.transfer(render, left, len, 0), (false, Some(render)));
+                assert_eq!(eyes.transfer(render, right, len, 200), (true, None));
+            }
+            assert_eq!(eyes.transfer(render, left, len, 0), (false, Some(render)));
+            eyes.transfer(render, left, len, 200);
+            eyes.transfer(render, right, len, 0);
+            eyes.faults
+        };
+        for _ in 0..5 {
+            assert_eq!(fault_after(&mut eyes, super::EYE_FORGIVEN), 1);
+        }
+        assert_eq!(fault_after(&mut eyes, 10), 2);
+        assert_eq!(fault_after(&mut eyes, 10), 3);
+        for _ in 0..2 * super::EYE_STREAK {
+            assert_eq!(eyes.transfer(render, left, len, 0), (false, None));
+            assert_eq!(eyes.transfer(render, right, len, 0), (false, None));
+        }
         // A game with one picture a frame is never touched.
         let mut mono = super::Eyes::default();
         mono.shown(left, left);

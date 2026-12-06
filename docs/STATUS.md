@@ -38,11 +38,18 @@ Android: los avisos de rendimiento (`PerformanceHintManager`, Android 12 en adel
   | antes | 585 (la mayoría de 17 a 19 ms) | 0,92 a 1,02 |
   | con el aviso | 14 | 1,000 |
 
-- Pendiente: Omega Ruby y Shovel Knight con el aviso (no medidos); consumo de batería y
+  Una segunda pasada con el aviso, de 120 s, dio 39 (22 de ellos de 17 o 18 ms) y velocidad de
+  0,997 a 1,002 en la carrera: varía entre pasadas, pero queda lejos de los 585.
+- Omega Ruby con el aviso, 70 s desde el arranque hasta el título: velocidad 1,000 y ningún
+  fotograma tardío (no medido dentro del juego).
+- La omisión del ojo derecho ya no se apaga para siempre por tres fallos sueltos: tras 600
+  imágenes bien omitidas seguidas (diez segundos) los fallos anteriores se olvidan; solo tres
+  fallos cercanos la apagan (`EYE_FORGIVEN`, con prueba). No cambia lo medido arriba.
+
+- Pendiente: Omega Ruby dentro del juego y Shovel Knight con el aviso (no medidos); consumo de batería y
   temperatura en sesiones largas (no medidos); una carrera jugada por el usuario.
 - Ideas de la misma lectura aún sin escribir: saltar el dibujo de fotogramas cuando se va tarde,
-  dibujar la pantalla de abajo menos veces cuando no cambia, que la omisión del ojo derecho se
-  recupere tras un fallo en vez de apagarse, unir dibujos seguidos de igual estado, y sombrear
+  dibujar la pantalla de abajo menos veces cuando no cambia, unir dibujos seguidos de igual estado, y sombrear
   vértices en la tarjeta gráfica también en dibujos pequeños.
 
 ## Actualización 2026-12-06 (tercer juego: Super Mario 3D Land USA entra al Mundo 1-1 en el Mac)
