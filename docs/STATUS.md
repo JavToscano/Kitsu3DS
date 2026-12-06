@@ -150,7 +150,26 @@ sombreador los pares posibles son demasiados (2.437 × 2.176). Dos salidas: leer
 modelos qué sombreador nombra cada material, o enlazar vértices y fragmentos por separado
 (programas separables de OpenGL ES 3.1) y juntarlos al dibujar, con lo que bastaría
 compilar unos y otros una vez (unos 4.600). La segunda no depende del formato del juego,
-pero hay que medir en el Thor qué cuesta juntar un par por primera vez. **Pendiente.**
+pero había que medir en el Thor qué cuesta juntar un par por primera vez.
+
+**Medido en el AYN Thor** (`separable`, ejemplo de `kitsune-gl`, lanzado desde `adb shell`
+con los 80 programas de dos sombreadores de la muestra; dos pasadas con el mismo
+resultado, salvo décimas):
+
+| | cada uno | peor |
+|---|---|---|
+| Programa entero (como hoy) | 34,5 ms | 271 ms |
+| Sombreador de vértices enlazado solo (13) | 82,5 ms | 185 ms |
+| Sombreador de fragmentos enlazado solo (62) | 4,1 ms | 14 ms |
+| Primer dibujo con un par ya visto, juntado | 0,4 ms | 6 ms |
+| Primer dibujo con un par nunca visto (154) | 0,4 ms | 0,8 ms |
+
+Juntar un par no cuesta nada medible: no hay enlace escondido. Lo caro es el sombreador
+de vértices (texto largo); el de fragmentos, que es el que más varía, cuesta 4 ms. Con esto
+el camino es enlazar por separado: en el port cabrían los ~2.200 de fragmentos (unos 10 s)
+y los de vértices (minutos, o menos si sus constantes booleanas pasan a ser valores), y al
+jugar un material nuevo costaría 4 ms en vez de 35-270. El renderizador aún enlaza pares:
+cambiarlo está **Pendiente**, y con ello comprobar la imagen y volver a medir en la app.
 
 Queda además compilar al generar el port y leer lo que no viene en listas (interfaz,
 `CGFX`, efectos). Nada de esto está aún en la app: el port sigue guardando solo lo que el

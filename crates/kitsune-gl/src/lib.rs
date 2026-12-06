@@ -18,6 +18,8 @@ mod compiler;
 mod egl;
 #[cfg(target_os = "android")]
 mod presenter;
+#[cfg(any(target_os = "macos", target_os = "android"))]
+mod trial;
 
 use glow::HasContext;
 use kitsune_gpu::lighting::Luts;
