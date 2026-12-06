@@ -84,6 +84,7 @@ class MainActivity : ComponentActivity() {
                 session != null -> PlayScreen(state, session)
                 else -> Home(state, actions)
             }
+            Inserting(state)
             if (!state.secondDisplay || state.swapDisplays) Overlays(state)
         }
     }

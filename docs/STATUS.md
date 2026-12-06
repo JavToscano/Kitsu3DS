@@ -20,6 +20,14 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (app: el cartucho entra en la ranura al abrir un juego)
+
+Al abrir un juego desde la biblioteca la app muestra su cartucho, con la carátula como
+etiqueta, que baja y entra en una ranura (`Insert.kt`, `INSERT_MILLIS` = 950 ms). El juego
+se abre mientras tanto, y si tarda menos se espera a que acabe la animación. Visto en el Thor
+(capturas de la pantalla de arriba al reanudar). En un dispositivo de dos pantallas solo la
+de arriba la muestra.
+
 ## Actualización 2026-12-05 (tirones: los programas de la tarjeta gráfica se guardan en el port)
 
 Probando en el Thor desde un port recién generado el juego daba tirones: ventanas de 2 s al
