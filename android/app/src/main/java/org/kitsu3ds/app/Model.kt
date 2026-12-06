@@ -11,6 +11,8 @@ const val PORT_FORMAT = 1
 
 /** How the two screens of the game are arranged. */
 enum class ScreenLayout(val label: String) {
+    /** One screen on each display where there are two, stacked otherwise. */
+    Auto("Automático"),
     Stacked("Apiladas"),
     SideBySide("Lado a lado"),
     TopOnly("Solo superior"),
@@ -26,7 +28,7 @@ enum class TouchControls(val label: String) {
 
 /** What the user chose for one game; kept in the port's `settings.json`. */
 data class PortSettings(
-    val layout: ScreenLayout = ScreenLayout.Stacked,
+    val layout: ScreenLayout = ScreenLayout.Auto,
     /** 0 draws in software; 1..4 is the OpenGL internal resolution. */
     val scale: Int = 2,
     val touchControls: TouchControls = TouchControls.Auto,
@@ -169,7 +171,7 @@ class Library(context: Context) {
     private fun readSettings(dir: File): PortSettings = runCatching {
         val json = JSONObject(File(dir, "settings.json").readText())
         PortSettings(
-            layout = ScreenLayout.entries.getOrElse(json.optInt("layout")) { ScreenLayout.Stacked },
+            layout = runCatching { ScreenLayout.valueOf(json.optString("screens")) }.getOrDefault(ScreenLayout.Auto),
             scale = json.optInt("scale", 2).coerceIn(0, 4),
             touchControls = TouchControls.entries.getOrElse(json.optInt("touch")) { TouchControls.Auto },
             favorite = json.optBoolean("favorite"),
@@ -179,7 +181,7 @@ class Library(context: Context) {
 
     fun save(port: Port, settings: PortSettings): Port {
         val json = JSONObject()
-            .put("layout", settings.layout.ordinal)
+            .put("screens", settings.layout.name)
             .put("scale", settings.scale)
             .put("touch", settings.touchControls.ordinal)
             .put("favorite", settings.favorite)

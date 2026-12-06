@@ -1506,7 +1506,9 @@ impl Pica {
             }),
         };
         if let Some(backend) = self.backend.as_mut() {
+            let drawing = std::time::Instant::now();
             backend.draw(&draw);
+            super::spent(super::BACKEND_DRAW, drawing);
         }
     }
 

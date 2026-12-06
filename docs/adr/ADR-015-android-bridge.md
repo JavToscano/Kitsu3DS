@@ -36,6 +36,16 @@ device. That compiler does not exist; today the game's code runs in the interpre
   manifest's `format` number lets a later version of the app ask for a port to be generated
   again; that is where compiled code will go when ADR-005 is implemented. The app says plainly
   that today a port runs in the interpreter.
+- The port also keeps what running the game makes and is slow to make again: the programs
+  linked on the graphics card (`programs/`, one file each as the driver gives it back,
+  named by a sum of its source, the driver's name and version and this renderer's). The
+  driver of the Thor takes about 90 ms to link one from source and a scene needs twenty; a
+  kept one is taken back in under a millisecond. A file the driver refuses (another driver
+  version) is deleted and made again. Translated game code is not kept: translating costs
+  milliseconds per session (ADR-016).
+- Per game, the user chooses how the two screens are laid out. "Automático" (the default) is
+  one screen on each display where there are two and stacked otherwise; any other choice is
+  obeyed on a device with two displays too, with the whole game on one of them.
 - A game runs in a **session**: one thread owns the kernel, the interpreter and the renderer
   (OpenGL ES through `kitsune-gl`, or the software rasteriser); the app sends input and
   commands (pause, speed, save and load state) and copies out finished frames and sound.
@@ -96,4 +106,11 @@ device. That compiler does not exist; today the game's code runs in the interpre
 - AYN Thor: the cover of the test game fetched and shown in the library. The database's
   terms of use could not be read from here (its site refuses automated requests): to be
   read before any release.
+- AYN Thor, kept programs: resuming the same saved state twice, the first frame took
+  1981 ms the first time (1925 of them linking 21 programs) and 76 ms the second (11 ms for
+  the 21 programs taken from the port, 356 KB of files). `kitsune-gl` test: programs are
+  kept, taken back with the same pixels, and a spoiled file is made again.
+- AYN Thor, layout: with "Apiladas", 1x and touch controls "Siempre" both screens and the
+  controls are on one display at the console's resolution (looked at); before, a device with
+  two displays ignored the layout and the touch controls.
 - Sound heard, sound latency, physical buttons pressed: Pending.

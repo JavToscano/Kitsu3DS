@@ -242,6 +242,15 @@ class AppState(private val context: Context) {
         }
     }
 
+    /**
+     * How this port's screens are laid out now: what the user chose, or by itself one screen on
+     * each display where there are two and stacked otherwise. Never [ScreenLayout.Auto].
+     */
+    fun layout(port: Port): ScreenLayout = when (port.settings.layout) {
+        ScreenLayout.Auto, ScreenLayout.TwoDisplays -> if (secondDisplay) ScreenLayout.TwoDisplays else ScreenLayout.Stacked
+        else -> port.settings.layout
+    }
+
     /** Whether the on-screen controls should show for this port now. */
     fun showTouchControls(port: Port): Boolean = when (port.settings.touchControls) {
         TouchControls.Always -> true

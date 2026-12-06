@@ -290,6 +290,55 @@ fn host<'a>(program: &'a Arc<VertexProgram>, inputs: &'a [f32]) -> HostVertices<
 }
 
 #[test]
+fn linked_programs_are_kept_and_taken_back() {
+    let dir = std::env::temp_dir().join(format!("kitsune-gl-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let run = |expect_files: Option<usize>| {
+        let mut r = Renderer::headless_with(1, false).expect("an OpenGL context");
+        if !r.keep_programs(&dir) {
+            // This driver gives no programs back: nothing to keep.
+            return None;
+        }
+        let files = || std::fs::read_dir(&dir).map_or(0, |d| d.count());
+        if let Some(expected) = expect_files {
+            assert_eq!(files(), expected);
+        }
+        r.bind_color(COLOR, W, H, Some(&vec![[0; 4]; W * H]));
+        r.bind_depth(None, None);
+        // One program of each kind: the fixed vertex shader's, and a translated one's.
+        let fragment = flat(7);
+        let quad = quad(-1.0, 0.0, 0.5);
+        r.draw(&draw(&fragment, &[[1.0, 0.0, 0.0, 1.0]], &quad));
+        let (coloured, vertex) = (coloured(8), passing(8));
+        let right = corners(0.0, 1.0, [0.0; 2], [0.0, 0.0, 1.0, 1.0]);
+        let mut d = draw(&coloured, &[], &[]);
+        d.host = Some(host(&vertex, &right));
+        r.draw(&d);
+        Some((r.read_color(), files()))
+    };
+    let Some((first, kept)) = run(Some(0)) else {
+        return;
+    };
+    assert_eq!(kept, 2);
+    // A file the driver cannot take is made again.
+    let broken = std::fs::read_dir(&dir)
+        .expect("the directory")
+        .next()
+        .expect("a file")
+        .expect("its entry")
+        .path();
+    std::fs::write(&broken, b"KITSUPB1\x01\x00\x00\x00nonsense").expect("writing");
+    let (second, kept) = run(Some(2)).expect("the same driver");
+    assert_eq!(kept, 2);
+    assert_eq!(first, second);
+    assert!(std::fs::read(&broken).expect("reading").len() > 20);
+    let (third, _) = run(Some(2)).expect("the same driver");
+    assert_eq!(first, third);
+    assert!(first.contains(&[255, 0, 0, 255]) && first.contains(&[0, 0, 255, 255]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_renderer_reads_vertices_as_the_game_stored_them() {
     for portable in [false, true] {
         let mut r = Renderer::headless_with(2, portable).expect("an OpenGL context");

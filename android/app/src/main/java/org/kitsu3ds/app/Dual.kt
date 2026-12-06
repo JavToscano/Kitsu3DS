@@ -161,6 +161,11 @@ fun immerse(window: Window, on: Boolean) {
 fun UpperScreen(state: AppState) {
     val session = state.session
     if (session != null) {
+        // With another layout chosen than one screen per display, the game is all here.
+        if (state.layout(state.port(session.port.dir) ?: session.port) != ScreenLayout.TwoDisplays) {
+            Box(Modifier.fillMaxSize().ground()) { PlayScreen(state, session) }
+            return
+        }
         Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
             GameScreen(session, if (state.swapScreens) 1 else 0, Modifier.aspectRatio(if (state.swapScreens) 320f / 240f else 400f / 240f))
         }
@@ -190,7 +195,7 @@ fun UpperScreen(state: AppState) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PortPill(port)
                     Pill(rendererName(port.settings), Tone.Accent)
-                    Pill(port.settings.layout.label, Tone.Neutral)
+                    Pill(state.layout(port).label, Tone.Neutral)
                 }
                 if (settings) {
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -200,7 +205,7 @@ fun UpperScreen(state: AppState) {
                     Label(
                         listOfNotNull(port.publisher, port.region).joinToString(" · ") +
                             (latest?.let { ". Último estado guardado ${ago(it.savedAt)}." } ?: ". Sin estados guardados.") +
-                            if (port.settings.layout == ScreenLayout.TwoDisplays) " Cada pantalla del juego se envía a su display." else "",
+                            if (state.layout(port) == ScreenLayout.TwoDisplays) " Cada pantalla del juego se envía a su display." else "",
                         color = Ink.Soft,
                     )
                     Spacer(Modifier.weight(1f))
@@ -234,6 +239,13 @@ fun UpperScreen(state: AppState) {
 fun LowerScreen(state: AppState, actions: Actions) {
     val session = state.session
     if (session != null) {
+        val port = state.port(session.port.dir) ?: session.port
+        if (state.layout(port) != ScreenLayout.TwoDisplays) {
+            Box(Modifier.fillMaxSize().ground(), contentAlignment = Alignment.Center) {
+                Label("El juego se muestra en la otra pantalla (${state.layout(port).label.lowercase()}).", color = Ink.Soft)
+            }
+            return
+        }
         val status = rememberStatus(state, session)
         var menu by remember(session) { mutableStateOf(false) }
         DisposableEffect(session, menu) {
@@ -251,6 +263,7 @@ fun LowerScreen(state: AppState, actions: Actions) {
                     }
                 }
             }
+            if (state.showTouchControls(port)) SidewaysControls(session)
             if (menu) PauseMenu(state, session) { menu = false }
         }
         return

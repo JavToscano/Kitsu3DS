@@ -20,6 +20,39 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-05 (tirones: los programas de la tarjeta gráfica se guardan en el port)
+
+Probando en el Thor desde un port recién generado el juego daba tirones: ventanas de 2 s al
+30-65 % de velocidad, con el sonido roto. Con un registro nuevo (`KITSUNE_HITCH_LOG`: cada
+cuadro que tarda más de lo que dura en la consola dice en qué se fue el tiempo) la causa
+salió a la primera: **enlazar programas en el controlador del Adreno, unos 90 ms cada uno**
+(en el Mac eran 1 a 6 ms). Al reanudar un estado, un solo cuadro tardó 1981 ms, 1925 de
+ellos enlazando 21 programas.
+
+- `kitsune-gl` guarda cada programa enlazado en un archivo, tal como lo devuelve el
+  controlador, y lo recupera la próxima vez (`Renderer::keep_programs`). La app los deja en
+  la carpeta del port (`programs/`). El nombre del archivo es una suma del código fuente,
+  del controlador y de esta versión del renderizador; un archivo que el controlador
+  rechaza se borra y se hace de nuevo.
+- Medido en el Thor, mismo estado reanudado dos veces: primer cuadro 1981 ms → 76 ms;
+  enlazar los 21 programas 1925 ms → 11 ms. Ocupan 356 KB.
+- **Lo que no arregla:** la primera vez que aparece un programa en la vida del port sigue
+  costando esos 90 ms. Cada escena nueva da su tirón una sola vez.
+- El perfil de `kitsune-gpu` tiene etapas nuevas (enlace de programas, subida de texturas,
+  dibujo en la tarjeta, lectura de archivos del juego).
+
+**Ajustes del juego que no se aplicaban.** En un dispositivo de dos pantallas la app enviaba
+siempre una pantalla del juego a cada display e ignoraba el diseño elegido y los controles
+táctiles. Ahora el diseño tiene un valor "Automático" (por defecto: una pantalla por display
+si hay dos, apiladas si no) y cualquier otro se respeta también con dos displays, con el
+juego entero en uno de ellos; los controles táctiles en "Siempre" se muestran. Comprobado
+en el Thor mirando la pantalla (apiladas, 1x, controles siempre). La resolución interna sí
+se aplicaba ya. `settings.json` guarda ahora el diseño por nombre (`screens`); el valor
+antiguo (`layout`) se ignora y queda en "Automático".
+
+Los caminos de escritorio (Mac) quedan solo como herramienta de desarrollo y de pruebas: lo
+que cuenta es lo medido en el dispositivo.
+
 ## Actualización 2026-12-05 (¿guardar el código traducido en el port? Medido: no hace falta)
 
 Se pensó guardar en el port el código nativo que el traductor genera durante la sesión, para

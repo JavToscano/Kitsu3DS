@@ -328,6 +328,17 @@ struct HostLinked {
     depth: Option<glow::UniformLocation>,
 }
 
+/// Linked programs in files, as the graphics driver gives them back: linking one from its
+/// source takes the driver of a phone a tenth of a second and more, and a scene needs a dozen.
+struct KeptPrograms {
+    dir: std::path::PathBuf,
+    /// What the files depend on besides the program's source: the driver and this renderer.
+    tag: String,
+}
+
+/// What a kept program's file starts with, before the driver's format number and its bytes.
+const KEPT_MAGIC: &[u8; 8] = b"KITSUPB1";
+
 /// What draws whose vertices are shaded here ([`Draw::host`]) are made with.
 struct Host {
     /// First lines of their shaders.
@@ -381,6 +392,8 @@ pub struct Renderer {
     outputs: Option<Outputs>,
     /// Where to write every shader compiled (`KITSUNE_GL_DUMP_SHADERS`).
     dump: Option<std::path::PathBuf>,
+    /// Where linked programs are kept from one run to the next ([`Renderer::keep_programs`]).
+    kept_programs: Option<KeptPrograms>,
     vertex_shader: Option<glow::Shader>,
     vertex_array: Option<glow::VertexArray>,
     vertex_buffer: Option<glow::Buffer>,
@@ -549,6 +562,7 @@ impl Renderer {
             #[cfg(target_os = "android")]
             outputs: None,
             dump: std::env::var_os("KITSUNE_GL_DUMP_SHADERS").map(Into::into),
+            kept_programs: None,
             vertex_shader: None,
             vertex_array: None,
             vertex_buffer: None,
@@ -894,8 +908,126 @@ impl Renderer {
 
     /// Compiles and links the fragment program `source` of a draw.
     fn link(&self, id: u64, source: &str) -> Option<Linked> {
-        let program = self.link_with(self.vertex_shader?, source, &format!("{id:016x}.frag"))?;
+        let file = self.kept_file(&[&self.header, VERTEX_SHADER, source]);
+        let program = match file.as_deref().and_then(|f| self.load_kept(f)) {
+            Some(program) => program,
+            None => {
+                let program =
+                    self.link_with(self.vertex_shader?, source, &format!("{id:016x}.frag"))?;
+                if let Some(file) = &file {
+                    self.keep(file, program);
+                }
+                program
+            }
+        };
         self.linked(program)
+    }
+
+    /// Keeps linked programs in files under `dir` from now on, and takes from there those
+    /// linked before by this driver. Returns whether the driver can give programs back.
+    pub fn keep_programs(&mut self, dir: &std::path::Path) -> bool {
+        (self.make_current)();
+        let gl = &self.gl;
+        // SAFETY: the context is current; these queries have no other preconditions.
+        let (formats, tag) = unsafe {
+            (
+                gl.get_parameter_i32(glow::NUM_PROGRAM_BINARY_FORMATS),
+                format!(
+                    "{}\n{}\n{}\n{}",
+                    gl.get_parameter_string(glow::VENDOR),
+                    gl.get_parameter_string(glow::RENDERER),
+                    gl.get_parameter_string(glow::VERSION),
+                    env!("CARGO_PKG_VERSION"),
+                ),
+            )
+        };
+        self.check("program formats");
+        if formats <= 0 || std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        self.kept_programs = Some(KeptPrograms {
+            dir: dir.to_path_buf(),
+            tag,
+        });
+        true
+    }
+
+    /// The file a program made of `sources` is kept in, if programs are kept.
+    fn kept_file(&self, sources: &[&str]) -> Option<std::path::PathBuf> {
+        let kept = self.kept_programs.as_ref()?;
+        // Two sums of the same bytes from different starts: 128 bits against two programs
+        // taking each other's place.
+        let mut sums = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4];
+        let mut add = |bytes: &[u8]| {
+            for sum in &mut sums {
+                for &b in bytes {
+                    *sum = (*sum ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                *sum = sum.rotate_left(29) ^ bytes.len() as u64;
+            }
+        };
+        add(kept.tag.as_bytes());
+        for source in sources {
+            add(source.as_bytes());
+        }
+        Some(
+            kept.dir
+                .join(format!("{:016x}{:016x}.bin", sums[0], sums[1])),
+        )
+    }
+
+    /// The program kept in `file`, if there is one and the driver still takes it.
+    fn load_kept(&self, file: &std::path::Path) -> Option<glow::Program> {
+        let bytes = std::fs::read(file).ok()?;
+        let rest = bytes.strip_prefix(KEPT_MAGIC)?;
+        let (format, buffer) = rest.split_first_chunk::<4>()?;
+        let binary = glow::ProgramBinary {
+            buffer: buffer.to_vec(),
+            format: u32::from_le_bytes(*format),
+        };
+        let gl = &self.gl;
+        // SAFETY: the context is current; the program is created here and deleted again if
+        // the driver refuses the bytes, which it reads for their own length.
+        let program = unsafe {
+            let program = gl.create_program().ok()?;
+            gl.program_binary(program, &binary);
+            if gl.get_program_link_status(program) {
+                Some(program)
+            } else {
+                gl.delete_program(program);
+                None
+            }
+        };
+        // SAFETY: the context is current; reading the error flag clears what a refused
+        // program left there.
+        unsafe { while gl.get_error() != glow::NO_ERROR {} }
+        if program.is_none() {
+            // From another driver version, or cut short: it is made again.
+            let _ = std::fs::remove_file(file);
+        }
+        program
+    }
+
+    /// Keeps the linked `program` in `file`.
+    fn keep(&self, file: &std::path::Path, program: glow::Program) {
+        // SAFETY: the context is current and the program is a linked program of it.
+        let Some(binary) = (unsafe { self.gl.get_program_binary(program) }) else {
+            return;
+        };
+        // SAFETY: as in `load_kept`.
+        unsafe { while self.gl.get_error() != glow::NO_ERROR {} }
+        if binary.buffer.is_empty() {
+            return;
+        }
+        let mut bytes = Vec::with_capacity(12 + binary.buffer.len());
+        bytes.extend_from_slice(KEPT_MAGIC);
+        bytes.extend_from_slice(&binary.format.to_le_bytes());
+        bytes.extend_from_slice(&binary.buffer);
+        // Written beside the file and renamed, so that a file is whole or absent.
+        let partial = file.with_extension("partial");
+        if std::fs::write(&partial, bytes).is_ok() {
+            let _ = std::fs::rename(&partial, file);
+        }
     }
 
     /// Where the uniforms of a draw's linked program are, with its texture units set.
@@ -951,13 +1083,24 @@ impl Renderer {
         if let Some(known) = self.host.as_ref()?.programs.get(&key) {
             return known.clone();
         }
+        let linking = std::time::Instant::now();
         let linked = self.link_host(d, h);
+        kitsune_gpu::pica::spent(kitsune_gpu::pica::PROGRAM_LINK, linking);
         self.host.as_mut()?.programs.insert(key, linked.clone());
         linked
     }
 
     fn link_host(&mut self, d: &Draw<'_>, h: &HostVertices<'_>) -> Option<HostLinked> {
         let header = self.host.as_ref()?.header.clone();
+        let file = self.kept_file(&[
+            &header,
+            if h.same_side { SAME_SIDE_SHADER } else { "" },
+            &h.program.source,
+            &d.program.fragment,
+        ]);
+        if let Some(program) = file.as_deref().and_then(|f| self.load_kept(f)) {
+            return self.host_linked(program);
+        }
         let between = if h.same_side {
             let known = self.host.as_ref()?.same_side;
             let shader = known.unwrap_or_else(|| {
@@ -1020,8 +1163,17 @@ impl Renderer {
             }
             program
         };
+        if let Some(file) = &file {
+            self.keep(file, program);
+        }
+        self.host_linked(program)
+    }
+
+    /// Where the uniforms of a linked program that shades vertices are.
+    fn host_linked(&self, program: glow::Program) -> Option<HostLinked> {
         let linked = self.linked(program)?;
-        // SAFETY: the context is current and the program was linked just above.
+        let gl = &self.gl;
+        // SAFETY: the context is current and the program is a linked program of it.
         unsafe {
             Some(HostLinked {
                 linked,
@@ -1313,6 +1465,7 @@ impl Renderer {
         };
         self.textures
             .insert(key, (Arc::downgrade(texture), uploaded));
+        kitsune_gpu::pica::spent(kitsune_gpu::pica::TEXTURE_UPLOAD, start);
         self.spend(T_TEXTURES, start);
         Some(uploaded)
     }
@@ -1659,7 +1812,9 @@ impl Renderer {
             Some((_, host)) => host.linked.clone(),
             None => {
                 if !self.programs.contains_key(&d.program.id) {
+                    let linking = std::time::Instant::now();
                     let linked = self.link(d.program.id, &d.program.fragment);
+                    kitsune_gpu::pica::spent(kitsune_gpu::pica::PROGRAM_LINK, linking);
                     self.programs.insert(d.program.id, linked);
                 }
                 let Some(Some(linked)) = self.programs.get(&d.program.id).cloned() else {

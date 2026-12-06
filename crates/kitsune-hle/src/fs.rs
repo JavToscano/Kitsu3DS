@@ -1266,9 +1266,11 @@ impl HleService for RomFsFile {
                 let count = u64::from(want).min(size.saturating_sub(offset)) as usize;
                 let mut data = vec![0u8; count];
                 if count > 0 {
+                    let reading = std::time::Instant::now();
                     self.image
                         .source
                         .read_at(self.image.offset + offset, &mut data)?;
+                    kitsune_gpu::pica::spent(kitsune_gpu::pica::FILES, reading);
                     ctx.mem.write_bytes(ptr, &data)?;
                 }
                 IpcResponse::new(file_cmd::READ, &[ResultCode::SUCCESS.0, count as u32], &[])

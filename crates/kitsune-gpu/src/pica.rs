@@ -170,7 +170,7 @@ struct Stripe {
 /// Where the thread that runs command lists spends its time, in nanoseconds per stage.
 static PROFILE: [std::sync::atomic::AtomicU64; PROFILE_STAGES.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; PROFILE_STAGES.len()];
-const PROFILE_STAGES: [&str; 9] = [
+const PROFILE_STAGES: [&str; 13] = [
     "lists",
     "textures",
     "targets",
@@ -180,7 +180,31 @@ const PROFILE_STAGES: [&str; 9] = [
     "setup",
     "finish",
     "write-back",
+    "program link",
+    "texture upload",
+    "backend draw",
+    "files",
 ];
+
+/// Stages of the profile that others add to with [`spent`]: linking a program on the graphics
+/// card, sending it a texture, a draw on it as a whole, and reading the game's files.
+pub const PROGRAM_LINK: usize = 9;
+/// See [`PROGRAM_LINK`].
+pub const TEXTURE_UPLOAD: usize = 10;
+/// See [`PROGRAM_LINK`].
+pub const BACKEND_DRAW: usize = 11;
+/// See [`PROGRAM_LINK`].
+pub const FILES: usize = 12;
+
+/// Adds the time since `start` to stage `stage` of the profile.
+pub fn spent(stage: usize, start: std::time::Instant) {
+    if let Some(total) = PROFILE.get(stage) {
+        total.fetch_add(
+            start.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
 
 /// Runs `f`, adding the time it takes to stage `stage` of the profile.
 fn timed<T>(stage: usize, f: impl FnOnce() -> T) -> T {

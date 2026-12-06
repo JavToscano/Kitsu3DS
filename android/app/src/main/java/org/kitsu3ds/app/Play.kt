@@ -207,7 +207,7 @@ fun PlayScreen(state: AppState, session: GameSession) {
     val status = rememberStatus(state, session)
     var menu by remember(session) { mutableStateOf(false) }
     val port = state.port(session.port.dir) ?: session.port
-    val layout = port.settings.layout
+    val layout = state.layout(port)
     val controls = state.showTouchControls(port)
     val order = if (state.swapScreens) listOf(1, 0) else listOf(0, 1)
     DisposableEffect(session, menu) {
@@ -414,7 +414,7 @@ private fun UprightControls(session: GameSession, modifier: Modifier) {
 
 /** The controls over the sides of a phone held sideways, see-through so the game shows. */
 @Composable
-private fun SidewaysControls(session: GameSession) {
+fun SidewaysControls(session: GameSession) {
     val held = remember(session) { Held(session) }
     Box(Modifier.fillMaxSize().alpha(0.8f).padding(8.dp)) {
         Column(Modifier.align(Alignment.CenterStart), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {

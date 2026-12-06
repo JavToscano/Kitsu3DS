@@ -257,6 +257,45 @@ struct Machine {
     renderer: String,
 }
 
+/// What the profile and the translator had counted after the frame before
+/// (`KITSUNE_HITCH_LOG`).
+#[derive(Default)]
+struct Hitches {
+    stages: Vec<f64>,
+    translating: u64,
+    discarded: u64,
+}
+
+impl Hitches {
+    /// Notes what the frame that just ended added to each count, and reports it if the frame
+    /// took `took`, longer than the `allowed` it lasts on the console.
+    fn frame(&mut self, frame: u64, took: Duration, allowed: Duration, kernel: &Kernel) {
+        let profile = kitsune_gpu::pica::profile();
+        let stats = kernel.translation_stats().unwrap_or_default();
+        if took > allowed && self.stages.len() == profile.len() {
+            let mut parts = String::new();
+            for ((name, now), before) in profile.iter().zip(&self.stages) {
+                if now - before >= 1.0 {
+                    parts.push_str(&format!(", {name} {:.0}", now - before));
+                }
+            }
+            let translating = (stats.translating - self.translating) / 1_000_000;
+            if translating > 0 || stats.discarded != self.discarded {
+                parts.push_str(&format!(
+                    ", translating {translating} (discarded {})",
+                    stats.discarded - self.discarded
+                ));
+            }
+            eprintln!(
+                "kitsune hitch frame {frame}: {:.0} ms{parts}",
+                took.as_secs_f64() * 1e3
+            );
+        }
+        self.stages = profile.iter().map(|&(_, ms)| ms).collect();
+        (self.translating, self.discarded) = (stats.translating, stats.discarded);
+    }
+}
+
 impl Machine {
     fn load(
         config: &Config,
@@ -295,7 +334,12 @@ impl Machine {
             0 => (None, "software".to_string()),
             scale => match kitsune_gl::Renderer::headless_with_outputs(scale, false, Some(outputs))
             {
-                Ok(r) => {
+                Ok(mut r) => {
+                    // Programs linked on the graphics card stay in the port: linking one
+                    // again takes the driver long enough to stop the game for a moment.
+                    if let Some(port) = config.rom.parent() {
+                        r.keep_programs(&port.join("programs"));
+                    }
                     let name = format!("OpenGL {scale}x · {}", r.description());
                     let shared = kitsune_gl::Shared::new(r);
                     (
@@ -369,6 +413,9 @@ impl Machine {
         let (mut counted, mut since) = (0u32, Instant::now());
         // `KITSUNE_SPEED_LOG`: the measured speed goes to standard error every two seconds.
         let speed_log = std::env::var_os("KITSUNE_SPEED_LOG").is_some();
+        // `KITSUNE_HITCH_LOG`: every frame that takes longer than it lasts on the console is
+        // reported with where its time went.
+        let mut hitches = std::env::var_os("KITSUNE_HITCH_LOG").map(|_| Hitches::default());
         loop {
             let (pad, touch, paused, speed, save, load) = {
                 let Ok(mut c) = control.lock() else {
@@ -423,12 +470,16 @@ impl Machine {
                 }
             }
             self.kernel.tick_limit = Some((self.frame + 1) * TICKS_PER_FRAME);
+            let started = Instant::now();
             match self.kernel.run(&mut self.memory, STEP_BUDGET) {
                 Ok(RunOutcome::TickLimit) => {}
                 Ok(outcome) => return format!("the game stopped: {outcome:?}"),
                 Err(e) => return format!("the game stopped: {e}"),
             }
             self.frame += 1;
+            if let Some(hitches) = &mut hitches {
+                hitches.frame(self.frame, started.elapsed(), frame_time, &self.kernel);
+            }
 
             counted += 1;
             let elapsed = since.elapsed();
