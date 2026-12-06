@@ -349,6 +349,12 @@ impl Dsp {
                     }
                     voice.gains.get_or_insert([0.0; MIXES * CHANNELS])[at] = gain;
                 }
+                // A buffer that loops is one the application may go on writing to while it
+                // plays (a stream kept in a ring), so what this frame will play is read again.
+                if voice.looping {
+                    let ahead = (rate * SAMPLES_PER_FRAME as f32).ceil() as u32 + 2;
+                    voice.reread(ctx.mem, s.pos, ahead);
+                }
                 let filters = config.filters();
                 let mut played = [[0f32; 2]; SAMPLES_PER_FRAME as usize];
                 for out in &mut played {
@@ -721,6 +727,29 @@ impl Voice {
         }
         if let Some(d) = self.decoder.take() {
             self.decoder = Some(d.rewound());
+        }
+    }
+
+    /// Reads again from memory the `ahead` samples of the current buffer that follow sample
+    /// `pos`, going round to its beginning when they reach its end.
+    fn reread(&mut self, mem: &AddressSpace, pos: u32, ahead: u32) {
+        let (info, format) = (self.current, self.format);
+        let (Some(decoder), Some(base)) = (&mut self.decoder, phys_to_virt(info.addr)) else {
+            return;
+        };
+        let end = pos.saturating_add(ahead);
+        let spans = [
+            (pos, end.min(info.len)),
+            (0, end.saturating_sub(info.len).min(pos)),
+        ];
+        for (from, to) in spans {
+            // Whole bytes (and whole ADPCM frames) around the samples.
+            let (first, last) = (format.byte_len(from / 14 * 14), format.byte_len(to));
+            if last > first
+                && let Ok(bytes) = mem.read_bytes(base + first as u32, last - first)
+            {
+                decoder.rewrite(first, &bytes);
+            }
         }
     }
 
@@ -1260,6 +1289,25 @@ mod tests {
         bed.poll(&mut dsp, 1);
         bed.poll(&mut dsp, 2);
         assert_eq!(mixed(&bed), (250, 0));
+    }
+
+    #[test]
+    fn a_looping_buffer_the_application_rewrites_plays_what_is_there_now() {
+        let (mut dsp, mut bed) = (Dsp::new(), TestBed::new());
+        // One input at full volume on the left, looping 400 samples that are all 1000.
+        steady(&mut dsp, &mut bed, &[(0, 1.0)]);
+        bed.poll(&mut dsp, 1);
+        bed.poll(&mut dsp, 2);
+        assert_eq!(mixed(&bed).0, 1000);
+        // The application writes 3000 over the whole buffer while it goes round.
+        let data = phys_to_virt(0x2000_0000).unwrap();
+        bed.mem
+            .write_bytes(data, &3000i16.to_le_bytes().repeat(400))
+            .unwrap();
+        for tick in 3..8 {
+            bed.poll(&mut dsp, tick);
+            assert_eq!(mixed(&bed).0, 3000, "tick {tick}");
+        }
     }
 
     #[test]

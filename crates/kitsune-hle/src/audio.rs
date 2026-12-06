@@ -306,6 +306,15 @@ impl Decoder {
         self
     }
 
+    /// Takes `bytes` as the buffer's contents from byte `at` on: what the application wrote
+    /// there since the buffer started. Bytes past the buffer's end are ignored.
+    pub fn rewrite(&mut self, at: usize, bytes: &[u8]) {
+        if let Some(old) = self.data.get_mut(at..) {
+            let len = old.len().min(bytes.len());
+            old[..len].copy_from_slice(&bytes[..len]);
+        }
+    }
+
     /// Decodes the next sample as a (left, right) pair; a mono sample is returned on both sides.
     /// Past the end of the data the result is silence.
     pub fn next(&mut self, adpcm: &mut AdpcmState, coefficients: &[i16; 16]) -> [i16; 2] {
