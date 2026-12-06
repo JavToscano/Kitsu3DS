@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex, mpsc};
 pub(crate) enum Key {
     Plain(u64),
     Host(u64, u64, bool),
+    /// None of the renderer's yet: one whose source is kept, linked to have its file.
+    Kept(usize),
 }
 
 /// A program to make.
@@ -79,6 +81,14 @@ impl Compiler {
     /// Asks for a program; it arrives through [`Compiler::finished`].
     pub(crate) fn make(&self, job: Job) -> bool {
         self.jobs.send(job).is_ok()
+    }
+
+    /// The next program asked for to be ready (or to fail), waiting up to `patience` for it.
+    pub(crate) fn wait(
+        &self,
+        patience: std::time::Duration,
+    ) -> Option<(Key, Option<glow::Program>)> {
+        self.done.recv_timeout(patience).ok()
     }
 
     /// A program asked for that is ready (or failed), if one is.
@@ -149,7 +159,7 @@ fn make(
             return None;
         }
         if let Some(file) = &job.file {
-            crate::keep_program(gl, file, program);
+            crate::keep_program(gl, file, program, &job.stages);
         }
         gl.finish();
         Some(program)

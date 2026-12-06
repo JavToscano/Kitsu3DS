@@ -55,6 +55,8 @@ data class SessionStatus(
     val speed: Float = 0f,
     val renderer: String = "",
     val notice: String? = null,
+    /** While kept graphics programs are linked again before the game starts: done and total. */
+    val preparing: Pair<Int, Int>? = null,
 )
 
 /**
@@ -161,6 +163,7 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
                 speed = json.optDouble("speed", 0.0).toFloat(),
                 renderer = json.optString("renderer"),
                 notice = json.optString("notice").takeIf { !json.isNull("notice") },
+                preparing = json.optJSONArray("preparing")?.let { it.optInt(0) to it.optInt(1) },
             )
         }.getOrDefault(SessionStatus())
     }

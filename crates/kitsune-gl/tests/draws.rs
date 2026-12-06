@@ -289,6 +289,70 @@ fn host<'a>(program: &'a Arc<VertexProgram>, inputs: &'a [f32]) -> HostVertices<
     }
 }
 
+/// The files under `dir`, in its folders too, whose names end in `ending`.
+fn kept_files(dir: &std::path::Path, ending: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(kept_files(&path, ending));
+        } else if path.to_string_lossy().ends_with(ending) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn kept_sources_are_linked_again_for_a_driver_that_has_not_linked_them() {
+    let dir = std::env::temp_dir().join(format!("kitsune-gl-sources-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let draw_both = |r: &mut Renderer| {
+        r.bind_color(COLOR, W, H, Some(&vec![[0; 4]; W * H]));
+        r.bind_depth(None, None);
+        let fragment = flat(31);
+        let left = quad(-1.0, 0.0, 0.5);
+        r.draw(&draw(&fragment, &[[1.0, 0.0, 0.0, 1.0]], &left));
+        let (coloured, vertex) = (coloured(32), passing(32));
+        let right = corners(0.0, 1.0, [0.0; 2], [0.0, 0.0, 1.0, 1.0]);
+        let mut d = draw(&coloured, &[], &[]);
+        d.host = Some(host(&vertex, &right));
+        r.draw(&d);
+        r.read_color()
+    };
+    let mut r = Renderer::headless_with(1, false).expect("an OpenGL context");
+    if !r.keep_programs(&dir) {
+        return;
+    }
+    let first = draw_both(&mut r);
+    drop(r);
+    assert_eq!(kept_files(&dir, ".bin").len(), 2);
+    assert_eq!(kept_files(&dir, ".src").len(), 2);
+    // As after a new driver: the sources are there, what it linked is not. A file that is
+    // not a source goes.
+    for file in kept_files(&dir, ".bin") {
+        std::fs::remove_file(file).expect("removing");
+    }
+    std::fs::write(dir.join("src").join("nonsense.src"), b"KITSUSH1??").expect("writing");
+    let mut r = Renderer::headless_with(1, false).expect("an OpenGL context");
+    assert!(r.keep_programs(&dir));
+    // Nothing is linked without the other threads.
+    assert_eq!(r.link_kept_sources(&mut |_, _| panic!("no progress")), 0);
+    assert!(r.link_in_background());
+    let mut steps = Vec::new();
+    assert_eq!(
+        r.link_kept_sources(&mut |done, total| steps.push((done, total))),
+        2
+    );
+    assert_eq!(steps, [(0, 2), (1, 2), (2, 2)]);
+    assert_eq!(kept_files(&dir, ".bin").len(), 2);
+    assert_eq!(kept_files(&dir, ".src").len(), 2);
+    // Both programs are there for the first draw that needs them, and nothing is left to do.
+    assert_eq!(draw_both(&mut r), first);
+    assert_eq!(r.link_kept_sources(&mut |_, _| panic!("no progress")), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn programs_linked_in_the_background_arrive_and_draw() {
     let dir = std::env::temp_dir().join(format!("kitsune-gl-late-{}", std::process::id()));
@@ -322,7 +386,8 @@ fn programs_linked_in_the_background_arrive_and_draw() {
     }
     // What the other threads linked is kept like the rest.
     if kept {
-        assert_eq!(std::fs::read_dir(&dir).map_or(0, |d| d.count()), 2);
+        assert_eq!(kept_files(&dir, ".bin").len(), 2);
+        assert_eq!(kept_files(&dir, ".src").len(), 2);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -337,7 +402,7 @@ fn linked_programs_are_kept_and_taken_back() {
             // This driver gives no programs back: nothing to keep.
             return None;
         }
-        let files = || std::fs::read_dir(&dir).map_or(0, |d| d.count());
+        let files = || kept_files(&dir, ".bin").len();
         if let Some(expected) = expect_files {
             assert_eq!(files(), expected);
         }
@@ -359,12 +424,7 @@ fn linked_programs_are_kept_and_taken_back() {
     };
     assert_eq!(kept, 2);
     // A file the driver cannot take is made again.
-    let broken = std::fs::read_dir(&dir)
-        .expect("the directory")
-        .next()
-        .expect("a file")
-        .expect("its entry")
-        .path();
+    let broken = kept_files(&dir, ".bin").remove(0);
     std::fs::write(&broken, b"KITSUPB1\x01\x00\x00\x00nonsense").expect("writing");
     let (second, kept) = run(Some(2)).expect("the same driver");
     assert_eq!(kept, 2);

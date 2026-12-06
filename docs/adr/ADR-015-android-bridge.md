@@ -48,6 +48,12 @@ device. That compiler does not exist; today the game's code runs in the interpre
   until it is there. The alternative, linking where the draw is, stopped the game for one
   to two seconds whenever a scene brought its twenty programs. What is left out shows a
   moment late, once in the life of a port.
+- Next to each linked program the port keeps its source (`programs/src/`), which no driver
+  change spoils. When a game is opened, the sources this driver has not linked (a new
+  driver, a new version of the app) are all linked before the first frame, on the same two
+  threads, and the app shows how many are done. Linked programs of another driver are
+  deleted; a source not used for 90 days is too. Shipping programs with the app is not
+  possible: their source is derived from the game, and a linked one belongs to one driver.
 - Per game, the user chooses how the two screens are laid out. "Automático" (the default) is
   one screen on each display where there are two and stacked otherwise; any other choice is
   obeyed on a device with two displays too, with the whole game on one of them.
@@ -122,4 +128,6 @@ device. That compiler does not exist; today the game's code runs in the interpre
 - AYN Thor, layout: with "Apiladas", 1x and touch controls "Siempre" both screens and the
   controls are on one display at the console's resolution (looked at); before, a device with
   two displays ignored the layout and the touch controls.
+- Kept sources: `kitsune-gl` test (linked programs removed, sources left, all linked again
+  before anything is drawn). On the AYN Thor: Pending.
 - Sound heard, sound latency, physical buttons pressed: Pending.

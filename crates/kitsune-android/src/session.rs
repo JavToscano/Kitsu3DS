@@ -56,6 +56,9 @@ pub struct Status {
     pub renderer: String,
     /// The outcome of the last state saved or loaded, until the next one.
     pub notice: Option<String>,
+    /// While the game waits for the graphics programs kept in the port to be linked again
+    /// (after a new driver or a new version of the app): how many are done, and of how many.
+    pub preparing: Option<(usize, usize)>,
 }
 
 /// What the app tells the emulation thread.
@@ -255,6 +258,8 @@ struct Machine {
     input: Arc<Mutex<InputScript>>,
     frame: u64,
     renderer: String,
+    /// The renderer, until the programs kept in the port have been seen to.
+    programs: Option<kitsune_gl::Shared>,
 }
 
 /// What the profile and the translator had counted after the frame before
@@ -330,6 +335,7 @@ impl Machine {
             kernel.translate_code(true);
         }
         let input = Arc::new(Mutex::new(InputScript::default()));
+        let mut programs = None;
         let (backend, renderer) = match config.scale {
             0 => (None, "software".to_string()),
             scale => match kitsune_gl::Renderer::headless_with_outputs(scale, false, Some(outputs))
@@ -347,6 +353,7 @@ impl Machine {
                     }
                     let name = format!("OpenGL {scale}x · {}", r.description());
                     let shared = kitsune_gl::Shared::new(r);
+                    programs = Some(shared.clone());
                     (
                         Some(Box::new(shared) as Box<dyn kitsune_gpu::pica::hw::Backend>),
                         name,
@@ -381,6 +388,7 @@ impl Machine {
             input,
             frame: 0,
             renderer,
+            programs,
         };
         if let Some(state) = &config.state {
             machine.load_state(state)?;
@@ -413,6 +421,19 @@ impl Machine {
 
     /// Runs frames until told to quit or until the emulation stops; returns why.
     fn run(mut self, control: &Mutex<Control>, status: &Mutex<Status>) -> String {
+        // Programs whose source the port keeps and that this driver has not linked are
+        // linked before the first frame, all at once: met one by one while playing, each
+        // would show late.
+        if let Some(renderer) = self.programs.take() {
+            renderer.link_kept_sources(&mut |done, total| {
+                if let Ok(mut s) = status.lock() {
+                    s.preparing = Some((done, total));
+                }
+            });
+            if let Ok(mut s) = status.lock() {
+                s.preparing = None;
+            }
+        }
         let frame_time = Duration::from_secs_f64(TICKS_PER_FRAME as f64 / TICKS_PER_SECOND);
         let mut deadline = Instant::now();
         let (mut counted, mut since) = (0u32, Instant::now());

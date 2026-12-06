@@ -332,9 +332,69 @@ struct HostLinked {
 /// Linked programs in files, as the graphics driver gives them back: linking one from its
 /// source takes the driver of a phone a tenth of a second and more, and a scene needs a dozen.
 struct KeptPrograms {
-    dir: std::path::PathBuf,
-    /// What the files depend on besides the program's source: the driver and this renderer.
-    tag: String,
+    /// The linked programs, in a folder of their own for each driver and renderer: what
+    /// another one linked is of no use to this one.
+    linked: std::path::PathBuf,
+    /// The source of every program kept, whichever driver linked it: what a new driver
+    /// links them all again from before the game starts ([`Renderer::link_kept_sources`]).
+    sources: std::path::PathBuf,
+}
+
+/// A source nobody has asked for in this long is forgotten.
+const SOURCES_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(90 * 24 * 3600);
+
+/// What the file of a kept program's source starts with; then, for each shader, its kind and
+/// the length of its text as 32-bit numbers, and the text.
+const SOURCE_MAGIC: &[u8; 8] = b"KITSUSH1";
+
+/// A program's shaders in order: the kind of each and its whole text.
+pub(crate) type Stages = Vec<(u32, String)>;
+
+/// The file the source of the program kept in `linked` is kept in.
+fn source_file(linked: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name = std::path::Path::new(linked.file_name()?).with_extension("src");
+    Some(linked.parent()?.parent()?.join("src").join(name))
+}
+
+/// Writes `bytes` to `file` so that it is whole or absent: beside it, then renamed.
+fn write_whole(file: &std::path::Path, bytes: &[u8]) {
+    let partial = file.with_extension("partial");
+    if std::fs::write(&partial, bytes).is_ok() {
+        let _ = std::fs::rename(&partial, file);
+    }
+}
+
+/// The shaders in a source file, if it is one.
+fn read_stages(bytes: &[u8]) -> Option<Stages> {
+    let mut rest = bytes.strip_prefix(SOURCE_MAGIC)?;
+    let mut stages = Vec::new();
+    while !rest.is_empty() {
+        let (kind, after) = rest.split_first_chunk::<4>()?;
+        let (len, after) = after.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len) as usize;
+        let text = after.get(..len)?;
+        stages.push((
+            u32::from_le_bytes(*kind),
+            String::from_utf8(text.to_vec()).ok()?,
+        ));
+        rest = &after[len..];
+    }
+    (!stages.is_empty()).then_some(stages)
+}
+
+/// Two sums of the same bytes from different starts, as a file name: 128 bits against two
+/// programs taking each other's place.
+fn name_of(parts: &[&[u8]]) -> String {
+    let mut sums = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4];
+    for sum in &mut sums {
+        for bytes in parts {
+            for &b in *bytes {
+                *sum = (*sum ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            *sum = sum.rotate_left(29) ^ bytes.len() as u64;
+        }
+    }
+    format!("{:016x}{:016x}", sums[0], sums[1])
 }
 
 /// How many threads link programs in the background.
@@ -344,8 +404,14 @@ const COMPILERS: usize = 2;
 /// What a kept program's file starts with, before the driver's format number and its bytes.
 const KEPT_MAGIC: &[u8; 8] = b"KITSUPB1";
 
-/// Keeps the linked `program` of `gl`, whose context is current, in `file`.
-pub(crate) fn keep_program(gl: &glow::Context, file: &std::path::Path, program: glow::Program) {
+/// Keeps the linked `program` of `gl`, whose context is current, in `file`, and the
+/// `stages` it was made from beside the others' sources.
+pub(crate) fn keep_program(
+    gl: &glow::Context,
+    file: &std::path::Path,
+    program: glow::Program,
+    stages: &[(u32, String)],
+) {
     // SAFETY: the context is current and the program is a linked program of it.
     let Some(binary) = (unsafe { gl.get_program_binary(program) }) else {
         return;
@@ -360,10 +426,15 @@ pub(crate) fn keep_program(gl: &glow::Context, file: &std::path::Path, program: 
     bytes.extend_from_slice(KEPT_MAGIC);
     bytes.extend_from_slice(&binary.format.to_le_bytes());
     bytes.extend_from_slice(&binary.buffer);
-    // Written beside the file and renamed, so that a file is whole or absent.
-    let partial = file.with_extension("partial");
-    if std::fs::write(&partial, bytes).is_ok() {
-        let _ = std::fs::rename(&partial, file);
+    write_whole(file, &bytes);
+    if let Some(source) = source_file(file).filter(|f| !f.exists()) {
+        let mut bytes = SOURCE_MAGIC.to_vec();
+        for (kind, text) in stages {
+            bytes.extend_from_slice(&kind.to_le_bytes());
+            bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        write_whole(&source, &bytes);
     }
 }
 
@@ -974,16 +1045,49 @@ impl Renderer {
         }
     }
 
+    /// The shaders of a draw's fragment program `fragment` with the fixed vertex shader.
+    fn plain_stages(&self, fragment: &str) -> Stages {
+        vec![
+            (
+                glow::VERTEX_SHADER,
+                format!("{}{VERTEX_SHADER}", self.header),
+            ),
+            (glow::FRAGMENT_SHADER, format!("{}{fragment}", self.header)),
+        ]
+    }
+
+    /// The shaders of a draw whose vertices are shaded here, after the first lines `header`.
+    fn host_stages(header: &str, d: &Draw<'_>, h: &HostVertices<'_>) -> Stages {
+        let define = if h.same_side {
+            format!("#define {SAME_SIDE_DEFINE}\n")
+        } else {
+            String::new()
+        };
+        let mut stages = vec![(
+            glow::VERTEX_SHADER,
+            format!("{header}{define}{}", h.program.source),
+        )];
+        if h.same_side {
+            stages.push((glow::GEOMETRY_SHADER, format!("{header}{SAME_SIDE_SHADER}")));
+        }
+        stages.push((
+            glow::FRAGMENT_SHADER,
+            format!("{header}{}", d.program.fragment),
+        ));
+        stages
+    }
+
     /// Compiles and links the fragment program `source` of a draw.
     fn link(&self, id: u64, source: &str) -> Option<Linked> {
-        let file = self.kept_file(&[&self.header, VERTEX_SHADER, source]);
+        let stages = self.plain_stages(source);
+        let file = self.kept_file(&stages);
         let program = match file.as_deref().and_then(|f| self.load_kept(f)) {
             Some(program) => program,
             None => {
                 let program =
                     self.link_with(self.vertex_shader?, source, &format!("{id:016x}.frag"))?;
                 if let Some(file) = &file {
-                    self.keep(file, program);
+                    keep_program(&self.gl, file, program, &stages);
                 }
                 program
             }
@@ -1005,19 +1109,25 @@ impl Renderer {
     /// Takes in the programs the other threads have finished.
     fn arrivals(&mut self) {
         while let Some((key, program)) = self.compiler.as_ref().and_then(|c| c.finished()) {
-            self.awaited.remove(&key);
-            match key {
-                compiler::Key::Plain(id) => {
-                    let linked = program.and_then(|p| self.linked(p));
-                    self.programs.insert(id, linked);
-                }
-                compiler::Key::Host(vertex, fragment, same_side) => {
-                    let linked = program.and_then(|p| self.host_linked(p));
-                    if let Some(host) = self.host.as_mut() {
-                        host.programs.insert((vertex, fragment, same_side), linked);
-                    }
+            self.arrived(key, program);
+        }
+    }
+
+    /// Takes in a program another thread has finished, or failed to make.
+    fn arrived(&mut self, key: compiler::Key, program: Option<glow::Program>) {
+        self.awaited.remove(&key);
+        match key {
+            compiler::Key::Plain(id) => {
+                let linked = program.and_then(|p| self.linked(p));
+                self.programs.insert(id, linked);
+            }
+            compiler::Key::Host(vertex, fragment, same_side) => {
+                let linked = program.and_then(|p| self.host_linked(p));
+                if let Some(host) = self.host.as_mut() {
+                    host.programs.insert((vertex, fragment, same_side), linked);
                 }
             }
+            compiler::Key::Kept(_) => {}
         }
     }
 
@@ -1060,38 +1170,124 @@ impl Renderer {
             )
         };
         self.check("program formats");
-        if formats <= 0 || std::fs::create_dir_all(dir).is_err() {
+        let linked = dir.join(name_of(&[tag.as_bytes()]));
+        let sources = dir.join("src");
+        if formats <= 0
+            || std::fs::create_dir_all(&linked).is_err()
+            || std::fs::create_dir_all(&sources).is_err()
+        {
             return false;
         }
-        self.kept_programs = Some(KeptPrograms {
-            dir: dir.to_path_buf(),
-            tag,
-        });
+        // What another driver or renderer linked, and what was kept before programs had
+        // folders, is of no use any more.
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path == linked || path == sources {
+                continue;
+            }
+            let _ = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+        }
+        self.kept_programs = Some(KeptPrograms { linked, sources });
         true
     }
 
-    /// The file a program made of `sources` is kept in, if programs are kept.
-    fn kept_file(&self, sources: &[&str]) -> Option<std::path::PathBuf> {
-        let kept = self.kept_programs.as_ref()?;
-        // Two sums of the same bytes from different starts: 128 bits against two programs
-        // taking each other's place.
-        let mut sums = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4];
-        let mut add = |bytes: &[u8]| {
-            for sum in &mut sums {
-                for &b in bytes {
-                    *sum = (*sum ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-                }
-                *sum = sum.rotate_left(29) ^ bytes.len() as u64;
-            }
+    /// Links, on the other threads, every program whose source is kept and that this driver
+    /// has not linked yet (after a new driver or a new version of this renderer, all of
+    /// them), and waits for them; `progress` is told how many are done and how many there
+    /// are, before the first and after each. Nothing is drawn meanwhile. Returns how many
+    /// were linked. Without [`Renderer::link_in_background`] it does nothing.
+    pub fn link_kept_sources(&mut self, progress: &mut dyn FnMut(usize, usize)) -> usize {
+        let Some(sources) = self.kept_programs.as_ref().map(|k| k.sources.clone()) else {
+            return 0;
         };
-        add(kept.tag.as_bytes());
-        for source in sources {
-            add(source.as_bytes());
+        if self.compiler.is_none() {
+            return 0;
         }
-        Some(
-            kept.dir
-                .join(format!("{:016x}{:016x}.bin", sums[0], sums[1])),
-        )
+        let now = std::time::SystemTime::now();
+        let mut jobs = Vec::new();
+        for entry in std::fs::read_dir(&sources).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|at| now.duration_since(at).ok())
+                .is_some_and(|age| age > SOURCES_KEPT_FOR);
+            let stages = std::fs::read(&path).ok().and_then(|b| read_stages(&b));
+            let file = stages.as_ref().and_then(|s| self.kept_file(s));
+            // A file that is not what its name says (cut short, or from another version of
+            // the format) goes, as does one nobody has used for a long time.
+            let named = file.as_deref().and_then(source_file).as_deref() == Some(path.as_path());
+            match (stages, file) {
+                (Some(stages), Some(file)) if named && !stale => {
+                    if !file.exists() {
+                        jobs.push((file, stages));
+                    }
+                }
+                _ => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        let total = jobs.len();
+        if total == 0 {
+            return 0;
+        }
+        progress(0, total);
+        let mut asked = 0;
+        for (i, (file, stages)) in jobs.into_iter().enumerate() {
+            let job = compiler::Job {
+                key: compiler::Key::Kept(i),
+                stages,
+                file: Some(file),
+            };
+            if self.compiler.as_ref().is_some_and(|c| c.make(job)) {
+                asked += 1;
+            }
+        }
+        let mut done = 0;
+        while done < asked {
+            // A driver that takes this long over one program has stopped answering.
+            let Some((key, program)) = self
+                .compiler
+                .as_ref()
+                .and_then(|c| c.wait(std::time::Duration::from_secs(60)))
+            else {
+                break;
+            };
+            match key {
+                compiler::Key::Kept(_) => {
+                    // Only its file was wanted: the program is taken from there when a
+                    // draw needs it.
+                    if let Some(program) = program {
+                        (self.make_current)();
+                        // SAFETY: the context is current and shares the objects of the one
+                        // the program was made on; nothing uses the program.
+                        unsafe { self.gl.delete_program(program) };
+                    }
+                    done += 1;
+                    progress(done, total);
+                }
+                other => self.arrived(other, program),
+            }
+        }
+        done
+    }
+
+    /// The file a program made of `stages` is kept in, if programs are kept.
+    fn kept_file(&self, stages: &[(u32, String)]) -> Option<std::path::PathBuf> {
+        let kept = self.kept_programs.as_ref()?;
+        let kinds: Vec<[u8; 4]> = stages.iter().map(|(kind, _)| kind.to_le_bytes()).collect();
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(2 * stages.len());
+        for ((_, text), kind) in stages.iter().zip(&kinds) {
+            parts.push(kind);
+            parts.push(text.as_bytes());
+        }
+        Some(kept.linked.join(format!("{}.bin", name_of(&parts))))
     }
 
     /// The program kept in `file`, if there is one and the driver still takes it.
@@ -1122,13 +1318,14 @@ impl Renderer {
         if program.is_none() {
             // From another driver version, or cut short: it is made again.
             let _ = std::fs::remove_file(file);
+        } else if let Some(source) = source_file(file) {
+            // Its source is still in use (see `SOURCES_KEPT_FOR`).
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(source)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
         }
         program
-    }
-
-    /// Keeps the linked `program` in `file`.
-    fn keep(&self, file: &std::path::Path, program: glow::Program) {
-        keep_program(&self.gl, file, program);
     }
 
     /// Where the uniforms of a draw's linked program are, with its texture units set.
@@ -1189,29 +1386,14 @@ impl Renderer {
             // A kept program is there at once; any other is made elsewhere, and until it
             // arrives its draws are left out.
             let header = self.host.as_ref()?.header.clone();
-            let file = self.host_file(&header, d, h);
+            let stages = Self::host_stages(&header, d, h);
+            let file = self.kept_file(&stages);
             if let Some(program) = file.as_deref().and_then(|f| self.load_kept(f)) {
                 let linked = self.host_linked(program);
                 self.host.as_mut()?.programs.insert(key, linked.clone());
                 kitsune_gpu::pica::spent(kitsune_gpu::pica::PROGRAM_LINK, linking);
                 return linked;
             }
-            let define = if h.same_side {
-                format!("#define {SAME_SIDE_DEFINE}\n")
-            } else {
-                String::new()
-            };
-            let mut stages = vec![(
-                glow::VERTEX_SHADER,
-                format!("{header}{define}{}", h.program.source),
-            )];
-            if h.same_side {
-                stages.push((glow::GEOMETRY_SHADER, format!("{header}{SAME_SIDE_SHADER}")));
-            }
-            stages.push((
-                glow::FRAGMENT_SHADER,
-                format!("{header}{}", d.program.fragment),
-            ));
             if self.ask(compiler::Key::Host(key.0, key.1, key.2), file, stages) {
                 return None;
             }
@@ -1222,24 +1404,10 @@ impl Renderer {
         linked
     }
 
-    /// The file the program of a draw whose vertices are shaded here is kept in.
-    fn host_file(
-        &self,
-        header: &str,
-        d: &Draw<'_>,
-        h: &HostVertices<'_>,
-    ) -> Option<std::path::PathBuf> {
-        self.kept_file(&[
-            header,
-            if h.same_side { SAME_SIDE_SHADER } else { "" },
-            &h.program.source,
-            &d.program.fragment,
-        ])
-    }
-
     fn link_host(&mut self, d: &Draw<'_>, h: &HostVertices<'_>) -> Option<HostLinked> {
         let header = self.host.as_ref()?.header.clone();
-        let file = self.host_file(&header, d, h);
+        let stages = Self::host_stages(&header, d, h);
+        let file = self.kept_file(&stages);
         if let Some(program) = file.as_deref().and_then(|f| self.load_kept(f)) {
             return self.host_linked(program);
         }
@@ -1306,7 +1474,7 @@ impl Renderer {
             program
         };
         if let Some(file) = &file {
-            self.keep(file, program);
+            keep_program(&self.gl, file, program, &stages);
         }
         self.host_linked(program)
     }
@@ -1957,8 +2125,8 @@ impl Renderer {
                 if !self.programs.contains_key(&d.program.id) {
                     let linking = std::time::Instant::now();
                     if self.compiler.is_some() {
-                        let file =
-                            self.kept_file(&[&self.header, VERTEX_SHADER, &d.program.fragment]);
+                        let stages = self.plain_stages(&d.program.fragment);
+                        let file = self.kept_file(&stages);
                         let kept = file.as_deref().and_then(|f| self.load_kept(f));
                         match kept {
                             Some(program) => {
@@ -1966,16 +2134,6 @@ impl Renderer {
                                 self.programs.insert(d.program.id, linked);
                             }
                             None => {
-                                let stages = vec![
-                                    (
-                                        glow::VERTEX_SHADER,
-                                        format!("{}{VERTEX_SHADER}", self.header),
-                                    ),
-                                    (
-                                        glow::FRAGMENT_SHADER,
-                                        format!("{}{}", self.header, d.program.fragment),
-                                    ),
-                                ];
                                 if self.ask(compiler::Key::Plain(d.program.id), file, stages) {
                                     return;
                                 }
@@ -2535,6 +2693,13 @@ impl Renderer {
 pub struct Shared(Arc<Mutex<Renderer>>);
 
 impl Shared {
+    /// [`Renderer::link_kept_sources`] on the renderer inside.
+    pub fn link_kept_sources(&self, progress: &mut dyn FnMut(usize, usize)) -> usize {
+        self.0
+            .lock()
+            .map_or(0, |mut r| r.link_kept_sources(progress))
+    }
+
     /// Wraps a renderer.
     pub fn new(renderer: Renderer) -> Self {
         Self(Arc::new(Mutex::new(renderer)))

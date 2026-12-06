@@ -50,6 +50,19 @@ ellos enlazando 21 programas.
 - El perfil de `kitsune-gpu` tiene etapas nuevas (enlace de programas, subida de texturas,
   dibujo en la tarjeta, lectura de archivos del juego).
 
+**El port guarda también el código fuente de cada programa.** Un programa enlazado solo
+sirve para el controlador que lo enlazó: tras actualizar el sistema o la app habría que
+encontrarlos todos otra vez jugando. Ahora, junto a cada programa enlazado
+(`programs/<controlador y versión>/`), el port guarda su fuente (`programs/src/`), que no
+depende del controlador. Al abrir el juego, los fuentes que este controlador aún no ha
+enlazado se enlazan todos antes del primer cuadro, en los dos hilos de enlace
+(`Renderer::link_kept_sources`), y la app lo dice mientras dura ("Compilando sombreadores:
+N de M…"). Los programas enlazados de otro controlador se borran; un fuente que no se usa en
+90 días, también. El fuente sale del juego: se queda en el dispositivo, como el port.
+Prueba en `kitsune-gl` (se borran los enlazados, se conservan los fuentes y se vuelven a
+enlazar sin dibujar nada). En el Thor: **Pendiente** (lo que tarda con los programas de una
+partida real, y ver el aviso).
+
 **Ajustes del juego que no se aplicaban.** En un dispositivo de dos pantallas la app enviaba
 siempre una pantalla del juego a cada display e ignoraba el diseño elegido y los controles
 táctiles. Ahora el diseño tiene un valor "Automático" (por defecto: una pantalla por display

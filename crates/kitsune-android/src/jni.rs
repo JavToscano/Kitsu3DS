@@ -350,7 +350,7 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionCommand<'local>(
 /// `sessionStatus(id: Long): String`
 ///
 /// JSON: `{"running":bool,"stopped":string|null,"speed":number,"frame":number,
-/// "renderer":string,"notice":string|null}`.
+/// "renderer":string,"notice":string|null,"preparing":[done,total]|null}`.
 // SAFETY: the exported name is the one the Java virtual machine looks up for
 // `org.kitsu3ds.app.Native.sessionStatus`; nothing else in the process defines it.
 #[unsafe(no_mangle)]
@@ -364,13 +364,15 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionStatus<'local>(
         let optional = |s: &Option<String>| s.as_deref().map_or("null".to_string(), json_string);
         match status {
             Some(s) => format!(
-                "{{\"running\":{},\"stopped\":{},\"speed\":{:.3},\"frame\":{},\"renderer\":{},\"notice\":{}}}",
+                "{{\"running\":{},\"stopped\":{},\"speed\":{:.3},\"frame\":{},\"renderer\":{},\"notice\":{},\"preparing\":{}}}",
                 s.stopped.is_none(),
                 optional(&s.stopped),
                 s.speed,
                 s.frame,
                 json_string(&s.renderer),
-                optional(&s.notice)
+                optional(&s.notice),
+                s.preparing
+                    .map_or("null".to_string(), |(done, total)| format!("[{done},{total}]"))
             ),
             None => "{\"running\":false,\"stopped\":\"no such session\",\"speed\":0,\"frame\":0,\"renderer\":\"\",\"notice\":null}".to_string(),
         }
