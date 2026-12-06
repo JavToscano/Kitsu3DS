@@ -425,11 +425,16 @@ impl Machine {
         // linked before the first frame, all at once: met one by one while playing, each
         // would show late.
         if let Some(renderer) = self.programs.take() {
-            renderer.link_kept_sources(&mut |done, total| {
+            let started = Instant::now();
+            let linked = renderer.link_kept_sources(&mut |done, total| {
                 if let Ok(mut s) = status.lock() {
                     s.preparing = Some((done, total));
                 }
             });
+            if linked > 0 && std::env::var_os("KITSUNE_HITCH_LOG").is_some() {
+                let ms = started.elapsed().as_secs_f64() * 1e3;
+                eprintln!("kitsune linked {linked} kept programs again in {ms:.0} ms");
+            }
             if let Ok(mut s) = status.lock() {
                 s.preparing = None;
             }

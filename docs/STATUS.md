@@ -60,8 +60,16 @@ enlazado se enlazan todos antes del primer cuadro, en los dos hilos de enlace
 N de M…"). Los programas enlazados de otro controlador se borran; un fuente que no se usa en
 90 días, también. El fuente sale del juego: se queda en el dispositivo, como el port.
 Prueba en `kitsune-gl` (se borran los enlazados, se conservan los fuentes y se vuelven a
-enlazar sin dibujar nada). En el Thor: **Pendiente** (lo que tarda con los programas de una
-partida real, y ver el aviso).
+enlazar sin dibujar nada).
+
+Medido en el Thor (`KITSUNE_HITCH_LOG` lo dice en el registro), reanudando un estado con sus
+21 fuentes en el port y ningún programa enlazado: recién instalada la app, **2059 y 2211 ms
+para los 21** (dos veces), con el aviso "Compilando sombreadores: 7 de 21…" visto en
+pantalla; después el primer cuadro tarda 65-69 ms y la velocidad es 1,0 desde el primer
+intervalo. Sin reinstalar, borrando solo los enlazados: 34 ms, porque el controlador tiene
+además su propia caché, que la instalación vacía. Son unos 100 ms por programa aun con dos
+hilos: en este controlador los dos hilos apenas se reparten el trabajo. Con los programas de
+una partida larga y tras una actualización real del sistema: **Pendiente**.
 
 **Ajustes del juego que no se aplicaban.** En un dispositivo de dos pantallas la app enviaba
 siempre una pantalla del juego a cada display e ignoraba el diseño elegido y los controles

@@ -129,5 +129,8 @@ device. That compiler does not exist; today the game's code runs in the interpre
   controls are on one display at the console's resolution (looked at); before, a device with
   two displays ignored the layout and the touch controls.
 - Kept sources: `kitsune-gl` test (linked programs removed, sources left, all linked again
-  before anything is drawn). On the AYN Thor: Pending.
+  before anything is drawn). On the AYN Thor, a state resumed with its 21 sources kept and
+  no linked program: 2059 and 2211 ms for the 21 right after installing the app, the
+  progress seen on screen, then a first frame of 65-69 ms; 34 ms when the driver's own
+  cache still had them. After a real system update, and with a long game's programs: Pending.
 - Sound heard, sound latency, physical buttons pressed: Pending.
