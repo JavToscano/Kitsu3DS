@@ -16,6 +16,8 @@ mod cmd {
     pub const LEAVE_EXCLUSIVE_STATE: u16 = 0x0002;
     pub const SUSPEND_DAEMONS: u16 = 0x0006;
     pub const RESUME_DAEMONS: u16 = 0x0007;
+    pub const SUSPEND_SCHEDULER: u16 = 0x0008;
+    pub const RESUME_SCHEDULER: u16 = 0x0009;
     pub const OVERRIDE_DAEMONS: u16 = 0x0014;
 }
 
@@ -68,6 +70,11 @@ impl HleService for Ndm {
                 if request.normal.is_empty() && request.translate.len() == 2 =>
             {
                 IpcResponse::result(cmd::LEAVE_EXCLUSIVE_STATE, ResultCode::SUCCESS)
+            }
+            // SuspendScheduler(asynchronous) and ResumeScheduler(): there is no scheduler of
+            // network tasks to stop.
+            id @ (cmd::SUSPEND_SCHEDULER | cmd::RESUME_SCHEDULER) if request.normal.len() <= 1 => {
+                IpcResponse::result(id, ResultCode::SUCCESS)
             }
             cmd::SUSPEND_DAEMONS if request.normal.len() == 1 => {
                 self.suspend_mask = Some(request.normal[0]);

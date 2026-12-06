@@ -24,6 +24,13 @@ mod cmd {
     pub const REPLY_SLEEP_QUERY: u16 = 0x003E;
     pub const REPLY_SLEEP_NOTIFICATION_COMPLETE: u16 = 0x003F;
     pub const NOTIFY_TO_WAIT: u16 = 0x0043;
+    pub const GET_APPLET_INFO: u16 = 0x0006;
+    pub const IS_REGISTERED: u16 = 0x0009;
+    pub const SEND_PARAMETER: u16 = 0x000C;
+    pub const PREPARE_TO_START_LIBRARY_APPLET: u16 = 0x0018;
+    pub const START_LIBRARY_APPLET: u16 = 0x001E;
+    pub const PRELOAD_LIBRARY_APPLET: u16 = 0x0016;
+    pub const SEND_CAPTURE_BUFFER_INFO: u16 = 0x0040;
     pub const GET_SHARED_FONT: u16 = 0x0044;
     pub const APPLET_UTILITY: u16 = 0x004B;
     pub const SET_APP_CPU_TIME_LIMIT: u16 = 0x004F;
@@ -35,6 +42,36 @@ mod cmd {
 pub const HOME_MENU_APP_ID: u32 = 0x101;
 /// Message command meaning "wake up" (`COMMAND_WAKEUP`).
 pub const COMMAND_WAKEUP: u32 = 1;
+/// Message command meaning "request".
+pub const COMMAND_REQUEST: u32 = 2;
+/// Message command meaning "response".
+pub const COMMAND_RESPONSE: u32 = 3;
+/// Message command meaning "woken because the applet exited".
+pub const COMMAND_WAKEUP_BY_EXIT: u32 = 0xA;
+/// The largest buffer for captured screens made (both screens at four bytes a pixel, the
+/// top one twice, fit in less).
+const CAPTURE_MOST: u32 = 0x10_0000;
+/// The Mii picker, as a system applet and as one an application starts.
+const MII_SELECTOR: [u32; 2] = [0x202, 0x402];
+
+/// What an applet gives back when it ends. The Mii picker's result is the only one known
+/// here (3dbrew "Mii Selector": 0x84 bytes: a code, 0 for "one was picked"; whether it is a
+/// guest and which; the Mii's data, two bytes of padding and the checksum of both, most
+/// significant byte first; a guest's name): it says the stand-in Mii was picked, since
+/// titles ask again until one is. The other applets give nothing back.
+fn closed_applet(applet: u32) -> Vec<u8> {
+    if MII_SELECTOR.contains(&applet) {
+        let mut result = vec![0; 0x84];
+        let end = 0x0C + crate::mii::MII_LEN;
+        result[0x0C..end].copy_from_slice(&crate::mii::stand_in_mii());
+        let sum = crate::mii::checksum(&result[0x0C..end + 2]);
+        result[end + 2..end + 4].copy_from_slice(&sum.to_be_bytes());
+        result
+    } else {
+        Vec::new()
+    }
+}
+
 /// Returned by `ReceiveParameter`/`GlanceParameter` when no parameter is pending. The pages say an
 /// error is returned but not its value, so this number is an **assumed placeholder**.
 pub const NO_PARAMETER: ResultCode = ResultCode(0xC880_CFFA);
@@ -64,6 +101,9 @@ pub struct Apt {
     parameters: VecDeque<Parameter>,
     shared_font: Option<Vec<u8>>,
     shared_font_handle: Option<u32>,
+    /// The memory for the captured screens that goes with an applet's response still to be
+    /// received. Not part of a saved state.
+    capture: Option<u32>,
     /// Transition currently locked through `LockTransition`/`TryLockTransition`.
     pub locked_transition: Option<u32>,
     /// Application id and attributes given to `Initialize`.
@@ -101,6 +141,14 @@ impl Apt {
         self.parameters.push_back(parameter);
     }
 
+    /// Queues a parameter and signals the event that says one is waiting.
+    fn deliver(&mut self, ctx: &mut ServiceContext<'_>, parameter: Parameter) {
+        self.push_parameter(parameter);
+        if let Some((_, resume)) = self.events {
+            ctx.signal_event(resume);
+        }
+    }
+
     /// Replies to `ReceiveParameter` (`consume`) or `GlanceParameter`. With nothing queued the
     /// reply is an error (the value is an assumed placeholder, see [`NO_PARAMETER`]).
     fn parameter_reply(
@@ -120,6 +168,18 @@ impl Apt {
             return Ok(IpcResponse::result(id, NO_PARAMETER));
         };
         let size = message.data.len() as u32;
+        // An applet's response comes with the memory for the captured screens. A glance
+        // gets a handle of its own: the title closes what it is given each time.
+        let handle = if message.command == COMMAND_RESPONSE {
+            if consume {
+                self.capture.take()
+            } else {
+                self.capture.and_then(|h| ctx.handles.duplicate(h))
+            }
+            .unwrap_or(0)
+        } else {
+            0
+        };
         let (desc, ptr) = match ctx.static_buffer(0)? {
             Some(buffer) => {
                 if size > capacity {
@@ -134,7 +194,7 @@ impl Apt {
             id,
             &[ResultCode::SUCCESS.0, message.sender, message.command, size],
             // Word 5 is the handle descriptor: "move handle" (0x10) for Receive, 0 for Glance.
-            &[if consume { 0x10 } else { 0 }, 0, desc, ptr],
+            &[if consume { 0x10 } else { 0 }, handle, desc, ptr],
         ))
     }
 }
@@ -258,6 +318,96 @@ impl HleService for Apt {
                 self.cpu_time_limit = request.normal[1];
                 IpcResponse::result(cmd::SET_APP_CPU_TIME_LIMIT, ResultCode::SUCCESS)
             }
+            // PreloadLibraryApplet(applet id): there are no applets here to load, and none is
+            // ever started; a title that loads one ahead of time (Super Mario 3D Land, the
+            // Mii picker) is told it went well.
+            cmd::PRELOAD_LIBRARY_APPLET if request.normal.len() == 1 => {
+                ctx.log(
+                    Self::NAME,
+                    format!("PreloadLibraryApplet {:#x}", request.normal[0]),
+                );
+                IpcResponse::result(cmd::PRELOAD_LIBRARY_APPLET, ResultCode::SUCCESS)
+            }
+            // GetAppletInfo(applet id) -> title id, media type, registered, loaded, attributes.
+            // Every applet asked about is said to be registered and loaded, which is what a
+            // title that preloaded one waits for; the title id and attributes are zero
+            // (**not what a console says**).
+            cmd::GET_APPLET_INFO if request.normal.len() == 1 => {
+                IpcResponse::new(cmd::GET_APPLET_INFO, &[ok, 0, 0, 0, 1, 1, 0], &[])
+            }
+            // SendParameter(sender, receiver, command, size) + handle and buffer. The only
+            // one there is anybody to answer is a request to an applet (before starting
+            // it, a title hands it the buffer the screens are captured into): the applet's
+            // response is queued as if it had come.
+            cmd::SEND_PARAMETER if request.normal.len() == 4 => {
+                let (receiver, command) = (request.normal[1], request.normal[2]);
+                ctx.log(
+                    Self::NAME,
+                    format!(
+                        "SendParameter to {receiver:#x}, command {command}, data {:x?}",
+                        request.translate.get(3).and_then(|&at| ctx
+                            .mem
+                            .read_bytes(at, request.normal[3] as usize)
+                            .ok())
+                    ),
+                );
+                if command == COMMAND_REQUEST {
+                    // The request says how large the buffer for the captured screens has
+                    // to be (its first word); the applet answers with the memory for it.
+                    let size = request
+                        .translate
+                        .get(3)
+                        .filter(|_| request.normal[3] >= 4)
+                        .and_then(|&at| ctx.mem.read_bytes(at, 4).ok())
+                        .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .min(CAPTURE_MOST) as usize;
+                    self.capture = Some(ctx.handles.insert(Object::SharedMemory {
+                        data: vec![0; size],
+                        mappings: Vec::new(),
+                        default_address: 0,
+                    }));
+                    self.deliver(
+                        ctx,
+                        Parameter {
+                            sender: receiver,
+                            command: COMMAND_RESPONSE,
+                            data: Vec::new(),
+                        },
+                    );
+                }
+                IpcResponse::result(cmd::SEND_PARAMETER, ResultCode::SUCCESS)
+            }
+            // SendCaptureBufferInfo(size) + buffer: where the captured screens are, for
+            // an applet that would show them behind itself.
+            cmd::SEND_CAPTURE_BUFFER_INFO if request.normal.len() == 1 => {
+                IpcResponse::result(cmd::SEND_CAPTURE_BUFFER_INFO, ResultCode::SUCCESS)
+            }
+            cmd::PREPARE_TO_START_LIBRARY_APPLET if request.normal.len() == 1 => {
+                IpcResponse::result(cmd::PREPARE_TO_START_LIBRARY_APPLET, ResultCode::SUCCESS)
+            }
+            // StartLibraryApplet(applet id, size) + handle and the applet's parameters. No
+            // applet runs here: it is over at once, and the title is woken with what the
+            // applet gives back (see `closed_applet`).
+            cmd::START_LIBRARY_APPLET if request.normal.len() == 2 => {
+                let applet = request.normal[0];
+                ctx.log(
+                    Self::NAME,
+                    format!("StartLibraryApplet {applet:#x}: closed at once"),
+                );
+                self.deliver(
+                    ctx,
+                    Parameter {
+                        sender: applet,
+                        command: COMMAND_WAKEUP_BY_EXIT,
+                        data: closed_applet(applet),
+                    },
+                );
+                IpcResponse::result(cmd::START_LIBRARY_APPLET, ResultCode::SUCCESS)
+            }
+            // IsRegistered(applet id) -> bool: as above.
+            cmd::IS_REGISTERED if request.normal.len() == 1 => {
+                IpcResponse::new(cmd::IS_REGISTERED, &[ok, 1], &[])
+            }
             // GetAppCpuTimeLimit(1) -> percent.
             cmd::GET_APP_CPU_TIME_LIMIT if request.normal.len() == 1 && request.normal[0] == 1 => {
                 IpcResponse::new(cmd::GET_APP_CPU_TIME_LIMIT, &[ok, self.cpu_time_limit], &[])
@@ -350,6 +500,31 @@ mod tests {
     use crate::testbed::TestBed;
     use kitsune_kernel::KernelEvent;
     use kitsune_memory::Memory;
+
+    #[test]
+    fn an_applet_started_is_over_at_once_and_the_mii_picker_gives_a_mii() {
+        let (mut apt, mut bed) = (Apt::new(), TestBed::new());
+        assert_eq!(bed.call(&mut apt, 0x0016_0040, &[0x402]).words()[1], 0);
+        assert_eq!(
+            bed.call(&mut apt, 0x0009_0040, &[0x402]).words(),
+            &[0x0009_0080, 0, 1]
+        );
+        assert_eq!(bed.call(&mut apt, 0x0018_0040, &[0x402]).words()[1], 0);
+        assert_eq!(bed.call(&mut apt, 0x001E_0084, &[0x402, 0]).words()[1], 0);
+        let woken = apt.parameters.pop_front().expect("the title is woken");
+        assert_eq!(
+            (woken.sender, woken.command),
+            (0x402, COMMAND_WAKEUP_BY_EXIT)
+        );
+        // A Mii was picked, and its checksum is that of its data and the padding after it.
+        assert_eq!(woken.data.len(), 0x84);
+        assert_eq!(woken.data[..4], [0; 4]);
+        assert_eq!(
+            woken.data[0x6A..0x6C],
+            crate::mii::checksum(&woken.data[0x0C..0x6A]).to_be_bytes()
+        );
+        assert!(closed_applet(0x401).is_empty());
+    }
 
     #[test]
     fn the_cpu_time_limit_is_remembered() {

@@ -20,6 +20,38 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-06 (tercer juego: Super Mario 3D Land USA entra al Mundo 1-1 en el Mac)
+
+Lo que pedía y no había, en orden:
+
+- `mic:u` (`mic.rs`): no hay micrófono; nunca se muestrea, el evento de búfer lleno
+  nunca se señala, y ganancia, alimentación y recorte se devuelven como se pusieron.
+- `fs:USER` 0x0801 (Initialize), `ndm:u` 0x08/0x09 (planificador), `gsp::Gpu` 0x1E
+  (prioridades internas), 0x19/0x1A (guardar y restaurar la zona de VRAM): aceptadas.
+- `gsp::Gpu` 0x18 (ImportDisplayCaptureInfo): framebuffers izquierdo y derecho, formato y
+  paso de cada pantalla, leídos de la memoria compartida.
+- **Applets** (`apt.rs`): al elegir archivo, el juego avisa de que no hay Mii y abre el
+  selector de Mii del sistema. Aquí no corre ningún applet: `PreloadLibraryApplet`,
+  `IsRegistered` y `GetAppletInfo` dicen que está cargado (identificador de título y
+  atributos a cero: **no es lo que dice una consola**); a la petición del búfer de captura
+  (`SendParameter`, orden 2) se responde con memoria compartida del tamaño pedido;
+  `StartLibraryApplet` termina al momento y despierta al título con el resultado del
+  applet. Para el selector de Mii el resultado es «se eligió uno»: un Mii hecho aquí
+  (`mii::stand_in_mii`: versión 3, nombre «Kitsu», todas las opciones de la cara en la
+  primera) con su CRC-16. Con «cancelado» el juego vuelve a pedirlo sin fin. **El formato
+  del resultado y del Mii siguen la documentación; no se han comparado con una consola.**
+  Los demás applets (teclado, errores) devuelven vacío: **un juego que espere texto del
+  teclado no lo tendrá. Pendiente.**
+
+En el Mac (`boot --gl 2`, JIT, pulsando A): bienvenida, StreetPass, título, selección de
+archivo, intro, mapa del mundo y **Mundo 1-1 con Mario en pantalla**. Fallos vistos:
+**cuadros negros donde van las sombras** de los personajes y un cuadro negro en el mapa de
+la pantalla inferior; un fundido con un patrón de puntos. **Pendiente.** No se ha jugado
+(mover a Mario, terminar un nivel). **En el Thor: Pendiente** (el usuario tiene que
+generar el port).
+
+Omega Ruby (6 estados, 300 fotogramas) y la carrera de Mario Kart 7: pantallas idénticas.
+
 ## Actualización 2026-12-06 (Mario Kart 7: carrera a velocidad completa en el Thor y guardado)
 
 **El ojo derecho no se dibuja.** Mario Kart 7 dibuja la pantalla superior dos veces por

@@ -20,6 +20,10 @@ use std::sync::{Arc, Mutex};
 mod cmd {
     pub const SET_LCD_FORCE_BLACK: u16 = 0x000B;
     pub const SET_AXI_CONFIG_QOS_MODE: u16 = 0x0010;
+    pub const IMPORT_DISPLAY_CAPTURE_INFO: u16 = 0x0018;
+    pub const SAVE_VRAM_SYS_AREA: u16 = 0x0019;
+    pub const RESTORE_VRAM_SYS_AREA: u16 = 0x001A;
+    pub const SET_INTERNAL_PRIORITIES: u16 = 0x001E;
     pub const TRIGGER_CMD_REQ_QUEUE: u16 = 0x000C;
     pub const FLUSH_DATA_CACHE: u16 = 0x0008;
     pub const INVALIDATE_DATA_CACHE: u16 = 0x0009;
@@ -325,6 +329,27 @@ impl Gsp {
             stride,
             format,
         }))
+    }
+
+    /// A screen's left framebuffer, right framebuffer, format and stride, as the newest
+    /// description in shared memory has them (zeros before there is one).
+    fn capture_info(
+        &self,
+        ctx: &mut ServiceContext<'_>,
+        client: usize,
+        bottom: bool,
+    ) -> Result<[u32; 4]> {
+        let Some(shared) = self.shared.and_then(|h| ctx.shared_mapping(h)) else {
+            return Ok([0; 4]);
+        };
+        let header = shared + if bottom { 0x240 } else { 0x200 } + client as u32 * 0x80;
+        let entry = header + 4 + (u32::from(ctx.mem.read_u8(header)?) & 1) * 0x1C;
+        Ok([
+            ctx.mem.read_u32(entry + 4)?,
+            ctx.mem.read_u32(entry + 8)?,
+            ctx.mem.read_u32(entry + 16)?,
+            ctx.mem.read_u32(entry + 12)?,
+        ])
     }
 
     /// Reads the newest framebuffer description of a screen from shared memory and shows it:
@@ -794,6 +819,29 @@ impl HleService for Gsp {
             // SetAxiConfigQoSMode(mode): bus priority tuning, which has no meaning here.
             cmd::SET_AXI_CONFIG_QOS_MODE if request.normal.len() == 1 => {
                 IpcResponse::result(cmd::SET_AXI_CONFIG_QOS_MODE, ok)
+            }
+            // ImportDisplayCaptureInfo() -> for the top screen and then the bottom one: left
+            // framebuffer, right framebuffer, format, stride, as the application last set
+            // them. A title asks before it hands the screens to an applet.
+            cmd::IMPORT_DISPLAY_CAPTURE_INFO if request.normal.is_empty() => {
+                let mut words = vec![ok.0];
+                let client = self.rights_holder().unwrap_or(0);
+                for bottom in [false, true] {
+                    words.extend(self.capture_info(ctx, client, bottom)?);
+                }
+                IpcResponse::new(cmd::IMPORT_DISPLAY_CAPTURE_INFO, &words, &[])
+            }
+            // SaveVramSysArea() and RestoreVramSysArea(): around an applet, which never
+            // runs here and so never draws over the application's video memory.
+            id @ (cmd::SAVE_VRAM_SYS_AREA | cmd::RESTORE_VRAM_SYS_AREA)
+                if request.normal.is_empty() =>
+            {
+                IpcResponse::result(id, ok)
+            }
+            // SetInternalPriorities(two priorities): of the service's own threads on the
+            // console, which do not exist here.
+            cmd::SET_INTERNAL_PRIORITIES if request.normal.len() == 2 => {
+                IpcResponse::result(cmd::SET_INTERNAL_PRIORITIES, ok)
             }
             cmd::SET_LCD_FORCE_BLACK if request.normal.len() == 1 => {
                 self.lcd_force_black = Some(request.normal[0]);

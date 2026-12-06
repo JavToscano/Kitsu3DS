@@ -53,6 +53,7 @@ fn secure_value_reply(id: u16, map: &HashMap<u32, u64>, slot: u32) -> Option<Ipc
 
 mod cmd {
     pub const OPEN_FILE_DIRECTLY: u16 = 0x0803;
+    pub const INITIALIZE: u16 = 0x0801;
     pub const INITIALIZE_WITH_SDK_VERSION: u16 = 0x0861;
     pub const SET_PRIORITY: u16 = 0x0862;
     pub const GET_PRIORITY: u16 = 0x0863;
@@ -1219,6 +1220,15 @@ impl HleService for Fs {
                 self.sdk_version = Some(request.normal[0]);
                 self.process_id = Some(request.translate[1]);
                 IpcResponse::result(cmd::INITIALIZE_WITH_SDK_VERSION, ResultCode::SUCCESS)
+            }
+            // Initialize() + process id header (0x20) and the id: the older way to start.
+            cmd::INITIALIZE
+                if request.normal.is_empty()
+                    && request.translate.len() == 2
+                    && request.translate[0] == 0x20 =>
+            {
+                self.process_id = Some(request.translate[1]);
+                IpcResponse::result(cmd::INITIALIZE, ResultCode::SUCCESS)
             }
             // SetPriority(priority)
             cmd::SET_PRIORITY if request.normal.len() == 1 => {

@@ -10,6 +10,43 @@ pub const PROGRAM: u64 = 0x0004_009B_0001_0202;
 /// The file in it.
 pub const FILE: &str = "CFL_Res.dat";
 
+/// Length of a Mii's data as titles keep it.
+pub const MII_LEN: usize = 0x5C;
+
+/// The Mii a title is given when it asks the person to pick one: made here, since there is
+/// no Mii Maker and no Mii of the person's. Laid out as 3dbrew's "Mii" page says (version 3,
+/// an id, a name and an author in UTF-16, height and width in the middle of their range);
+/// every choice for the face is the first one. **Not compared with what a console makes.**
+pub fn stand_in_mii() -> [u8; MII_LEN] {
+    let mut mii = [0u8; MII_LEN];
+    mii[0] = 3;
+    // The id: any that is not zero.
+    mii[0x0C..0x10].copy_from_slice(&0x8000_0001u32.to_be_bytes());
+    for (at, name) in [(0x1A, "Kitsu"), (0x48, "Kitsu3DS")] {
+        for (i, unit) in name.encode_utf16().enumerate() {
+            mii[at + 2 * i..at + 2 * i + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+    (mii[0x2E], mii[0x2F]) = (0x40, 0x40);
+    mii
+}
+
+/// The checksum that goes with a Mii's data where titles keep both: CRC-16 with the
+/// polynomial 0x1021, starting from zero, most significant bit first.
+pub fn checksum(data: &[u8]) -> u16 {
+    data.iter().fold(0u16, |mut crc, &byte| {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+        crc
+    })
+}
+
 /// A level-3 RomFS image with one file, `name`, in its root, holding `data`. Each of the two
 /// hash tables has one bucket, so whatever a name hashes to it is found.
 pub fn level3(name: &str, data: &[u8]) -> Vec<u8> {
@@ -73,6 +110,13 @@ pub fn resource() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_checksum_is_the_crc_16_of_the_xmodem_kind() {
+        // The check value of that CRC for "123456789".
+        assert_eq!(super::checksum(b"123456789"), 0x31C3);
+        assert_eq!(super::stand_in_mii()[0], 3);
+    }
+
     use super::*;
 
     #[test]
