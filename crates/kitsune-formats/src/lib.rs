@@ -4,13 +4,17 @@
 //! field as untrusted, use checked arithmetic, and return structured [`KitsuneError`]s.
 //! Encrypted content is rejected with `UnsupportedEncryption`; no keys are handled here.
 //!
+//! Also here: the GARC archives and the LZ11 compression some games use for their own files.
+//!
 //! Not implemented yet: hash-tree verification, CIA, 3DSX, ELF.
 
 pub mod blz;
 pub mod cro;
 pub mod exefs;
 pub mod exheader;
+pub mod garc;
 pub mod inspect;
+pub mod lz11;
 pub mod ncch;
 pub mod ncsd;
 pub mod png;

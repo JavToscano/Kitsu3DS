@@ -71,6 +71,29 @@ además su propia caché, que la instalación vacía. Son unos 100 ms por progra
 hilos: en este controlador los dos hilos apenas se reparten el trabajo. Con los programas de
 una partida larga y tras una actualización real del sistema: **Pendiente**.
 
+**¿Se pueden preparar los programas sin jugar? (investigación, nada preparado aún).** Lo
+que la tarjeta enlaza no está en el cartucho: sale de combinar el sombreador de vértices del
+juego con la configuración de cada material. Mirado en el volcado de prueba con una
+herramienta nueva (`material_scan`, en `kitsune-formats`, con lectores nuevos de archivos
+GARC y de compresión LZ11):
+
+- 655 archivos, 51.441 piezas tras desempaquetar (21.218 comprimidas), 4,7 GB mirados en
+  25 s en el Mac de desarrollo.
+- Los modelos guardan **listas de órdenes gráficas tal cual**: unas 26.400 de material
+  (combinadores, mezcla, prueba alfa, y en 21.000 también las unidades de textura), y unas
+  686.000 órdenes de dibujo de malla con su formato de vértices y sus constantes
+  booleanas. 7 de las 8 configuraciones de combinador que usa el combate de prueba están
+  ahí.
+- **No están** en esas listas, porque las escribe el código del juego al dibujar: qué
+  sombreador de vértices usa cada modelo y la configuración de luces (`0x1C4`, cuántas
+  luces). Sí está la selección de tablas de luz (`0x1D0`-`0x1D2`).
+- Muestra de lo que el juego pide de verdad (54 estados locales, 90 cuadros cada uno): 131
+  programas, 35 sombreadores de vértices distintos y 88 de fragmentos, 60 de ellos sin luz.
+  Cada fragmento va con uno o dos de vértices: no hay que multiplicar unos por otros.
+
+Queda por hacer y por medir: reproducir desde esas listas el mismo código que el juego pide
+(primero los que no dependen de las luces) y contar cuántos de los 131 salen. **Pendiente.**
+
 **Ajustes del juego que no se aplicaban.** En un dispositivo de dos pantallas la app enviaba
 siempre una pantalla del juego a cada display e ignoraba el diseño elegido y los controles
 táctiles. Ahora el diseño tiene un valor "Automático" (por defecto: una pantalla por display
