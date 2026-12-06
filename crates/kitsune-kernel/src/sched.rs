@@ -491,6 +491,14 @@ impl Kernel {
         }
     }
 
+    /// Tells every service whether the host is running behind the console's pace (see
+    /// [`HleService::hurry`](crate::HleService::hurry)).
+    pub fn hurry(&mut self, behind: bool) {
+        for service in self.services.values_mut() {
+            service.hurry(behind);
+        }
+    }
+
     /// The earliest tick at which a service wants to be polled.
     fn service_wakeup(&self) -> Option<u64> {
         self.services.values().filter_map(|s| s.next_poll()).min()

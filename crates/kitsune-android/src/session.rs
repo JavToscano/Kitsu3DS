@@ -80,6 +80,9 @@ fn thread_number() -> u32 {
         .unwrap_or(0)
 }
 
+/// The most frames in a row whose pictures are left out when the game runs late.
+const SKIP_MOST: u32 = 2;
+
 /// What the app tells the emulation thread.
 #[derive(Default)]
 struct Control {
@@ -499,6 +502,12 @@ impl Machine {
         // `KITSUNE_HITCH_LOG`: every frame that takes longer than it lasts on the console is
         // reported with where its time went.
         let mut hitches = std::env::var_os("KITSUNE_HITCH_LOG").map(|_| Hitches::default());
+        // Frames in a row whose pictures were left out because the game was running late, and
+        // how many were in the time the speed is measured over (`KITSUNE_NO_SKIP` draws all).
+        let (mut hurried, mut left_out) = (0u32, 0u32);
+        // The time the frames' work took over that same time, for the speed log.
+        let mut worked = Duration::ZERO;
+        let may_skip = std::env::var_os("KITSUNE_NO_SKIP").is_none();
         loop {
             let (pad, touch, stick, paused, speed, save, load) = {
                 let Ok(mut c) = control.lock() else {
@@ -559,6 +568,14 @@ impl Machine {
             }
             self.kernel.tick_limit = Some((self.frame + 1) * TICKS_PER_FRAME);
             let started = Instant::now();
+            // Late by more than a part of a frame: the game and its sound keep their pace,
+            // and this frame's pictures are not drawn. Never more than `SKIP_MOST` in a row,
+            // so the screens still move at a third of the rate at worst.
+            let late = started.saturating_duration_since(deadline);
+            let hurry = may_skip && late > frame_time / 4 && hurried < SKIP_MOST;
+            hurried = if hurry { hurried + 1 } else { 0 };
+            left_out += u32::from(hurry);
+            self.kernel.hurry(hurry);
             match self.kernel.run(&mut self.memory, STEP_BUDGET) {
                 Ok(RunOutcome::TickLimit) => {}
                 Ok(outcome) => return format!("the game stopped: {outcome:?}"),
@@ -577,10 +594,15 @@ impl Machine {
                         / elapsed.as_secs_f64()) as f32;
                     s.frame = self.frame;
                     if speed_log {
-                        eprintln!("kitsune speed {:.3} at frame {}", s.speed, self.frame);
+                        eprintln!(
+                            "kitsune speed {:.3} at frame {}, {left_out} of {counted} not drawn, {:.1} ms a frame",
+                            s.speed,
+                            self.frame,
+                            worked.as_secs_f64() * 1e3 / f64::from(counted)
+                        );
                     }
                 }
-                (counted, since) = (0, Instant::now());
+                (counted, since, left_out, worked) = (0, Instant::now(), 0, Duration::ZERO);
             }
 
             // Keep the console's pace; after falling far behind, do not try to catch up.
@@ -590,6 +612,7 @@ impl Machine {
                 self.kernel.idle();
             }
             let now = Instant::now();
+            worked += now - started;
             if let Ok(mut s) = status.lock() {
                 let work = (now - started).as_micros().min(u128::from(u32::MAX)) as u32;
                 s.work = s.work.max(work);

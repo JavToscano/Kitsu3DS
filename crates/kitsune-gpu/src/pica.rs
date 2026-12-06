@@ -1074,6 +1074,49 @@ fn parse_pica_break(spec: &str) -> Option<DebugBreak> {
     }
 }
 
+/// Which pictures are left out while the host is behind the console's pace.
+///
+/// A picture is the draws into one colour buffer between two of its transfers to a screen (or
+/// fills). It is left out whole or not at all: one that had begun when the host fell behind is
+/// finished, and one left out stays so even if its draws run on after the host has caught up.
+/// A buffer loses at most one picture each time the host says it is behind, so that a game
+/// that sends two pictures in one frame's time does not lose both. A buffer that is drawn to
+/// and never transferred or filled (a shadow or a reflection kept from frame to frame) is
+/// never left out.
+#[derive(Debug, Default)]
+struct Hurry {
+    armed: bool,
+    /// Colour buffers whose picture is being left out.
+    holed: Vec<u32>,
+    /// Those that already lost a picture since the host last said it was behind.
+    spent: Vec<u32>,
+    /// Those whose picture has draws made.
+    started: Vec<u32>,
+}
+
+impl Hurry {
+    /// Whether a draw into the colour buffer at `addr` is to be left out.
+    fn leaves_out(&mut self, addr: u32) -> bool {
+        if self.holed.contains(&addr) {
+            return true;
+        }
+        if self.started.contains(&addr) {
+            return false;
+        }
+        // There are only ever a few buffers; the cap is against a game that never reuses one.
+        if self.armed && !self.spent.contains(&addr) && self.holed.len() < 16 {
+            self.holed.push(addr);
+            self.spent.push(addr);
+            return true;
+        }
+        if self.started.len() >= 16 {
+            self.started.remove(0);
+        }
+        self.started.push(addr);
+        false
+    }
+}
+
 /// The GPU state machine.
 pub struct Pica {
     regs: Box<[u32; REG_COUNT]>,
@@ -1086,6 +1129,8 @@ pub struct Pica {
     /// The colour buffer whose draws are left out (see [`Pica::leave_out`]), and how many
     /// have been.
     left_out: Option<(u32, u64)>,
+    /// Leaving pictures out when the host is behind (see [`Pica::hurry`]).
+    hurry: Hurry,
     /// `KITSUNE_HOST_WHY`: draws and vertices by who shaded them and why, since last told.
     host_why: std::collections::BTreeMap<&'static str, (usize, usize)>,
     spare: Spare,
@@ -1170,6 +1215,7 @@ impl Pica {
             hosted: HostPrograms::default(),
             host_why: Default::default(),
             left_out: None,
+            hurry: Hurry::default(),
             spare: Spare::default(),
             fixed_index: 0,
             immediate: Vec::new(),
@@ -1966,6 +2012,31 @@ impl Pica {
         before
     }
 
+    /// While `on`, a picture that is begun is left out: the lists are still read, so every
+    /// register, uniform and program the game sets is as it would be, but its draws are not
+    /// made. For a host that is behind the console's pace. See [`Hurry`].
+    pub fn hurry(&mut self, on: bool) {
+        self.hurry.armed = on;
+        if on {
+            self.hurry.spent.clear();
+        }
+    }
+
+    /// The colour buffer at `addr` is about to be transferred to a screen: whether its picture
+    /// was left out, and so is not to be shown.
+    pub fn take_hole(&mut self, addr: u32) -> bool {
+        self.hurry.started.retain(|&a| a != addr);
+        let before = self.hurry.holed.len();
+        self.hurry.holed.retain(|&a| a != addr);
+        self.hurry.holed.len() != before
+    }
+
+    /// The memory from `start` to `end` was filled: a colour buffer there starts a new picture.
+    pub fn filled(&mut self, start: u32, end: u32) {
+        self.hurry.started.retain(|a| !(start..end).contains(a));
+        self.hurry.holed.retain(|a| !(start..end).contains(a));
+    }
+
     fn draw_immediate(&mut self, mem: &mut AddressSpace) -> Result<()> {
         let vertices = std::mem::take(&mut self.immediate);
         self.draw(mem, None, vertices)
@@ -1984,6 +2055,11 @@ impl Pica {
             && phys_to_virt(self.regs[0x11D] << 3) == Some(*addr)
         {
             *count += 1;
+            return Ok(());
+        }
+        if let Some(addr) = phys_to_virt(self.regs[0x11D] << 3)
+            && self.hurry.leaves_out(addr)
+        {
             return Ok(());
         }
         // Textures first: reading one may have to write the render targets back (and drop them).

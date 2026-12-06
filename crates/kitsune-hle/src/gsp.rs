@@ -248,11 +248,47 @@ impl Eyes {
     }
 }
 
+/// Framebuffers whose picture was not drawn because the host was behind (see
+/// [`HleService::hurry`]). The game goes on to put such a framebuffer on display, and what it
+/// holds is the picture from two or three frames back; showing it would make the image jump
+/// backwards. The framebuffer of the same size that last got a whole picture is shown instead.
+#[derive(Debug, Default)]
+struct Stale {
+    /// By the output dimensions of the transfers: the destination of the last one that ran.
+    fresh: Vec<(u32, u32)>,
+    /// Destinations of transfers left out, their length in bytes, and what to show instead.
+    instead: Vec<(u32, u32, u32)>,
+}
+
+impl Stale {
+    /// A display transfer of output dimensions `dim` to the `len` bytes at `dst` ran
+    /// (`whole`) or was left out.
+    fn transfer(&mut self, dim: u32, dst: u32, len: u32, whole: bool) {
+        self.instead.retain(|&(d, _, _)| d != dst);
+        let fresh = self.fresh.iter_mut().find(|(d, _)| *d == dim);
+        match (whole, fresh) {
+            (true, Some(fresh)) => fresh.1 = dst,
+            (true, None) => self.fresh.push((dim, dst)),
+            (false, Some(fresh)) if fresh.1 != dst => self.instead.push((dst, len, fresh.1)),
+            (false, _) => {}
+        }
+    }
+
+    /// The address to show for the framebuffer at `addr`.
+    fn shown(&self, addr: u32) -> u32 {
+        self.instead
+            .iter()
+            .find(|&&(dst, len, _)| addr >= dst && addr - dst < len)
+            .map_or(addr, |&(dst, _, fresh)| fresh + (addr - dst))
+    }
+}
+
 /// The graphics service.
 #[derive(Debug, Default)]
 pub struct Gsp {
     pica: Pica,
     eyes: Eyes,
+    stale: Stale,
     sink: Option<SharedFrames>,
     dirty: bool,
     /// How many times the screens were shown.
@@ -376,12 +412,13 @@ impl Gsp {
         bottom: bool,
         image: bool,
     ) -> Result<Option<Image>> {
-        let Some(desc) = self.framebuffer_description(ctx, client, bottom)? else {
+        let Some(mut desc) = self.framebuffer_description(ctx, client, bottom)? else {
             return Ok(None);
         };
         if !bottom {
             self.eyes.shown(desc.left, desc.right);
         }
+        desc.left = self.stale.shown(desc.left);
         let width = if bottom { BOTTOM_WIDTH } else { TOP_WIDTH };
         // A hardware renderer may hold this screen larger than the console shows it.
         let shown = self.pica.show_scaled_screen(
@@ -431,6 +468,23 @@ impl Gsp {
             if skip {
                 return;
             }
+            // A picture that lost draws while the host was behind is not shown at all. (The
+            // right eye's framebuffers are no measure of what is fresh: the left is shown.)
+            let whole = !self.pica.take_hole(w[1]);
+            if !self.eyes.right.iter().any(|&a| a >= w[2] && a - w[2] < len) {
+                self.stale.transfer(w[4], w[2], len, whole);
+            }
+            if kitsune_gpu::debug_env!("KITSUNE_EYES").is_some() {
+                eprintln!("picture {:#x} -> {:#x} whole {whole}", w[1], w[2]);
+            }
+            if !whole {
+                self.dirty = true;
+                return;
+            }
+        }
+        if w[0] as u8 == 2 {
+            self.pica.filled(w[1], w[3]);
+            self.pica.filled(w[4], w[6]);
         }
         if w[0] as u8 == 3 {
             let transfer = DisplayTransfer {
@@ -731,6 +785,14 @@ impl HleService for Gsp {
         let retry_later = !still.is_empty();
         self.pending = still;
         if now >= self.next_vblank {
+            // `KITSUNE_SKIP_EVERY=n`: only one frame in `n` is drawn, as if the host were
+            // behind all the time, to look at what leaving pictures out does.
+            if let Some(Ok(n)) =
+                kitsune_gpu::debug_env!("KITSUNE_SKIP_EVERY").map(str::parse::<u64>)
+            {
+                self.pica
+                    .hurry(n > 1 && !(now / TICKS_PER_FRAME).is_multiple_of(n));
+            }
             if self.dirty
                 && let (Some(sink), Some(client)) = (self.sink.clone(), self.rights_holder())
             {
@@ -764,6 +826,10 @@ impl HleService for Gsp {
 
     fn idle(&mut self) {
         self.pica.finish();
+    }
+
+    fn hurry(&mut self, behind: bool) {
+        self.pica.hurry(behind);
     }
 
     fn dispatch(
@@ -930,6 +996,29 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(mono.transfer(render, left, len, 0), (false, None));
         }
+    }
+
+    #[test]
+    fn a_framebuffer_whose_picture_was_left_out_shows_the_last_whole_one() {
+        let mut stale = super::Stale::default();
+        let (top, bottom, len) = (0x0190_00F0, 0x0140_00F0, 0x4_6500);
+        let (a, b, c) = (0x1F00_0000, 0x1F10_0000, 0x1F20_0000);
+        stale.transfer(top, a, len, true);
+        stale.transfer(bottom, c, len, true);
+        assert_eq!(stale.shown(a + 0x2000), a + 0x2000);
+        // The picture for `b` is left out: `a`, the last whole one of that size, stands in.
+        stale.transfer(top, b, len, false);
+        assert_eq!(stale.shown(b + 0x2000), a + 0x2000);
+        assert_eq!(stale.shown(c), c);
+        // And again for `a` itself, twice in a row: nothing newer than itself to show.
+        stale.transfer(top, a, len, false);
+        assert_eq!(stale.shown(a), a);
+        assert_eq!(stale.shown(b), a);
+        // Once `b` gets a whole picture it is shown, and `a` (still stale) shows `b`.
+        stale.transfer(top, b, len, true);
+        assert_eq!(stale.shown(b), b);
+        stale.transfer(top, a, len, false);
+        assert_eq!(stale.shown(a), b);
     }
 
     use super::*;

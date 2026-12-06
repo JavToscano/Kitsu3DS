@@ -231,6 +231,11 @@ pub trait HleService {
     /// guest can observe.
     fn idle(&mut self) {}
 
+    /// Told before a stretch of emulation whether the host is running behind the console's
+    /// pace. A service may then leave out work whose only result is what the user sees (a
+    /// picture drawn and never missed); it must not change what the guest can observe.
+    fn hurry(&mut self, _behind: bool) {}
+
     /// Writes the service's state to a snapshot. `mem` is there for services that must first
     /// settle work held outside guest memory. Stateless services write nothing.
     fn save_state(

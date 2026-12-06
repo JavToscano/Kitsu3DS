@@ -476,7 +476,9 @@ struct HostShaded {
 }
 
 /// Draws of fewer vertices than this are shaded here even when the backend could: they are
-/// the ones placed to the pixel (text, symbols), and cost little.
+/// the ones placed to the pixel (text, symbols), and cost little. Tried at 8 on 2026-12-06:
+/// Mario Kart 7's frame on the Thor went from 7.75 ms to 7.47 ms, but panels of Omega Ruby's
+/// bottom screen went missing or moved, so it stays here until that is understood.
 const HOST_LEAST: usize = 192;
 
 /// Fragment programs by the key of their source ([`fragment_code`]).

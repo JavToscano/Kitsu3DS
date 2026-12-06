@@ -20,6 +20,39 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-06 (cuando va tarde, deja imágenes sin dibujar en vez de frenar el juego)
+
+Segunda tanda de ideas sacadas de la lectura de Pocket Native, escritas aquí.
+
+- **Salto de imágenes.** Si un fotograma empieza con más de un cuarto de fotograma de retraso,
+  la sesión avisa al núcleo (`Kernel::hurry`, `HleService::hurry`) y la GPU deja sin dibujar la
+  imagen que empiece entonces (`Hurry` en `pica.rs`): las listas de comandos se leen igual, así
+  que registros, uniformes y programas quedan como el juego los dejó; solo faltan los dibujos.
+  Una imagen se omite entera o nada, cada búfer pierde como mucho una por aviso, nunca más de
+  dos fotogramas seguidos, y un búfer que se dibuja y no se transfiere (sombras, reflejos) no
+  se omite. La transferencia de una imagen omitida tampoco se hace, y al mostrar ese
+  framebuffer se enseña el último de su tamaño que sí recibió imagen (`Stale` en `gsp.rs`, con
+  prueba), para que la pantalla no salte hacia atrás. `KITSUNE_NO_SKIP` lo apaga;
+  `KITSUNE_SKIP_EVERY=n` lo fuerza para mirarlo.
+  - Mac, forzado a una de cada dos en la carrera de demostración: lo que hace el juego no cambia
+    (mismas listas y dibujos pedidos) y las imágenes salen enteras y al día.
+  - Thor, demo de Mario Kart 7 150 s: velocidad 1,000, 7 fotogramas tardíos, 12 imágenes
+    omitidas (todas en el arranque). En carrera jugada: **Pendiente** (lo prueba el usuario; mi
+    guion para entrar solo a una carrera en el Thor no pasó del título).
+- El registro de velocidad dice ahora cuántos fotogramas quedaron sin dibujar y cuánto tarda
+  de media el trabajo de un fotograma. Demo de Mario Kart 7 en el Thor: 7,75 ms.
+- **Vértices en la tarjeta también en dibujos pequeños** (umbral 8 en vez de 192): probado y
+  **no activado**. En el Thor baja el fotograma de Mario Kart 7 de 7,75 a 7,47 ms (dos pasadas
+  de cada uno), pero en Omega Ruby faltan o se mueven paneles de la pantalla de abajo (DexNav,
+  CartoNav). Queda en 192.
+- **Sonido raro en Mario Kart 7** (lo reporta el usuario en el Thor, sin que baje la velocidad
+  mostrada): 10 s del sonido de la carrera grabados en el Mac salen sin saturación, sin saltos y
+  sin huecos, así que lo que mezcla el DSP parece sano. Sospecha, sin confirmar: el reproductor
+  baja el tono cuando la cola se vacía tras fotogramas tardíos sueltos, que el promedio de 2 s
+  de la velocidad no deja ver. El salto de imágenes debería reducirlo. **Pendiente** de oído.
+- Sin escribir: dibujar menos veces la pantalla de abajo cuando no cambia, y unir dibujos
+  seguidos de igual estado (su propia nota dice que solo gana en Mali; el Thor es Adreno).
+
 ## Actualización 2026-12-06 (Mario Kart 7: el carro ya no sale negro y la palanca mueve)
 
 Dos fallos que el usuario vio jugando en el Thor.
