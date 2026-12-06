@@ -2167,6 +2167,7 @@ impl Pica {
         let mut inputs = immediate;
         let mut spare = std::mem::take(&mut self.spare.vertex);
         let mut raw = None;
+        let mut probe = Vec::new();
         let order: Vec<usize> = timed(3, || {
             if indexed.is_none() {
                 return (0..inputs.len()).collect();
@@ -2182,6 +2183,9 @@ impl Pica {
                 && let Some(fetcher) = &fetcher
             {
                 raw = RawVertices::new(fetcher, &indices);
+                if raw.is_some() {
+                    probe.extend(indices.iter().take(PROBED).map(|&ix| fetcher.inputs(ix)));
+                }
             }
             if raw.is_some() {
                 if let Some(fetcher) = fetcher {
@@ -2348,6 +2352,7 @@ impl Pica {
         let mut job = GeometryJob {
             host,
             raw,
+            probe,
             native: self.native.code(&self.vs.shader, self.vs.stamp),
             shader: self.vs.share(),
             inputs: Arc::new(inputs),
@@ -2835,6 +2840,10 @@ impl GeometryStage {
     }
 }
 
+/// How many of a draw's first vertices are shaded here when the backend shades the draw: enough
+/// for the two triangles of a quad however they are given.
+const PROBED: usize = 6;
+
 /// Everything needed to turn one draw call into triangles for the rasteriser, captured when the
 /// command list issued it so that the work can happen on another thread.
 struct GeometryJob {
@@ -2846,6 +2855,9 @@ struct GeometryJob {
     /// The vertex buffers as they are, when the backend reads them itself: `inputs` and
     /// `order` are then empty.
     raw: Option<RawVertices>,
+    /// With `raw`: the input registers of the draw's first vertices, in order ([`PROBED`]
+    /// of them at most), to see here how the draw lies on the target.
+    probe: Vec<VertexRegs>,
     /// Shader input registers of each distinct vertex.
     inputs: Arc<Vec<VertexRegs>>,
     /// Parts of `inputs` being shaded elsewhere, in order and covering all of it (or empty):
@@ -2889,6 +2901,28 @@ impl GeometryJob {
             }
         }
         self.shaded = Some(shaded);
+    }
+
+    /// The first triangles of a draw the backend shades, shaded here: what [`Self::triangles`]
+    /// would give for the draw's first [`PROBED`] vertices.
+    fn first_triangles(&self) -> Vec<[Vertex; 3]> {
+        let inputs: Vec<VertexRegs> = if self.raw.is_some() {
+            self.probe.clone()
+        } else {
+            let first = self.order.iter().take(PROBED);
+            first.map(|&slot| self.inputs[slot]).collect()
+        };
+        let shaded = shade_vertices(&self.shader, self.native.as_deref(), &inputs);
+        let plan = OutputPlan::new(&self.output_map);
+        let v: Vec<Vertex> = shaded.iter().map(|r| plan.decode(r)).collect();
+        let mut tris = SPARE_TRIANGLES.take();
+        tris.clear();
+        match self.mode {
+            1 => tris.extend((2..v.len()).map(|i| [v[i - 2 + i % 2], v[i - 1 - i % 2], v[i]])),
+            2 => tris.extend((2..v.len()).map(|i| [v[0], v[i - 1], v[i]])),
+            _ => tris.extend(v.as_chunks::<3>().0),
+        }
+        tris
     }
 
     /// Shades the vertices and assembles the draw's triangles.

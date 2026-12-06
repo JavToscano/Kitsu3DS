@@ -475,11 +475,14 @@ struct HostShaded {
     indices: Vec<u32>,
 }
 
-/// Draws of fewer vertices than this are shaded here even when the backend could: they are
-/// the ones placed to the pixel (text, symbols), and cost little. Tried at 8 on 2026-12-06:
-/// Mario Kart 7's frame on the Thor went from 7.75 ms to 7.47 ms, but panels of Omega Ruby's
-/// bottom screen went missing or moved, so it stays here until that is understood.
-const HOST_LEAST: usize = 192;
+/// Draws of fewer vertices than this are shaded here even when the backend could: a quad or
+/// two cost nothing here. It was 192 while draws the backend shaded lost the texel-for-pixel
+/// rule (text and panels came out blurred at their edges); they now keep it (see where
+/// `first_triangles` is used). At 8, on 2026-12-06, Mario Kart 7's frame on the Thor went from
+/// 7.75 ms to 7.47 ms, and of 53 saved places of Omega Ruby one shows a difference one can
+/// see: a row of pixels at the edge of a moving cursor, which lies on pixel centres and
+/// falls to one side or the other with the last bit of the arithmetic.
+const HOST_LEAST: usize = 8;
 
 /// Fragment programs by the key of their source ([`fragment_code`]).
 type Programs = Arc<Mutex<HashMap<(u64, u64), Arc<Program>>>>;
@@ -501,6 +504,9 @@ fn fragment(programs: &Programs, st: &DrawState) -> Option<(Arc<Program>, Vec<[f
     let fragment = fragment_code(st, true).2?;
     let mut programs = programs.lock().ok()?;
     let id = programs.len() as u64;
+    if crate::debug_env!("KITSUNE_PROGRAMS").is_some() {
+        eprintln!("kitsune-gpu: fragment program {id}");
+    }
     let program = programs
         .entry(key)
         .or_insert_with(|| Arc::new(Program { id, fragment }));
@@ -1290,9 +1296,23 @@ impl Pica {
                 return;
             };
             if let Some(vertex) = job.host.take() {
+                // Whether the draw is texel for pixel is seen on its first triangles, shaded
+                // here: a draw that is (text, a panel) is so in all its quads. Without this
+                // such a draw comes out blurred at its edges once the backend shades it.
+                let smooth = |u: usize| {
+                    job.state.uses_tex[u] && job.state.units[u].as_ref().is_some_and(|t| t.1.linear)
+                };
+                let exact = if (0..3).any(smooth) {
+                    let tris = job.first_triangles();
+                    let (vertices, _) = backend_vertices(&job.state, &tris);
+                    super::recycle_triangles(tris);
+                    texel_for_pixel(&job.state, &vertices)
+                } else {
+                    [false; 3]
+                };
                 let host = host_vertices(&mut job, vertex);
                 let _ = sender.send(Shaded {
-                    exact: [false; 3],
+                    exact,
                     state: job.state,
                     triangles: (host.indices.len() / 3) as u64,
                     host: Some(host),
@@ -2145,6 +2165,50 @@ fn combine(func: u8, zero_five: &str) -> String {
     }
 }
 
+/// How many of its inputs a combiner function reads, as [`combine`] writes it.
+fn inputs_read(func: u8) -> usize {
+    match func {
+        1..=3 | 5..=7 => 2,
+        4 | 8 | 9 => 3,
+        _ => 1,
+    }
+}
+
+/// The combiner stages of a draw with what does not show taken to one form: the inputs a
+/// stage's functions do not read, the alpha function under a dot product that gives the alpha
+/// too, a scale that is not applied, and a copy to the buffer that no later stage reads. Games
+/// leave whatever was there in those, so draws that come out the same would otherwise each get
+/// a program of their own, compiled when first seen (a hitch) and switched to when drawn.
+fn plain_stages(program: &[super::CStage]) -> Vec<super::CStage> {
+    let mut stages = program.to_vec();
+    let mut buffer_read = false;
+    for cfg in stages.iter_mut().rev() {
+        if cfg.f_rgb == 7 {
+            cfg.f_alpha = 0;
+        }
+        let (rgb, alpha) = (inputs_read(cfg.f_rgb), inputs_read(cfg.f_alpha));
+        for i in 0..3 {
+            if i >= rgb {
+                (cfg.rgb_slot[i], cfg.rgb_sel[i]) = (4, [0, 1, 2]);
+                cfg.sign[i][0] = 1.0;
+            }
+            if i >= alpha || cfg.f_rgb == 7 {
+                (cfg.a_slot[i], cfg.a_sel[i]) = (4, 3);
+                cfg.sign[i][3] = 1.0;
+            }
+        }
+        if !cfg.clamp {
+            cfg.scale = [1.0; 4];
+        }
+        // (The last stage's copy is read by none; an earlier one's by those two on or later,
+        // and to keep it for the very next costs nothing.)
+        cfg.buffer_rgb &= buffer_read;
+        cfg.buffer_alpha &= buffer_read;
+        buffer_read |= cfg.rgb_slot.contains(&5) || cfg.a_slot.contains(&5);
+    }
+    stages
+}
+
 /// Writes the fragment program of a draw: its GLSL source and the values of its `u` array.
 /// Everything that is structure (which stages, sources, functions, tests) is in the source;
 /// colours and other numbers are uniforms, so draws that differ only in those share a program.
@@ -2239,8 +2303,9 @@ pub(super) fn fragment_code(
             "    vec4 s5 = u[{at}];\n    vec4 n5 = s5;\n    vec4 s7 = vec4(0.0);"
         );
     });
-    w.note(st.program.len() as u32);
-    for cfg in &st.program {
+    let stages = plain_stages(&st.program);
+    w.note(stages.len() as u32);
+    for cfg in &stages {
         u.push(cfg.constant);
         let at = u.len() - 1;
         for i in 0..3 {
