@@ -18,6 +18,9 @@ mod cmd {
     pub const DISABLE_ACCELEROMETER: u16 = 0x0012;
     pub const ENABLE_GYROSCOPE_LOW: u16 = 0x0013;
     pub const DISABLE_GYROSCOPE_LOW: u16 = 0x0014;
+    pub const GET_GYROSCOPE_LOW_RAW_TO_DPS_COEFFICIENT: u16 = 0x0015;
+    pub const GET_GYROSCOPE_LOW_CALIBRATE_PARAM: u16 = 0x0016;
+    pub const GET_SOUND_VOLUME: u16 = 0x0017;
 }
 
 /// Address the shared block is mapped at when the process asks for the default.
@@ -26,6 +29,14 @@ pub const SHARED_MEMORY_ADDRESS: u32 = 0x1000_0000;
 pub const SHARED_MEMORY_SIZE: usize = 0x2B0;
 /// Virtual ticks between pad samples: the HID module updates the pad ring at 234 Hz.
 pub const PAD_UPDATE_TICKS: u64 = 268_111_856 / 234;
+/// Raw gyroscope units per degree per second (the sensitivity in the sensor's datasheet).
+pub const GYROSCOPE_RAW_PER_DPS: f32 = 14.375;
+/// Raw reading the calibration reports for its positive reference on each axis (and, negated,
+/// for the negative one), with zero at rest. The reference rate is not documented: the value
+/// is assumed (**unverified against a console**); the emulated gyroscope reads zero anyway.
+pub const GYROSCOPE_CALIBRATION: i16 = 6700;
+/// What the volume slider reports: the top of its 0..=0x3F range.
+pub const SOUND_VOLUME: u32 = 0x3F;
 /// Offsets of the sections inside the shared block.
 pub mod layout {
     /// Pad (buttons and circle pad) section.
@@ -309,6 +320,43 @@ impl HleService for Hid {
                 }
                 IpcResponse::result(id, ResultCode::SUCCESS)
             }
+            // GetGyroscopeLowRawToDpsCoefficient() -> float: raw units per degree per second.
+            cmd::GET_GYROSCOPE_LOW_RAW_TO_DPS_COEFFICIENT if request.normal.is_empty() => {
+                IpcResponse::new(
+                    request.command_id,
+                    &[ResultCode::SUCCESS.0, GYROSCOPE_RAW_PER_DPS.to_bits()],
+                    &[],
+                )
+            }
+            // GetGyroscopeLowCalibrateParam() -> nine s16 (zero, plus and minus of each axis),
+            // packed in five words.
+            cmd::GET_GYROSCOPE_LOW_CALIBRATE_PARAM if request.normal.is_empty() => {
+                let mut bytes = [0u8; 20];
+                for axis in 0..3 {
+                    let values = [0, GYROSCOPE_CALIBRATION, -GYROSCOPE_CALIBRATION];
+                    for (k, v) in values.iter().enumerate() {
+                        let at = (axis * 3 + k) * 2;
+                        bytes[at..at + 2].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+                let mut words = [ResultCode::SUCCESS.0, 0, 0, 0, 0, 0];
+                for (i, word) in words[1..].iter_mut().enumerate() {
+                    let at = i * 4;
+                    *word = u32::from_le_bytes([
+                        bytes[at],
+                        bytes[at + 1],
+                        bytes[at + 2],
+                        bytes[at + 3],
+                    ]);
+                }
+                IpcResponse::new(request.command_id, &words, &[])
+            }
+            // GetSoundVolume() -> u8: the volume slider, 0 to 0x3F.
+            cmd::GET_SOUND_VOLUME if request.normal.is_empty() => IpcResponse::new(
+                request.command_id,
+                &[ResultCode::SUCCESS.0, SOUND_VOLUME],
+                &[],
+            ),
             _ => ctx.unsupported_command(Self::NAME, request),
         })
     }
@@ -324,6 +372,32 @@ mod tests {
     use super::*;
     use crate::testbed::TestBed;
     use kitsune_kernel::KernelEvent;
+
+    #[test]
+    fn gyroscope_constants_and_volume_are_reported() {
+        let (mut hid, mut bed) = (Hid::new(), TestBed::new());
+        assert_eq!(
+            bed.call(&mut hid, 0x0015_0000, &[]).words(),
+            &[0x0015_0080, 0, 14.375f32.to_bits()]
+        );
+        // zero, plus, minus of X in the first three halves; the last half of word five is padding.
+        assert_eq!(
+            bed.call(&mut hid, 0x0016_0000, &[]).words(),
+            &[
+                0x0016_0180,
+                0,
+                0x1A2C_0000,
+                0x0000_E5D4,
+                0xE5D4_1A2C,
+                0x1A2C_0000,
+                0x0000_E5D4
+            ]
+        );
+        assert_eq!(
+            bed.call(&mut hid, 0x0017_0000, &[]).words(),
+            &[0x0017_0080, 0, 0x3F]
+        );
+    }
 
     #[test]
     fn get_ipc_handles_returns_a_shared_block_and_five_events() {
@@ -383,13 +457,13 @@ mod tests {
     #[test]
     fn unlisted_commands_are_reported() {
         let (mut hid, mut bed) = (Hid::new(), TestBed::new());
-        // GetSoundVolume is documented but not implemented here yet.
-        let r = bed.call_words(&mut hid, &[0x0017_0000]);
+        // GetGyroscopeHighRawToDpsCoefficient is documented but not implemented here yet.
+        let r = bed.call_words(&mut hid, &[0x0018_0000]);
         assert_eq!(r.words()[1], ResultCode::INVALID_COMMAND_HEADER.0);
         assert!(matches!(
             bed.events[0],
             KernelEvent::UnsupportedCommand {
-                header: 0x0017_0000,
+                header: 0x0018_0000,
                 ..
             }
         ));

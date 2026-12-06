@@ -26,6 +26,8 @@ mod cmd {
     pub const NOTIFY_TO_WAIT: u16 = 0x0043;
     pub const GET_SHARED_FONT: u16 = 0x0044;
     pub const APPLET_UTILITY: u16 = 0x004B;
+    pub const SET_APP_CPU_TIME_LIMIT: u16 = 0x004F;
+    pub const GET_APP_CPU_TIME_LIMIT: u16 = 0x0050;
     pub const SET_SCREEN_CAPTURE_POST_PERMISSION: u16 = 0x0055;
 }
 
@@ -70,6 +72,9 @@ pub struct Apt {
     pub enabled: Option<u32>,
     /// Application id given to the last `NotifyToWait`.
     pub notified_to_wait: Option<u32>,
+    /// Percent given to the last `SetAppCpuTimeLimit` (0 before any). Not part of a saved
+    /// state: nothing depends on it but the answer to `GetAppCpuTimeLimit`.
+    pub cpu_time_limit: u32,
     /// Value given to `SetScreenCapturePostPermission`.
     pub screen_capture_post_permission: Option<u32>,
 }
@@ -247,6 +252,16 @@ impl HleService for Apt {
                 self.screen_capture_post_permission = Some(request.normal[0]);
                 IpcResponse::result(cmd::SET_SCREEN_CAPTURE_POST_PERMISSION, ResultCode::SUCCESS)
             }
+            // SetAppCpuTimeLimit(1, percent): the share of the second core the application
+            // may use. Threads are scheduled the same whatever it is; it is only remembered.
+            cmd::SET_APP_CPU_TIME_LIMIT if request.normal.len() == 2 && request.normal[0] == 1 => {
+                self.cpu_time_limit = request.normal[1];
+                IpcResponse::result(cmd::SET_APP_CPU_TIME_LIMIT, ResultCode::SUCCESS)
+            }
+            // GetAppCpuTimeLimit(1) -> percent.
+            cmd::GET_APP_CPU_TIME_LIMIT if request.normal.len() == 1 && request.normal[0] == 1 => {
+                IpcResponse::new(cmd::GET_APP_CPU_TIME_LIMIT, &[ok, self.cpu_time_limit], &[])
+            }
             // AppletUtility(utility, input size, output size) + input buffer descriptor and pointer;
             // the output goes to the caller's static buffer.
             cmd::APPLET_UTILITY if request.normal.len() == 3 && request.translate.len() == 2 => {
@@ -335,6 +350,19 @@ mod tests {
     use crate::testbed::TestBed;
     use kitsune_kernel::KernelEvent;
     use kitsune_memory::Memory;
+
+    #[test]
+    fn the_cpu_time_limit_is_remembered() {
+        let (mut apt, mut bed) = (Apt::new(), TestBed::new());
+        assert_eq!(
+            bed.call(&mut apt, 0x004F_0080, &[1, 30]).words(),
+            &[0x004F_0040, 0]
+        );
+        assert_eq!(
+            bed.call(&mut apt, 0x0050_0040, &[1]).words(),
+            &[0x0050_0080, 0, 30]
+        );
+    }
 
     #[test]
     fn start_up_handshake() {

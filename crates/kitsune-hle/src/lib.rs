@@ -168,6 +168,8 @@ pub fn register_all_with_renderer(
     kernel.register_service(Box::new(stub::Stub::new("nwm::UDS")));
     kernel.register_service(Box::new(stub::Stub::new("cecd:u")));
     kernel.register_service(Box::new(stub::Stub::new("ssl:C")));
+    kernel.register_service(Box::new(stub::Stub::new("am:app")));
+    kernel.register_service(Box::new(stub::Stub::new("nim:aoc")));
 }
 
 /// Shared harness for service unit tests: a handle table, diagnostics, and an address space with

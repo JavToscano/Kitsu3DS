@@ -1,5 +1,6 @@
 //! Minimal stubs for ports a title probes at start-up that the emulator does not need to do
-//! anything useful for: SpotPass (`boss:U`) and friends (`frd:u`). Registering a port lets the
+//! anything useful for: SpotPass (`boss:U`), friends (`frd:u`), the title manager (`am:app`) and
+//! add-on content purchases (`nim:aoc`), among others. Registering a port lets the
 //! title obtain a session and issue commands (each answered with success) instead of failing to
 //! find the port.
 

@@ -20,6 +20,28 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-06 (primer intento con otro juego: Mario Kart 7 USA Rev 1)
+
+Generar el port en el Thor funciona (comprobación, copia, 1,5 MB de sombreadores previstos,
+carátula). **No arranca todavía.** En el Mac (`boot`), lo que pedía y no había:
+
+- Servicios `am:app` y `nim:aoc`: ahora son puertos que responden éxito sin datos
+  (`stub.rs`). De `nim:aoc` usa la orden 0x21; de `am:app` solo pide la sesión.
+- `APT:SetAppCpuTimeLimit`/`GetAppCpuTimeLimit` (0x4F/0x50): se recuerda el porcentaje; no
+  cambia la planificación de hilos. No va en los estados guardados.
+- `hid:USER` 0x15–0x17: coeficiente del giroscopio (14,375), parámetros de calibración
+  (cero 0, ±6700: **supuestos, sin comprobar con una consola**) y volumen (0x3F).
+
+Con eso crea diez hilos, registra el cliente gráfico y lanza la primera orden GX. **Se para
+en el archivo de sistema de los Mii** (título `0004009b00010202`, acceso por título de
+`fs:USER`, orden 0x0803): no está instalado y el juego lanza un error fatal. Es un archivo
+de Nintendo: como la fuente compartida, tiene que salir de la consola del usuario; aún no
+hay forma de importarlo. **Pendiente.** Lo que haya después no se ha visto.
+
+Los estados guardados por versiones anteriores cargan; su huella cambia (dos servicios más
+en el estado, 45 bytes) pero las pantallas de cuatro estados de Omega Ruby tras 120
+fotogramas son idénticas byte a byte.
+
 ## Actualización 2026-12-05 (sonido: volumen maestro, filtros y mezclas auxiliares; app: animación al generar)
 
 **Sonido.** El DSP aplica ahora lo que faltaba de la mezcla: las ganancias de cada entrada a
