@@ -37,6 +37,8 @@ data class Generation(
     val finished: Boolean = false,
     /** The port's directory, once it is in the library (its programs may still be being linked). */
     val dir: File? = null,
+    /** The game's box art, fetched as soon as the file picked says which game it is. */
+    val cover: android.graphics.Bitmap? = null,
 ) {
     /** Whether it is still going on. */
     val running: Boolean get() = !finished && error == null
@@ -143,27 +145,49 @@ class AppState(private val context: Context) {
         thread(name = "kitsu-covers") {
             var found = false
             for (port in missing) {
-                for (address in port.coverAddresses()) {
-                    val bytes = runCatching {
-                        val connection = URL(address).openConnection() as HttpURLConnection
-                        connection.connectTimeout = 8000
-                        connection.readTimeout = 8000
-                        connection.setRequestProperty("User-Agent", "Kitsu3DS")
-                        try {
-                            if (connection.responseCode == 200) connection.inputStream.use { it.readBytes() } else null
-                        } finally {
-                            connection.disconnect()
-                        }
-                    }.getOrNull() ?: continue
-                    // Only what decodes as a picture of a sensible size is kept.
-                    if (bytes.size > 4 shl 20 || BitmapFactory.decodeByteArray(bytes, 0, bytes.size) == null) continue
-                    val partial = File(port.dir, "cover.part")
-                    if (runCatching { partial.writeBytes(bytes) }.isSuccess && partial.renameTo(port.coverFile)) found = true
-                    break
-                }
+                val bytes = fetchCover(port.coverAddresses()) ?: continue
+                if (keepCover(port.dir, bytes)) found = true
             }
             if (found) main.post { refresh() }
         }
+    }
+
+    /** The first picture of a sensible size that one of [addresses] gives. Not for the main thread. */
+    private fun fetchCover(addresses: List<String>): ByteArray? {
+        for (address in addresses) {
+            val bytes = runCatching {
+                val connection = URL(address).openConnection() as HttpURLConnection
+                connection.connectTimeout = 8000
+                connection.readTimeout = 8000
+                connection.setRequestProperty("User-Agent", "Kitsu3DS")
+                try {
+                    if (connection.responseCode == 200) connection.inputStream.use { it.readBytes() } else null
+                } finally {
+                    connection.disconnect()
+                }
+            }.getOrNull() ?: continue
+            // Only what decodes as a picture of a sensible size is kept.
+            if (bytes.size > 4 shl 20 || BitmapFactory.decodeByteArray(bytes, 0, bytes.size) == null) continue
+            return bytes
+        }
+        return null
+    }
+
+    /** Writes [bytes] as the cover of the port in [dir], whole or not at all. */
+    private fun keepCover(dir: File, bytes: ByteArray): Boolean {
+        val partial = File(dir, "cover.part")
+        return runCatching { partial.writeBytes(bytes) }.isSuccess && partial.renameTo(File(dir, "cover.jpg"))
+    }
+
+    /** The cover fetched for the port being generated, until the port is there to keep it. */
+    private var generatingCover: ByteArray? = null
+
+    /** Gives the port in [dir] the cover fetched while it was generated, if it has none. */
+    private fun keepGeneratedCover(dir: File?) {
+        val bytes = generatingCover ?: return
+        if (dir == null || !dir.isDirectory) return
+        if (!File(dir, "cover.jpg").exists()) keepCover(dir, bytes)
+        generatingCover = null
     }
 
     /** Generates a port from the file the user picked. */
@@ -171,6 +195,24 @@ class AppState(private val context: Context) {
         if (generation?.let { !it.finished && it.error == null } == true) return
         generation = Generation()
         val before = ports.map { it.dir }.toSet()
+        generatingCover = null
+        // Which game it is is in the first bytes of the file: its cover is on the cartridge
+        // from the start. Only the game's product code leaves the device.
+        if (fetchCovers) thread(name = "kitsu-cover") {
+            val code = runCatching { context.contentResolver.openInputStream(uri)?.use { productCodeOf(it) } }.getOrNull()
+            val bytes = code?.let { fetchCover(coverAddressesOf(it)) } ?: return@thread
+            val picture = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@thread
+            main.post {
+                val now = generation ?: return@post
+                if (now.error != null) return@post
+                generatingCover = bytes
+                generation = now.copy(cover = picture)
+                if (now.dir != null) {
+                    keepGeneratedCover(now.dir)
+                    refresh()
+                }
+            }
+        }
         thread(name = "kitsu-port") {
             val result = runCatching {
                 val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
@@ -182,6 +224,10 @@ class AppState(private val context: Context) {
                         // The port is in the library from the last stage on: its cover is asked for then.
                         if (stage == GENERATION_STAGES.lastIndex && now.stage != stage) refresh()
                         val dir = now.dir ?: ports.firstOrNull { it.dir !in before }?.dir
+                        if (dir != null && generatingCover != null) {
+                            keepGeneratedCover(dir)
+                            refresh()
+                        }
                         generation = now.copy(stage = stage, fraction = fraction, dir = dir)
                     }
                 }
@@ -190,9 +236,11 @@ class AppState(private val context: Context) {
             main.post {
                 val answer = result.getOrNull()
                 generation = when {
-                    answer?.optBoolean("ok") == true -> Generation(
-                        stage = GENERATION_STAGES.size, fraction = 1f, finished = true, dir = File(answer.optString("dir")),
-                    )
+                    answer?.optBoolean("ok") == true -> {
+                        val dir = File(answer.optString("dir"))
+                        keepGeneratedCover(dir)
+                        Generation(stage = GENERATION_STAGES.size, fraction = 1f, finished = true, dir = dir, cover = generation?.cover)
+                    }
                     else -> Generation(
                         stage = generation?.stage ?: 0,
                         error = explain(answer?.optString("error") ?: result.exceptionOrNull()?.message ?: "error desconocido"),

@@ -42,6 +42,51 @@ data class SaveSlot(val slot: Int, val file: File, val savedAt: Long) {
     val thumbnail: File get() = File(file.parentFile, file.nameWithoutExtension + ".png")
 }
 
+/** Countries whose shops sold the American edition of a game. */
+private val AMERICAS = setOf("US", "CA", "MX", "BR", "AR", "CL", "CO", "PE", "VE", "EC", "UY", "PY", "BO", "CR", "PA", "GT", "HN", "SV", "NI", "DO", "PR")
+
+/** Where the box art of the game with product code [productCode] may be: see [Port.coverAddresses]. */
+fun coverAddressesOf(productCode: String): List<String> {
+    val id = productCode.substringAfterLast('-').uppercase()
+    if (id.length != 4 || !id.all { it.isLetterOrDigit() }) return emptyList()
+    val own = when (id.last()) {
+        'E' -> "US"
+        'J' -> "JA"
+        'K' -> "KO"
+        'D' -> "DE"
+        'F' -> "FR"
+        'S' -> "ES"
+        'I' -> "IT"
+        // One release for every region ('A') and the rest: the cover of where the device is.
+        else -> if (java.util.Locale.getDefault().country in AMERICAS) "US" else "EN"
+    }
+    return listOf(own, "EN", "US", "JA").distinct().map { "https://art.gametdb.com/3ds/coverM/$it/$id.jpg" }
+}
+
+/**
+ * The product code ("CTR-P-ECRE") of the cartridge image [stream] starts, or null if it is not
+ * one. The image's header says at 0x120 where its first partition is, in units of 0x200 bytes,
+ * and that partition's header has the code at 0x150, sixteen characters padded with zeros.
+ */
+fun productCodeOf(stream: java.io.InputStream): String? = runCatching {
+    val input = java.io.DataInputStream(stream)
+    val head = ByteArray(0x200)
+    input.readFully(head)
+    if (String(head, 0x100, 4, Charsets.US_ASCII) != "NCSD") return null
+    val units = (0..3).fold(0L) { sum, i -> sum or ((head[0x120 + i].toLong() and 0xFF) shl (8 * i)) }
+    var left = units * 0x200 - head.size
+    if (left < 0 || left > (64L shl 20)) return null
+    while (left > 0) {
+        val skipped = input.skip(left)
+        if (skipped <= 0) return null
+        left -= skipped
+    }
+    val partition = ByteArray(0x200)
+    input.readFully(partition)
+    if (String(partition, 0x100, 4, Charsets.US_ASCII) != "NCCH") return null
+    String(partition, 0x150, 16, Charsets.US_ASCII).trimEnd('\u0000').takeIf { it.isNotBlank() }
+}.getOrNull()
+
 /** A port in the library. */
 data class Port(
     val dir: File,
@@ -69,22 +114,7 @@ data class Port(
      * characters that end the product code ("CTR-P-ECRE" -> "ECRE"), in a folder per language,
      * and the last character says which region the game was sold in.
      */
-    fun coverAddresses(): List<String> {
-        val id = productCode.substringAfterLast('-').uppercase()
-        if (id.length != 4 || !id.all { it.isLetterOrDigit() }) return emptyList()
-        val own = when (id.last()) {
-            'E' -> "US"
-            'J' -> "JA"
-            'K' -> "KO"
-            'D' -> "DE"
-            'F' -> "FR"
-            'S' -> "ES"
-            'I' -> "IT"
-            // One release for every region ('A') and the rest: the cover of where the device is.
-            else -> if (java.util.Locale.getDefault().country in AMERICAS) "US" else "EN"
-        }
-        return listOf(own, "EN", "US", "JA").distinct().map { "https://art.gametdb.com/3ds/coverM/$it/$id.jpg" }
-    }
+    fun coverAddresses(): List<String> = coverAddressesOf(productCode)
 
     val rom: File get() = File(dir, "rom.3ds")
     val saveFile: File get() = File(dir, "save.bin")
@@ -120,9 +150,6 @@ data class Port(
     companion object {
         /** Numbered slots the user saves to (besides the automatic one). */
         const val SLOTS = 10
-
-        /** Countries whose shops sold the American edition of a game. */
-        private val AMERICAS = setOf("US", "CA", "MX", "BR", "AR", "CL", "CO", "PE", "VE", "EC", "UY", "PY", "BO", "CR", "PA", "GT", "HN", "SV", "NI", "DO", "PR")
 
         /** Side, in pixels, from which an icon is taken to be the enlarged one. */
         const val ENLARGED_ICON = 96

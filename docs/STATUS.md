@@ -41,8 +41,12 @@ reverberación), el envolvente y el compresor.
 
 **Animación al generar un port.** Mientras se genera, un cartucho en blanco flota, se llena
 de gris de abajo arriba con el avance, le pasa un brillo y suben chispas a los lados
-(`Forge.kt`); desde que el port está en la biblioteca (última etapa) su etiqueta es la
-carátula del juego, y al terminar se asienta con un rebote. La pantalla no se apaga mientras
+(`Forge.kt`); su etiqueta es la carátula del juego desde el principio: al elegir el archivo
+se lee el código del juego de su cabecera (`productCodeOf`), se baja la carátula (si la
+opción de carátulas está activa; solo sale del dispositivo ese código) y se guarda en el
+port en cuanto existe. La carátula también se llena: gris y pálida por encima de lo hecho,
+a color por debajo. Al terminar se asienta con un rebote. Visto en el Thor: carátula puesta
+a los 3 s de elegir el archivo. La pantalla no se apaga mientras
 se genera. Un port generado otra vez conserva la carátula y los programas enlazados.
 
 Generar un port desde la app, visto en el Thor (dos veces): copia y lectura de sombreadores

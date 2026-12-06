@@ -10,6 +10,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,9 +32,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,8 +54,9 @@ private val BlankShape = RoundedCornerShape(topStart = 8.dp, topEnd = 18.dp, bot
 /**
  * A port being generated, as a blank cartridge that fills with a cartridge's grey from the bottom as the work goes
  * on: it floats, a light passes over what is filled and sparks rise beside it. When the
- * port is done it settles with a bounce; if it fails it stops where it was. Once the port is
- * in the library ([port]) the cartridge's label is the game's cover.
+ * port is done it settles with a bounce; if it fails it stops where it was. The cartridge's
+ * label is the game's cover as soon as it has been fetched, and it fills as well: grey above
+ * what is done, in its colours below.
  */
 @Composable
 fun Forging(generation: Generation, port: Port?, modifier: Modifier = Modifier) {
@@ -111,7 +121,45 @@ fun Forging(generation: Generation, port: Port?, modifier: Modifier = Modifier) 
                 Box(Modifier.width(32.dp).height(3.dp).clip(RoundedCornerShape(2.dp)).background(Ink.AccentEdge))
                 Spacer(Modifier.height(6.dp))
                 Box(Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(5.dp)).background(Color.White), contentAlignment = Alignment.Center) {
-                    if (port != null && generation.error == null) Cover(port, Modifier.fillMaxSize(), textSize = 22.sp)
+                    val cover = generation.cover
+                    val picture: (@Composable () -> Unit)? = when {
+                        generation.error != null -> null
+                        port != null -> ({ Cover(port, Modifier.fillMaxSize(), textSize = 22.sp) })
+                        cover != null -> ({
+                            Image(
+                                bitmap = remember(cover) { cover.asImageBitmap() },
+                                contentDescription = null,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop,
+                            )
+                        })
+                        else -> null
+                    }
+                    if (picture != null) {
+                        // The cover fills too: pale and grey where the work has not got to, in
+                        // its colours below that, with a bright line where the two meet.
+                        Box(
+                            Modifier.fillMaxSize()
+                                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                                .drawWithContent {
+                                    drawContent()
+                                    drawRect(Color.Gray, blendMode = BlendMode.Saturation)
+                                    drawRect(Color.White, alpha = 0.55f)
+                                }
+                        ) { picture() }
+                        Box(
+                            Modifier.fillMaxSize().drawWithContent {
+                                val top = size.height * (1f - filled)
+                                clipRect(top = top) { this@drawWithContent.drawContent() }
+                                if (working && filled < 1f) drawRect(
+                                    Color.White,
+                                    topLeft = Offset(0f, top - 1.dp.toPx()),
+                                    size = Size(size.width, 2.dp.toPx()),
+                                    alpha = 0.85f,
+                                )
+                            }
+                        ) { picture() }
+                    }
                     else Label(
                         when {
                             generation.error != null -> "!"
