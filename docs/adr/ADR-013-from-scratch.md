@@ -13,6 +13,15 @@ SDD §1.2 recommended integrating audited upstreams. The owner decided against u
 - The generated-code ABI is ours (ADR-003 is revised: SDD §18 `kitsune_game_*` API, not upstream's `RECOMP_ABI`).
 - Contributors must not copy upstream code. Note: the K3DS-000 audit session read parts of Pocket Native, Forge, Bergamota and 3dsrecomp source; people wanting strict clean-room separation should not rely on that session's author for implementation of the same subsystems without review.
 
+## Amendment 2026-12-06: reading upstream source for ideas
+The owner allowed reading Pocket Native's source to learn how it handles graphics. What does
+not change: nothing is copied, vendored or ported, and what Kitsu3DS does is written here from
+the idea. Pocket Native is Rust too, so the risk of a copy is real; to keep the distance, its
+source is read into descriptions of techniques in prose (no code, shaders or data layouts
+carried over), and the implementation is written from those descriptions and from the public
+hardware documentation. The clone is kept outside this repository. This covers Pocket Native
+only; the other projects named above stay as they were.
+
 ## Alternatives
 Upstream integration (ADR-002): faster, rejected by the owner.
 
