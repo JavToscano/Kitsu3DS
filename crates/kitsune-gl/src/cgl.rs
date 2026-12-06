@@ -53,6 +53,16 @@ unsafe impl Send for Context {}
 impl Context {
     /// Creates a core-profile context on the default graphics card.
     pub fn new() -> Result<Self, String> {
+        Self::create(std::ptr::null_mut())
+    }
+
+    /// Creates another context that shares this one's objects (programs, textures).
+    pub fn shared(&self) -> Result<Self, String> {
+        Self::create(self.0)
+    }
+
+    /// Creates a context; `share` is a live context whose objects it shares, or no context.
+    fn create(share: *mut c_void) -> Result<Self, String> {
         for profile in [PROFILE_GL4_CORE, PROFILE_GL3_CORE] {
             let attributes = [
                 PFA_OPENGL_PROFILE,
@@ -71,10 +81,9 @@ impl Context {
                 continue;
             }
             let mut context = std::ptr::null_mut();
-            // SAFETY: `pixel_format` was just returned by CGLChoosePixelFormat, a null share
-            // context is allowed, and `context` points at a live local.
-            let status =
-                unsafe { CGLCreateContext(pixel_format, std::ptr::null_mut(), &mut context) };
+            // SAFETY: `pixel_format` was just returned by CGLChoosePixelFormat, `share` is a
+            // live context or null (both allowed), and `context` points at a live local.
+            let status = unsafe { CGLCreateContext(pixel_format, share, &mut context) };
             // SAFETY: the pixel format is ours and no longer needed once the context exists (or
             // failed to).
             unsafe { CGLDestroyPixelFormat(pixel_format) };

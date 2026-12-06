@@ -36,8 +36,17 @@ ellos enlazando 21 programas.
   rechaza se borra y se hace de nuevo.
 - Medido en el Thor, mismo estado reanudado dos veces: primer cuadro 1981 ms → 76 ms;
   enlazar los 21 programas 1925 ms → 11 ms. Ocupan 356 KB.
-- **Lo que no arregla:** la primera vez que aparece un programa en la vida del port sigue
-  costando esos 90 ms. Cada escena nueva da su tirón una sola vez.
+- La primera vez que aparece un programa seguía costando esos 90 ms: jugando, al empezar
+  un combate hubo cuadros de 1300, 1978 y 514 ms, casi todo enlazando. Ahora los programas
+  nuevos se enlazan en dos hilos aparte, cada uno con un contexto que comparte los objetos
+  del renderizador (`kitsune-gl`, `compiler.rs`, `Renderer::link_in_background`), y mientras
+  uno no está listo **sus dibujos no se hacen**: algo puede tardar unas décimas en verse la
+  primera vez, en vez de pararse todo. Solo la app lo activa (`KITSUNE_LINK_HERE` lo
+  desactiva); la herramienta de desarrollo sigue enlazando en el sitio, porque lo que se
+  dibuja así depende del tiempo y no se puede comparar.
+- Medido en el Thor, mismo estado reanudado **sin nada guardado**: primer cuadro 61 ms (antes
+  1981) y velocidad 1,0 desde el primer intervalo de 2 s (antes 0,03). Imagen mirada después:
+  correcta; los 21 programas quedaron guardados. Jugando por transiciones nuevas: **Pendiente**.
 - El perfil de `kitsune-gpu` tiene etapas nuevas (enlace de programas, subida de texturas,
   dibujo en la tarjeta, lectura de archivos del juego).
 

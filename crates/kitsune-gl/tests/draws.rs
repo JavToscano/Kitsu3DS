@@ -290,6 +290,44 @@ fn host<'a>(program: &'a Arc<VertexProgram>, inputs: &'a [f32]) -> HostVertices<
 }
 
 #[test]
+fn programs_linked_in_the_background_arrive_and_draw() {
+    let dir = std::env::temp_dir().join(format!("kitsune-gl-late-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut r = Renderer::headless_with(1, false).expect("an OpenGL context");
+    let kept = r.keep_programs(&dir);
+    assert!(r.link_in_background());
+    r.bind_color(COLOR, W, H, Some(&vec![[0; 4]; W * H]));
+    r.bind_depth(None, None);
+    let fragment = flat(21);
+    let left = quad(-1.0, 0.0, 0.5);
+    let (coloured, vertex) = (coloured(22), passing(22));
+    let right = corners(0.0, 1.0, [0.0; 2], [0.0, 0.0, 1.0, 1.0]);
+    // The draws are left out until their programs are there; then both halves are drawn.
+    let started = std::time::Instant::now();
+    loop {
+        r.draw(&draw(&fragment, &[[1.0, 0.0, 0.0, 1.0]], &left));
+        let mut d = draw(&coloured, &[], &[]);
+        d.host = Some(host(&vertex, &right));
+        r.draw(&d);
+        let pixels = r.read_color();
+        let count = |colour: [u8; 4]| pixels.iter().filter(|px| **px == colour).count();
+        if count([255, 0, 0, 255]) == W * H / 2 && count([0, 0, 255, 255]) == W * H / 2 {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the programs never arrived"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // What the other threads linked is kept like the rest.
+    if kept {
+        assert_eq!(std::fs::read_dir(&dir).map_or(0, |d| d.count()), 2);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn linked_programs_are_kept_and_taken_back() {
     let dir = std::env::temp_dir().join(format!("kitsune-gl-kept-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -43,6 +43,11 @@ device. That compiler does not exist; today the game's code runs in the interpre
   kept one is taken back in under a millisecond. A file the driver refuses (another driver
   version) is deleted and made again. Translated game code is not kept: translating costs
   milliseconds per session (ADR-016).
+- A program that is not in the port yet is linked on another thread (two of them, each with
+  a context that shares the renderer's objects) and the draws that need it are left out
+  until it is there. The alternative, linking where the draw is, stopped the game for one
+  to two seconds whenever a scene brought its twenty programs. What is left out shows a
+  moment late, once in the life of a port.
 - Per game, the user chooses how the two screens are laid out. "Automático" (the default) is
   one screen on each display where there are two and stacked otherwise; any other choice is
   obeyed on a device with two displays too, with the whole game on one of them.
@@ -110,6 +115,10 @@ device. That compiler does not exist; today the game's code runs in the interpre
   1981 ms the first time (1925 of them linking 21 programs) and 76 ms the second (11 ms for
   the 21 programs taken from the port, 356 KB of files). `kitsune-gl` test: programs are
   kept, taken back with the same pixels, and a spoiled file is made again.
+- AYN Thor, linking on other threads: the same state resumed with nothing kept, first frame
+  61 ms and full speed from the first two seconds; the picture looked at afterwards is right
+  and the 21 programs are in the port. `kitsune-gl` test: draws are left out until their
+  programs arrive, then drawn, and the programs are kept. Play through new scenes: Pending.
 - AYN Thor, layout: with "Apiladas", 1x and touch controls "Siempre" both screens and the
   controls are on one display at the console's resolution (looked at); before, a device with
   two displays ignored the layout and the touch controls.

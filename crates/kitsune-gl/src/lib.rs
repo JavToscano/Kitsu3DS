@@ -13,6 +13,7 @@
 
 #[cfg(target_os = "macos")]
 mod cgl;
+mod compiler;
 #[cfg(target_os = "android")]
 mod egl;
 #[cfg(target_os = "android")]
@@ -336,8 +337,35 @@ struct KeptPrograms {
     tag: String,
 }
 
+/// How many threads link programs in the background.
+#[cfg(any(target_os = "macos", target_os = "android"))]
+const COMPILERS: usize = 2;
+
 /// What a kept program's file starts with, before the driver's format number and its bytes.
 const KEPT_MAGIC: &[u8; 8] = b"KITSUPB1";
+
+/// Keeps the linked `program` of `gl`, whose context is current, in `file`.
+pub(crate) fn keep_program(gl: &glow::Context, file: &std::path::Path, program: glow::Program) {
+    // SAFETY: the context is current and the program is a linked program of it.
+    let Some(binary) = (unsafe { gl.get_program_binary(program) }) else {
+        return;
+    };
+    // SAFETY: the context is current; reading the error flag clears what a driver that
+    // gives no programs back left there.
+    unsafe { while gl.get_error() != glow::NO_ERROR {} }
+    if binary.buffer.is_empty() {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(12 + binary.buffer.len());
+    bytes.extend_from_slice(KEPT_MAGIC);
+    bytes.extend_from_slice(&binary.format.to_le_bytes());
+    bytes.extend_from_slice(&binary.buffer);
+    // Written beside the file and renamed, so that a file is whole or absent.
+    let partial = file.with_extension("partial");
+    if std::fs::write(&partial, bytes).is_ok() {
+        let _ = std::fs::rename(&partial, file);
+    }
+}
 
 /// What draws whose vertices are shaded here ([`Draw::host`]) are made with.
 struct Host {
@@ -394,6 +422,12 @@ pub struct Renderer {
     dump: Option<std::path::PathBuf>,
     /// Where linked programs are kept from one run to the next ([`Renderer::keep_programs`]).
     kept_programs: Option<KeptPrograms>,
+    /// Contexts that share this one's objects and nobody uses yet.
+    spare_contexts: Vec<compiler::Enter>,
+    /// Where programs are linked while drawing goes on ([`Renderer::link_in_background`]),
+    /// and those asked for that have not arrived.
+    compiler: Option<compiler::Compiler>,
+    awaited: std::collections::HashSet<compiler::Key>,
     vertex_shader: Option<glow::Shader>,
     vertex_array: Option<glow::VertexArray>,
     vertex_buffer: Option<glow::Buffer>,
@@ -492,7 +526,23 @@ impl Renderer {
                 Profile::Desktop
             };
             let _ = outputs;
-            let renderer = Self::new(gl, Box::new(move || context.make_current()), profile, scale);
+            let spare = (0..COMPILERS)
+                .filter_map(|_| context.shared().ok())
+                .map(|shared| {
+                    Box::new(move || {
+                        shared.make_current();
+                        // SAFETY: the context was made current on this thread just above, and
+                        // the loader returns addresses of the OpenGL framework's functions.
+                        let gl = unsafe {
+                            glow::Context::from_loader_function_cstr(cgl::Context::function)
+                        };
+                        (gl, Box::new(shared) as Box<dyn std::any::Any>)
+                    }) as compiler::Enter
+                });
+            let spare: Vec<_> = spare.collect();
+            let mut renderer =
+                Self::new(gl, Box::new(move || context.make_current()), profile, scale);
+            renderer.spare_contexts = spare;
             // Whichever thread draws first takes the context.
             cgl::Context::release();
             Ok(renderer)
@@ -514,12 +564,27 @@ impl Renderer {
                 )),
                 None => None,
             };
+            let spare = (0..COMPILERS)
+                .filter_map(|_| context.shared().ok())
+                .map(|shared| {
+                    Box::new(move || {
+                        shared.make_current();
+                        // SAFETY: the context was made current on this thread just above, and
+                        // the loader returns addresses of the OpenGL ES library's functions.
+                        let gl = unsafe {
+                            glow::Context::from_loader_function_cstr(egl::Context::function)
+                        };
+                        (gl, Box::new(shared) as Box<dyn std::any::Any>)
+                    }) as compiler::Enter
+                });
+            let spare: Vec<_> = spare.collect();
             let mut renderer = Self::new(
                 gl,
                 Box::new(move || context.make_current()),
                 Profile::Es3,
                 scale,
             );
+            renderer.spare_contexts = spare;
             renderer.presenter = presenter;
             renderer.outputs = outputs;
             // Whichever thread draws first takes the context.
@@ -563,6 +628,9 @@ impl Renderer {
             outputs: None,
             dump: std::env::var_os("KITSUNE_GL_DUMP_SHADERS").map(Into::into),
             kept_programs: None,
+            spare_contexts: Vec::new(),
+            compiler: None,
+            awaited: std::collections::HashSet::new(),
             vertex_shader: None,
             vertex_array: None,
             vertex_buffer: None,
@@ -923,6 +991,56 @@ impl Renderer {
         self.linked(program)
     }
 
+    /// From now on programs are linked on other threads, and a draw whose program is not
+    /// there yet is left out instead of waiting for it: something appears a moment late the
+    /// first time, where otherwise everything would stop. Returns whether that is possible
+    /// here. What is drawn then depends on timing, so tools that compare results do without.
+    pub fn link_in_background(&mut self) -> bool {
+        if self.compiler.is_none() {
+            self.compiler = compiler::Compiler::spawn(std::mem::take(&mut self.spare_contexts));
+        }
+        self.compiler.is_some()
+    }
+
+    /// Takes in the programs the other threads have finished.
+    fn arrivals(&mut self) {
+        while let Some((key, program)) = self.compiler.as_ref().and_then(|c| c.finished()) {
+            self.awaited.remove(&key);
+            match key {
+                compiler::Key::Plain(id) => {
+                    let linked = program.and_then(|p| self.linked(p));
+                    self.programs.insert(id, linked);
+                }
+                compiler::Key::Host(vertex, fragment, same_side) => {
+                    let linked = program.and_then(|p| self.host_linked(p));
+                    if let Some(host) = self.host.as_mut() {
+                        host.programs.insert((vertex, fragment, same_side), linked);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Asks the other threads for a program, once. Returns whether they will make it.
+    fn ask(
+        &mut self,
+        key: compiler::Key,
+        file: Option<std::path::PathBuf>,
+        stages: Vec<(u32, String)>,
+    ) -> bool {
+        if self.awaited.contains(&key) {
+            return true;
+        }
+        let asked = self
+            .compiler
+            .as_ref()
+            .is_some_and(|c| c.make(compiler::Job { key, stages, file }));
+        if asked {
+            self.awaited.insert(key);
+        }
+        asked
+    }
+
     /// Keeps linked programs in files under `dir` from now on, and takes from there those
     /// linked before by this driver. Returns whether the driver can give programs back.
     pub fn keep_programs(&mut self, dir: &std::path::Path) -> bool {
@@ -1010,24 +1128,7 @@ impl Renderer {
 
     /// Keeps the linked `program` in `file`.
     fn keep(&self, file: &std::path::Path, program: glow::Program) {
-        // SAFETY: the context is current and the program is a linked program of it.
-        let Some(binary) = (unsafe { self.gl.get_program_binary(program) }) else {
-            return;
-        };
-        // SAFETY: as in `load_kept`.
-        unsafe { while self.gl.get_error() != glow::NO_ERROR {} }
-        if binary.buffer.is_empty() {
-            return;
-        }
-        let mut bytes = Vec::with_capacity(12 + binary.buffer.len());
-        bytes.extend_from_slice(KEPT_MAGIC);
-        bytes.extend_from_slice(&binary.format.to_le_bytes());
-        bytes.extend_from_slice(&binary.buffer);
-        // Written beside the file and renamed, so that a file is whole or absent.
-        let partial = file.with_extension("partial");
-        if std::fs::write(&partial, bytes).is_ok() {
-            let _ = std::fs::rename(&partial, file);
-        }
+        keep_program(&self.gl, file, program);
     }
 
     /// Where the uniforms of a draw's linked program are, with its texture units set.
@@ -1084,20 +1185,61 @@ impl Renderer {
             return known.clone();
         }
         let linking = std::time::Instant::now();
+        if self.compiler.is_some() {
+            // A kept program is there at once; any other is made elsewhere, and until it
+            // arrives its draws are left out.
+            let header = self.host.as_ref()?.header.clone();
+            let file = self.host_file(&header, d, h);
+            if let Some(program) = file.as_deref().and_then(|f| self.load_kept(f)) {
+                let linked = self.host_linked(program);
+                self.host.as_mut()?.programs.insert(key, linked.clone());
+                kitsune_gpu::pica::spent(kitsune_gpu::pica::PROGRAM_LINK, linking);
+                return linked;
+            }
+            let define = if h.same_side {
+                format!("#define {SAME_SIDE_DEFINE}\n")
+            } else {
+                String::new()
+            };
+            let mut stages = vec![(
+                glow::VERTEX_SHADER,
+                format!("{header}{define}{}", h.program.source),
+            )];
+            if h.same_side {
+                stages.push((glow::GEOMETRY_SHADER, format!("{header}{SAME_SIDE_SHADER}")));
+            }
+            stages.push((
+                glow::FRAGMENT_SHADER,
+                format!("{header}{}", d.program.fragment),
+            ));
+            if self.ask(compiler::Key::Host(key.0, key.1, key.2), file, stages) {
+                return None;
+            }
+        }
         let linked = self.link_host(d, h);
         kitsune_gpu::pica::spent(kitsune_gpu::pica::PROGRAM_LINK, linking);
         self.host.as_mut()?.programs.insert(key, linked.clone());
         linked
     }
 
-    fn link_host(&mut self, d: &Draw<'_>, h: &HostVertices<'_>) -> Option<HostLinked> {
-        let header = self.host.as_ref()?.header.clone();
-        let file = self.kept_file(&[
-            &header,
+    /// The file the program of a draw whose vertices are shaded here is kept in.
+    fn host_file(
+        &self,
+        header: &str,
+        d: &Draw<'_>,
+        h: &HostVertices<'_>,
+    ) -> Option<std::path::PathBuf> {
+        self.kept_file(&[
+            header,
             if h.same_side { SAME_SIDE_SHADER } else { "" },
             &h.program.source,
             &d.program.fragment,
-        ]);
+        ])
+    }
+
+    fn link_host(&mut self, d: &Draw<'_>, h: &HostVertices<'_>) -> Option<HostLinked> {
+        let header = self.host.as_ref()?.header.clone();
+        let file = self.host_file(&header, d, h);
         if let Some(program) = file.as_deref().and_then(|f| self.load_kept(f)) {
             return self.host_linked(program);
         }
@@ -1801,6 +1943,7 @@ impl Renderer {
         if self.draws.is_multiple_of(512) {
             self.collect_textures();
         }
+        self.arrivals();
         let host = match &d.host {
             Some(h) => match self.host_program(d, h) {
                 Some(linked) => Some((h, linked)),
@@ -1811,6 +1954,36 @@ impl Renderer {
         let linked = match &host {
             Some((_, host)) => host.linked.clone(),
             None => {
+                if !self.programs.contains_key(&d.program.id) {
+                    let linking = std::time::Instant::now();
+                    if self.compiler.is_some() {
+                        let file =
+                            self.kept_file(&[&self.header, VERTEX_SHADER, &d.program.fragment]);
+                        let kept = file.as_deref().and_then(|f| self.load_kept(f));
+                        match kept {
+                            Some(program) => {
+                                let linked = self.linked(program);
+                                self.programs.insert(d.program.id, linked);
+                            }
+                            None => {
+                                let stages = vec![
+                                    (
+                                        glow::VERTEX_SHADER,
+                                        format!("{}{VERTEX_SHADER}", self.header),
+                                    ),
+                                    (
+                                        glow::FRAGMENT_SHADER,
+                                        format!("{}{}", self.header, d.program.fragment),
+                                    ),
+                                ];
+                                if self.ask(compiler::Key::Plain(d.program.id), file, stages) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    kitsune_gpu::pica::spent(kitsune_gpu::pica::PROGRAM_LINK, linking);
+                }
                 if !self.programs.contains_key(&d.program.id) {
                     let linking = std::time::Instant::now();
                     let linked = self.link(d.program.id, &d.program.fragment);

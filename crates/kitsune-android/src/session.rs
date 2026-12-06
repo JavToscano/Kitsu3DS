@@ -340,6 +340,11 @@ impl Machine {
                     if let Some(port) = config.rom.parent() {
                         r.keep_programs(&port.join("programs"));
                     }
+                    // And one never linked before is linked on another thread while the game
+                    // goes on (`KITSUNE_LINK_HERE` keeps it on this one, to compare).
+                    if std::env::var_os("KITSUNE_LINK_HERE").is_none() {
+                        r.link_in_background();
+                    }
                     let name = format!("OpenGL {scale}x · {}", r.description());
                     let shared = kitsune_gl::Shared::new(r);
                     (
