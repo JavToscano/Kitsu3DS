@@ -346,7 +346,7 @@ mod tests {
         let header = reg | 0xF << 16 | (values.len() as u32 - 1) << 20 | 1 << 31;
         let mut words = vec![values[0], header];
         words.extend_from_slice(&values[1..]);
-        if words.len() % 2 != 0 {
+        if !words.len().is_multiple_of(2) {
             words.push(0);
         }
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -394,7 +394,8 @@ mod tests {
     /// A shader file with one vertex program: `o0 = v0; end`, position from `o0`.
     fn shader() -> Vec<u8> {
         let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|w| w.to_le_bytes()).collect() };
-        let mov = (0x13 << 26) | (0 << 21) | (0 << 12);
+        // MOV from input register 0 to output register 0, with descriptor 0.
+        let mov = 0x13 << 26;
         let mut file = b"DVLB".to_vec();
         // One entry, 68 bytes on; then DVLP: code at 40 (2 words), descriptors at 48 (1).
         file.extend(words(&[1, 68]));
@@ -415,7 +416,7 @@ mod tests {
     fn a_shader_file_gives_its_vertex_program_with_the_constants_of_a_mesh() {
         let mut data = vec![0xEE; 8];
         data.extend(shader());
-        while data.len() % 4 != 0 {
+        while !data.len().is_multiple_of(4) {
             data.push(0xEE);
         }
         // A mesh's list: the boolean constants, then something else.
