@@ -283,10 +283,13 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
         private const val HINT_MILLIS = 50L
 
         /**
-         * The time the system is asked to fit a frame's work in: a little under the 16.7 ms a
-         * frame lasts, so that a frame that fits does so with room.
+         * The time the system is asked to fit a frame's work in: half of the 16.7 ms a frame
+         * lasts. Asked for a little under the whole frame (15 ms, as it was at first), the
+         * system leaves the processor at a clock where a usual frame just fits, and the frame
+         * that costs twice as much (a race's start, many karts in view) comes out late before
+         * the clock has gone up.
          */
-        private const val FRAME_NANOS = 15_000_000L
+        private const val FRAME_NANOS = 8_333_333L
 
         private fun direct(bytes: Int): ByteBuffer =
             ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder())
