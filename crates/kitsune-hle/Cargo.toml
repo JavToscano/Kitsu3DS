@@ -15,6 +15,7 @@ kitsune-memory = { path = "../kitsune-memory" }
 
 [dev-dependencies]
 kitsune-arm = { path = "../kitsune-arm" }
+kitsune-formats = { path = "../kitsune-formats", features = ["fixtures"] }
 kitsune-gl = { path = "../kitsune-gl" }
 
 # The window and the sound of the `play` example are for desktops; on Android the examples that

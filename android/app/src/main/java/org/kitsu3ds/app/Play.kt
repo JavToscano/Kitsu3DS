@@ -29,6 +29,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -51,7 +53,10 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -173,6 +178,97 @@ fun rememberStatus(state: AppState, session: GameSession): SessionStatus {
     return status
 }
 
+/**
+ * The cheats of a game: those written are turned on and off, and the list is written or pasted
+ * as text (a name between square brackets, then its lines of two words of eight digits).
+ */
+@Composable
+fun CheatsMenu(session: GameSession, onBack: () -> Unit) {
+    val port = session.port
+    var text by remember(port.dir) { mutableStateOf(port.cheatsText()) }
+    var on by remember(port.dir) { mutableStateOf(port.cheatsOn()) }
+    var editing by remember(port.dir) { mutableStateOf(text.isBlank()) }
+    val cheats = remember(text) { port.cheatsOf(text) }
+    fun keep() {
+        port.saveCheats(text, on.intersect(cheats.map { it.first }.toSet()))
+        session.applyCheats()
+    }
+    Label("Trucos", size = 16.sp, weight = FontWeight.SemiBold)
+    if (editing) {
+        val field = RoundedCornerShape(10.dp)
+        Label("Escribe o pega los códigos: el nombre entre corchetes y debajo sus líneas.", size = 12.sp, color = Ink.Soft)
+        Box(Modifier.fillMaxWidth().height(180.dp).background(Color.White, field).border(1.dp, Ink.Line, field).padding(10.dp)) {
+            if (text.isEmpty()) Label("[Vidas infinitas]\n0XXXXXXX YYYYYYYY", color = Ink.Soft)
+            BasicTextField(
+                value = text,
+                onValueChange = { text = it },
+                textStyle = TextStyle(color = Ink.Text, fontSize = 13.sp, fontFamily = FontFamily.Monospace),
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        PrimaryButton("Guardar la lista", Modifier.fillMaxWidth()) {
+            keep()
+            editing = false
+        }
+    } else {
+        if (cheats.isEmpty()) Label("No hay trucos escritos para este juego.", color = Ink.Soft)
+        for ((name, _) in cheats) {
+            OutlineButton((if (name in on) "Activado · " else "Apagado · ") + name, Modifier.fillMaxWidth(), selected = name in on) {
+                on = if (name in on) on - name else on + name
+                keep()
+            }
+        }
+        OutlineButton("Editar la lista", Modifier.fillMaxWidth()) { editing = true }
+        Label("Los códigos escriben en la memoria del juego en cada cuadro; uno equivocado puede colgarlo. Un truco apagado deja de escribir, pero lo que ya cambió se queda.", size = 12.sp, color = Ink.Soft)
+    }
+    OutlineButton("Volver", Modifier.fillMaxWidth(), onClick = onBack)
+}
+
+/**
+ * The system's keyboard: the game waits for a text (a name, a message) and the device's own
+ * keyboard writes it. The game goes on running behind, as on the console.
+ */
+@Composable
+fun KeyboardDialog(session: GameSession, request: KeyboardRequest) {
+    var text by remember(request) { mutableStateOf(request.initial.take(request.most)) }
+    // Answered once: the request stays on screen until the next status read takes it away.
+    var answered by remember(request) { mutableStateOf(false) }
+    val enough = request.empty || text.isNotBlank()
+    val field = RoundedCornerShape(10.dp)
+    Box(Modifier.fillMaxSize().background(Color(0x99000000)).pressable(RoundedCornerShape(0.dp)) { }, contentAlignment = Alignment.Center) {
+        Card(Modifier.padding(24.dp).widthIn(max = 420.dp), padding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Label("El juego pide un texto", size = 16.sp, weight = FontWeight.SemiBold)
+                Box(Modifier.fillMaxWidth().background(Color.White, field).border(1.dp, Ink.Line, field).padding(horizontal = 12.dp, vertical = 12.dp)) {
+                    if (text.isEmpty()) Label(request.hint.ifEmpty { "Escribe aquí" }, color = Ink.Soft, maxLines = 1)
+                    BasicTextField(
+                        value = text,
+                        onValueChange = { typed ->
+                            val kept = if (request.digits) typed.filter { it.isDigit() } else typed
+                            text = (if (request.lines) kept else kept.replace("\n", "")).take(request.most)
+                        },
+                        singleLine = !request.lines,
+                        textStyle = TextStyle(color = Ink.Text, fontSize = 16.sp, fontFamily = KitsuFont),
+                        keyboardOptions = KeyboardOptions(keyboardType = if (request.digits) KeyboardType.Number else KeyboardType.Text),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Label("${text.length} de ${request.most}", size = 12.sp, color = Ink.Soft)
+                PrimaryButton("Aceptar", Modifier.fillMaxWidth(), enabled = enough && !answered) {
+                    answered = true
+                    session.answerKeyboard(text)
+                }
+                if (request.cancel) OutlineButton("Cancelar", Modifier.fillMaxWidth()) {
+                    if (!answered) {
+                        answered = true
+                        session.answerKeyboard(null)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** The line under the toolbar: speed when it is not the console's (the device cannot keep up, or fast forward is on), and save/load results. */
 fun statusLine(status: SessionStatus): String? = when {
     status.reading != null -> "Leyendo los sombreadores del juego: ${status.reading.first} de ${status.reading.second}…"
@@ -257,6 +353,7 @@ fun PlayScreen(state: AppState, session: GameSession) {
             }
         }
         if (menu) PauseMenu(state, session) { menu = false }
+        status.keyboard?.let { KeyboardDialog(session, it) }
     }
 }
 
@@ -443,7 +540,7 @@ fun SidewaysControls(session: GameSession) {
 /** The pause menu: the game is paused while it is open. */
 @Composable
 fun PauseMenu(state: AppState, session: GameSession, onClose: () -> Unit) {
-    var picking by remember { mutableIntStateOf(0) } // 0 menu, 1 save to a slot, 2 load a slot
+    var picking by remember { mutableIntStateOf(0) } // 0 menu, 1 save to a slot, 2 load a slot, 3 cheats
     val slots = remember(picking) { session.port.slots() }
     Box(Modifier.fillMaxSize().background(Color(0x99000000)).pressable(RoundedCornerShape(0.dp), onClick = onClose), contentAlignment = Alignment.Center) {
         Card(Modifier.padding(24.dp).widthIn(max = 420.dp), padding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {
@@ -454,12 +551,17 @@ fun PauseMenu(state: AppState, session: GameSession, onClose: () -> Unit) {
                         PrimaryButton("Seguir jugando", Modifier.fillMaxWidth(), icon = Icons.Play, onClick = onClose)
                         OutlineButton("Guardar estado en una ranura", Modifier.fillMaxWidth()) { picking = 1 }
                         OutlineButton("Cargar un estado", Modifier.fillMaxWidth()) { picking = 2 }
+                        OutlineButton("Trucos", Modifier.fillMaxWidth()) { picking = 3 }
                         OutlineButton("Salir a la biblioteca", Modifier.fillMaxWidth()) {
                             onClose()
                             state.stop()
                         }
                         Label("Al salir se guarda un estado automático para reanudar. La partida guardada dentro del juego se conserva aparte.", size = 12.sp, color = Ink.Soft)
+                        state.library.modsDir(session.port)?.let {
+                            Label("Mods: los archivos puestos en ${it.path}/romfs, con la misma ruta que los del juego, se leen en su lugar al iniciarlo.", size = 12.sp, color = Ink.Soft)
+                        }
                     }
+                    3 -> CheatsMenu(session) { picking = 0 }
                     else -> {
                         Label(if (picking == 1) "Guardar en…" else "Cargar…", size = 16.sp, weight = FontWeight.SemiBold)
                         for (slot in 1..Port.SLOTS) {

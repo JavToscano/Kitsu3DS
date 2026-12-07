@@ -32,6 +32,7 @@ pub mod apt;
 pub mod audio;
 pub mod cecd;
 pub mod cfg;
+pub mod cheats;
 pub mod dsp;
 pub mod errf;
 pub mod fs;
@@ -39,6 +40,7 @@ pub mod gsp;
 pub mod hid;
 pub mod mic;
 pub mod mii;
+pub mod mods;
 pub mod ndm;
 pub mod ptm;
 pub mod ro;
@@ -117,11 +119,14 @@ pub fn register_all_with_save(
         audio,
         save_file,
         None,
+        None,
     );
 }
 
 /// Like [`register_all_with_save`], and renders 3D with `renderer` (the host's graphics
-/// hardware) instead of the software rasteriser when one is given.
+/// hardware) instead of the software rasteriser when one is given; `keyboard` is where the
+/// system's keyboard asks for its text (see [`apt::Keyboard`]), and without one it types a
+/// name itself.
 #[allow(clippy::too_many_arguments)]
 pub fn register_all_with_renderer(
     kernel: &mut Kernel,
@@ -132,8 +137,12 @@ pub fn register_all_with_renderer(
     audio: Option<audio::SharedAudio>,
     save_file: Option<std::path::PathBuf>,
     renderer: Option<Box<dyn kitsune_gpu::pica::hw::Backend>>,
+    keyboard: Option<apt::SharedKeyboard>,
 ) {
     let mut apt = Apt::new();
+    if let Some(keyboard) = keyboard {
+        apt.set_keyboard(keyboard);
+    }
     if let Some(font) = shared_font {
         apt.set_shared_font(font);
     }

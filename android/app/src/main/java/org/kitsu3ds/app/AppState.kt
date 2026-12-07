@@ -291,13 +291,13 @@ class AppState(private val context: Context) {
         val began = android.os.SystemClock.uptimeMillis()
         val played = library.save(port, port.settings.copy(lastPlayed = System.currentTimeMillis()))
         thread(name = "kitsu-start") {
-            val result = GameSession.start(played, library.sharedFont, resume)
+            val result = GameSession.start(played, library.sharedFont, resume, library.modsDir(played))
             // The game is shown once the cartridge is in, however soon it was ready.
             val left = (INSERT_MILLIS - (android.os.SystemClock.uptimeMillis() - began)).coerceAtLeast(0)
             main.postDelayed({
                 starting = false
                 inserting = null
-                result.onSuccess { session = it; it.hintLoad(context); it.followMotion(context) }
+                result.onSuccess { session = it; it.hintLoad(context); it.followMotion(context); it.applyCheats() }
                 result.onFailure { message = "No se pudo iniciar ${port.title}: ${it.message}" }
                 refresh()
             }, left)

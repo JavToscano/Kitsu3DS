@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use kitsune_formats::SeekSource;
 use kitsune_hle::RomImage;
+use kitsune_hle::apt::{KeyboardRequest, SharedKeyboard};
 use kitsune_hle::audio::{Playback, SharedAudio};
+use kitsune_hle::cheats::{self, Cheat};
 use kitsune_hle::gsp::{SharedFrames, TICKS_PER_FRAME};
 use kitsune_hle::hid::InputScript;
 use kitsune_kernel::{Kernel, KernelConfig, RunOutcome};
@@ -29,6 +31,9 @@ pub struct Config {
     pub save_file: Option<PathBuf>,
     /// A saved state to resume from.
     pub state: Option<PathBuf>,
+    /// A folder of the user's whose `romfs` holds files read in place of the game's
+    /// ([`kitsune_hle::mods`]).
+    pub mods: Option<PathBuf>,
     /// Internal resolution as a multiple of the console's, drawn with OpenGL; 0 draws in
     /// software at the console's resolution.
     pub scale: usize,
@@ -95,6 +100,8 @@ struct Control {
     speed: u32,
     save: Option<PathBuf>,
     load: Option<PathBuf>,
+    /// A new list of cheats to run from now on, until the emulation takes it.
+    cheats: Option<Vec<Cheat>>,
     quit: bool,
 }
 
@@ -106,6 +113,7 @@ pub struct Session {
     audio: SharedAudio,
     playback: Mutex<(Playback, Vec<f32>)>,
     status: Arc<Mutex<Status>>,
+    keyboard: SharedKeyboard,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -121,14 +129,16 @@ impl Session {
         let outputs = kitsune_gl::Outputs::default();
         let audio = SharedAudio::default();
         let status = Arc::new(Mutex::new(Status::default()));
+        let keyboard = SharedKeyboard::default();
         let (loaded, wait) = mpsc::channel();
         let thread = {
-            let (control, frames, outputs, audio, status) = (
+            let (control, frames, outputs, audio, status, keyboard) = (
                 control.clone(),
                 frames.clone(),
                 outputs.clone(),
                 audio.clone(),
                 status.clone(),
+                keyboard.clone(),
             );
             std::thread::Builder::new()
                 .name("emulation".into())
@@ -140,7 +150,7 @@ impl Session {
                     }
                     // Everything is built here: the kernel and the OpenGL context stay on the
                     // thread that uses them.
-                    let machine = match Machine::load(&config, &frames, outputs, audio) {
+                    let machine = match Machine::load(&config, &frames, outputs, audio, keyboard) {
                         Ok(machine) => {
                             if let Ok(mut s) = status.lock() {
                                 s.renderer = machine.renderer.clone();
@@ -168,6 +178,7 @@ impl Session {
                 audio,
                 playback: Mutex::new((Playback::new(audio_rate), Vec::new())),
                 status,
+                keyboard,
                 thread: Some(thread),
             }),
             Ok(Err(e)) => Err(e),
@@ -272,6 +283,29 @@ impl Session {
         }
     }
 
+    /// Sets the cheats that run once a frame from now on: `list` in the form
+    /// [`kitsune_hle::cheats::parse`] reads. An empty list stops them all.
+    pub fn set_cheats(&self, list: &str) {
+        if let Ok(mut c) = self.control.lock() {
+            c.cheats = Some(cheats::parse(list));
+        }
+    }
+
+    /// What the system's keyboard is asking for, while the game waits for a text.
+    pub fn keyboard_request(&self) -> Option<KeyboardRequest> {
+        self.keyboard.lock().ok()?.request.clone()
+    }
+
+    /// Answers the system's keyboard: the text, or `None` for giving up. The request stays
+    /// if the game does not take the answer (an empty text where one is needed).
+    pub fn answer_keyboard(&self, text: Option<String>) {
+        if let Ok(mut keyboard) = self.keyboard.lock()
+            && keyboard.request.take().is_some()
+        {
+            keyboard.answer = Some(text);
+        }
+    }
+
     /// The emulation thread's number and the longest a frame's work has taken, in
     /// microseconds, since this was last called (0 if no frame ran).
     pub fn take_work(&self) -> (u32, u32) {
@@ -308,6 +342,8 @@ struct Machine {
     programs: Option<kitsune_gl::Shared>,
     /// The port's directory.
     port: Option<PathBuf>,
+    /// The cheats that run after every frame.
+    cheats: Vec<Cheat>,
 }
 
 /// What the profile and the translator had counted after the frame before
@@ -355,6 +391,7 @@ impl Machine {
         frames: &SharedFrames,
         outputs: kitsune_gl::Outputs,
         audio: SharedAudio,
+        keyboard: SharedKeyboard,
     ) -> Result<Self, String> {
         let open = || {
             std::fs::File::open(&config.rom)
@@ -365,7 +402,19 @@ impl Machine {
         let source = Arc::new(open()?);
         let ncch = crate::loader::executable(&*source)?;
         let romfs = ncch.romfs(&*source).map_err(|e| e.to_string())?;
-        let mut rom = RomImage::new(source.clone(), romfs.level3_offset, romfs.level3_size);
+        let layered = config
+            .mods
+            .as_deref()
+            .and_then(|folder| kitsune_hle::mods::Layered::over(source.clone(), &romfs, folder));
+        let (mut rom, replaced) = match layered {
+            Some((layered, size, count)) => {
+                (RomImage::new(layered, romfs.level3_offset, size), count)
+            }
+            None => (
+                RomImage::new(source.clone(), romfs.level3_offset, romfs.level3_size),
+                0,
+            ),
+        };
         if let Some((offset, size)) = ncch.exefs(&*source).ok().and_then(|e| e.file_range("icon")) {
             rom = rom.with_icon(offset, size);
         }
@@ -419,6 +468,7 @@ impl Machine {
             Some(audio),
             config.save_file.clone(),
             backend,
+            Some(keyboard),
         );
         let mut memory = process.memory;
         kernel.install(&mut memory).map_err(|e| e.to_string())?;
@@ -435,9 +485,14 @@ impl Machine {
             memory,
             input,
             frame: 0,
-            renderer,
+            // Shown to the user with how 3D is drawn: that their files are being read.
+            renderer: match replaced {
+                0 => renderer,
+                count => format!("{renderer} · {count} archivos del juego reemplazados"),
+            },
             programs,
             port: config.rom.parent().map(Path::to_path_buf),
+            cheats: Vec::new(),
         };
         if let Some(state) = &config.state {
             machine.load_state(state)?;
@@ -519,7 +574,7 @@ impl Machine {
         let mut worked = Duration::ZERO;
         let may_skip = std::env::var_os("KITSUNE_NO_SKIP").is_none();
         loop {
-            let (pad, touch, stick, motion, paused, speed, save, load) = {
+            let (pad, touch, stick, motion, paused, speed, save, load, cheats) = {
                 let Ok(mut c) = control.lock() else {
                     return "the app's side of the session panicked".to_string();
                 };
@@ -535,8 +590,12 @@ impl Machine {
                     c.speed.max(1),
                     c.save.take(),
                     c.load.take(),
+                    c.cheats.take(),
                 )
             };
+            if let Some(cheats) = cheats {
+                self.cheats = cheats;
+            }
             let mut notice = None;
             if let Some(file) = save {
                 notice = Some(match self.save_state(&file) {
@@ -594,6 +653,9 @@ impl Machine {
                 Err(e) => return format!("the game stopped: {e}"),
             }
             self.frame += 1;
+            for cheat in &self.cheats {
+                cheats::apply(cheat, &mut self.memory, pad);
+            }
             if let Some(hitches) = &mut hitches {
                 hitches.frame(self.frame, started.elapsed(), frame_time, &self.kernel);
             }

@@ -25,6 +25,7 @@ object Native {
         sharedFont: String,
         saveFile: String,
         state: String,
+        mods: String,
         scale: Int,
         audioRate: Int,
     ): String

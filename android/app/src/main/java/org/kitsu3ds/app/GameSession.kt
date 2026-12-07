@@ -69,6 +69,22 @@ data class SessionStatus(
     val preparing: Pair<Int, Int>? = null,
     /** Files of the game read for the programs they foretell, and of how many: once, for a port made before ports kept them. */
     val reading: Pair<Int, Int>? = null,
+    /** While the game waits for a text from the system's keyboard: what it asks for. */
+    val keyboard: KeyboardRequest? = null,
+)
+
+/** What a game asks of the system's keyboard. */
+data class KeyboardRequest(
+    val hint: String,
+    val initial: String,
+    /** The most characters the text may have. */
+    val most: Int,
+    val digits: Boolean,
+    val lines: Boolean,
+    /** Whether the game takes giving up for an answer. */
+    val cancel: Boolean,
+    /** Whether the game takes an empty text. */
+    val empty: Boolean,
 )
 
 /**
@@ -187,6 +203,12 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
 
     fun loadState(slot: Int) { if (alive) Native.sessionCommand(id, 4, port.slotFile(slot).path) }
 
+    /** Runs the cheats of the port that are on, from the next frame. */
+    fun applyCheats() { if (alive) Native.sessionCommand(id, 7, port.cheatsToRun()) }
+
+    /** Answers the system's keyboard: the text, or null for giving up. */
+    fun answerKeyboard(text: String?) { if (alive) Native.sessionCommand(id, if (text != null) 5 else 6, text ?: "") }
+
     fun status(): SessionStatus {
         if (!alive) return SessionStatus(running = false, stopped = "stopped")
         return runCatching {
@@ -199,6 +221,9 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
                 notice = json.optString("notice").takeIf { !json.isNull("notice") },
                 preparing = json.optJSONArray("preparing")?.let { it.optInt(0) to it.optInt(1) },
                 reading = json.optJSONArray("reading")?.let { it.optInt(0) to it.optInt(1) },
+                keyboard = json.optJSONObject("keyboard")?.let {
+                    KeyboardRequest(it.optString("hint"), it.optString("initial"), it.optInt("most", 16), it.optBoolean("digits"), it.optBoolean("lines"), it.optBoolean("cancel"), it.optBoolean("empty"))
+                },
             )
         }.getOrDefault(SessionStatus())
     }
@@ -347,7 +372,7 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
             ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder())
 
         /** Starts a port; call from a background thread (loading takes a moment). */
-        fun start(port: Port, sharedFont: File, resume: SaveSlot?): Result<GameSession> = runCatching {
+        fun start(port: Port, sharedFont: File, resume: SaveSlot?, mods: File?): Result<GameSession> = runCatching {
             val scale = port.settings.scale
             val answer = JSONObject(
                 Native.sessionStart(
@@ -355,6 +380,7 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
                     if (sharedFont.exists()) sharedFont.path else "",
                     port.saveFile.path,
                     resume?.file?.path ?: "",
+                    mods?.path ?: "",
                     scale,
                     RATE,
                 )

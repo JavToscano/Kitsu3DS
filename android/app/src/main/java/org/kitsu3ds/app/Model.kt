@@ -138,6 +138,39 @@ data class Port(
         return if (Native.refreshIcon(dir.path)) BitmapFactory.decodeFile(file.path) ?: icon else icon
     }
 
+    /** The cheats the user wrote for this game: names between square brackets, each followed by its lines of code. */
+    val cheatsFile: File get() = File(dir, "cheats.txt")
+
+    /** The names of the cheats that are on, one a line. */
+    private val cheatsOnFile: File get() = File(dir, "cheats.on")
+
+    fun cheatsText(): String = runCatching { cheatsFile.readText() }.getOrDefault("")
+
+    fun cheatsOn(): Set<String> = runCatching { cheatsOnFile.readLines().filter { it.isNotBlank() }.toSet() }.getOrDefault(emptySet())
+
+    fun saveCheats(text: String, on: Set<String>) {
+        runCatching {
+            cheatsFile.writeText(text)
+            cheatsOnFile.writeText(on.joinToString("\n"))
+        }
+    }
+
+    /** The cheats of [text] by name, each with its lines as written. */
+    fun cheatsOf(text: String): List<Pair<String, String>> {
+        val cheats = mutableListOf<Pair<String, StringBuilder>>()
+        for (line in text.lines().map { it.trim() }) {
+            if (line.startsWith("[") && line.endsWith("]")) cheats += line.substring(1, line.length - 1).trim() to StringBuilder()
+            else cheats.lastOrNull()?.second?.appendLine(line)
+        }
+        return cheats.map { it.first to it.second.toString() }.filter { (_, code) -> code.lines().any { CHEAT_LINE.matches(it) } }
+    }
+
+    /** What the core is given: the cheats that are on, in the form they were written. */
+    fun cheatsToRun(): String {
+        val on = cheatsOn()
+        return cheatsOf(cheatsText()).filter { it.first in on }.joinToString("\n") { "[${it.first}]\n${it.second}" }
+    }
+
     fun slotFile(slot: Int): File = File(statesDir, if (slot == 0) "auto.state" else "slot$slot.state")
 
     fun slots(): List<SaveSlot> = (0..SLOTS).mapNotNull { slot ->
@@ -148,6 +181,7 @@ data class Port(
     fun latestSlot(): SaveSlot? = slots().maxByOrNull { it.savedAt }
 
     companion object {
+        private val CHEAT_LINE = Regex("[0-9A-Fa-f]{8}\\s+[0-9A-Fa-f]{8}")
         /** Numbered slots the user saves to (besides the automatic one). */
         const val SLOTS = 10
 
@@ -159,6 +193,15 @@ data class Port(
 /** The library: the ports under the app's private `ports` folder, and the system files. */
 class Library(context: Context) {
     val portsDir = File(context.filesDir, "ports").apply { mkdirs() }
+
+    /** Where the user's files for the games go: in the app's folder that other apps and a computer can write to. */
+    private val modsRoot: File? = context.getExternalFilesDir("mods")
+
+    /**
+     * The folder of a game's replaced files: those under its `romfs`, with the paths of the
+     * game's own, are read in their place. Made when asked for, so the user finds it there.
+     */
+    fun modsDir(port: Port): File? = modsRoot?.let { File(it, port.programId) }?.also { File(it, "romfs").mkdirs() }
     private val systemDir = File(context.filesDir, "system").apply { mkdirs() }
 
     /** The console's shared font, which the user imports from their own console. */

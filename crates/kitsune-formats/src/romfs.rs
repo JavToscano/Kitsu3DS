@@ -24,6 +24,10 @@ pub struct RomFsFile {
     pub offset: u64,
     /// Size in bytes.
     pub size: u64,
+    /// Absolute offset in the source of the file's entry in the metadata table: the offset of
+    /// its data from the start of the file data is the 8 bytes at `entry + 8` and its size
+    /// the 8 at `entry + 16`.
+    pub entry: u64,
 }
 
 /// A parsed RomFS file listing.
@@ -37,6 +41,8 @@ pub struct RomFs {
     pub level3_offset: u64,
     /// Size of the level-3 image in bytes.
     pub level3_size: u64,
+    /// Absolute offset of the file data, which the offsets in the files' entries count from.
+    pub data_offset: u64,
 }
 
 fn align_up(v: u64, a: u64) -> Result<u64> {
@@ -163,6 +169,7 @@ impl RomFs {
                     path: format!("{prefix}{name}"),
                     offset: l3_abs + start,
                     size: fsize,
+                    entry: l3_abs + file_off + e as u64,
                 });
                 f = le_u32(&files, e + 4);
             }
@@ -180,6 +187,7 @@ impl RomFs {
             directory_count: seen_dirs.len(),
             level3_offset: l3_abs,
             level3_size: l3_size,
+            data_offset: l3_abs + data_off,
         })
     }
 

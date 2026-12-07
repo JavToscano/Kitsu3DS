@@ -41,7 +41,21 @@ fn main() {
     let ncsd = Ncsd::parse(&*source).unwrap();
     let ncch = Ncch::parse(&*source, ncsd.partition(0).unwrap().offset).unwrap();
     let romfs = ncch.romfs(&*source).unwrap();
-    let mut rom = RomImage::new(source.clone(), romfs.level3_offset, romfs.level3_size);
+    // `--mods <folder>`: the files under its `romfs` are read in place of the game's.
+    let mods = args
+        .iter()
+        .position(|a| a == "--mods")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|folder| {
+            kitsune_hle::mods::Layered::over(source.clone(), &romfs, std::path::Path::new(folder))
+        });
+    let mut rom = match mods {
+        Some((layered, size, count)) => {
+            println!("{count} files of the game replaced");
+            RomImage::new(layered, romfs.level3_offset, size)
+        }
+        None => RomImage::new(source.clone(), romfs.level3_offset, romfs.level3_size),
+    };
     // The ExeFS icon (SMDH), which titles read back for local wireless play.
     if let Some((offset, size)) = ncch.exefs(&*source).ok().and_then(|e| e.file_range("icon")) {
         rom = rom.with_icon(offset, size);
@@ -247,6 +261,7 @@ fn main() {
         wav_path.as_ref().map(|_| audio_sink.clone()),
         save_file,
         renderer,
+        None,
     );
     kernel.install(&mut memory).unwrap();
     kernel

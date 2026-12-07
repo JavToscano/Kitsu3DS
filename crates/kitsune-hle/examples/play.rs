@@ -297,6 +297,7 @@ fn emulate(
         Some(audio_sink),
         Some(save_file.into()),
         renderer,
+        None,
     );
     kernel.install(&mut memory).unwrap();
     kernel

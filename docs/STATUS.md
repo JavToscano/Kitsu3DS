@@ -20,6 +20,70 @@ se nombra sigue **Pendiente**.
 - **Velocidad:** unos 1500 fotogramas en ~13 s en el Mac de desarrollo (intérprete ~83 M
   instrucciones/s). Mediciones locales, no un benchmark formal.
 
+## Actualización 2026-12-06 (los 18 puntos: sonido, panel de Omega Ruby, sensores, teclado, trucos y mods)
+
+Lista de 18 mejoras salida de leer Pocket Native y Azahar (permiso del dueño, ADR-013; nada
+copiado). Qué se hizo con cada una, y qué no:
+
+1. **Volumen de cada voz en rampa** dentro del fotograma de sonido (`dsp.rs`): hecho.
+2. **Reproductor sin cambio de tono** (`audio.rs`): la velocidad ya no se toca; cuando la cola
+   se vacía o se llena se repite o se quita un tramo de 20 ms, buscado donde más se parece y
+   con fundido. Con pruebas. En el Thor: instalado; **Pendiente** de oído (lo juzga el usuario).
+3. **Búferes en bucle que el juego reescribe** se vuelven a leer (`Voice::reread`, con prueba).
+   Mario Kart 7 no los reescribe: su sonido de carrera sale idéntico.
+4. **Vértices en la tarjeta también en dibujos pequeños** (umbral 8): activado. Lo que movía
+   los paneles de Omega Ruby era que esos dibujos perdían la regla de texel por píxel; ahora la
+   conservan. Queda una fila de diferencia en un cursor en 1 de 53 estados de Omega Ruby.
+   Thor, demo de Mario Kart 7: 7,58 ms por fotograma (antes 7,75), ninguna imagen omitida.
+5. **Clave de programas de fragmento normalizada** (las etapas del combinador se llevan a una
+   forma): hecho; ahorra poco (43 → 42 programas en Mario Kart 7, ninguno en Omega Ruby).
+6. **Operaciones lógicas** (`GPUREG_LOGIC_OP`): exactas en el rasterizador de software; en la
+   tarjeta, como mezcla en 13 de las 16 (NAND y OR invertido no se pueden escribir así y
+   quedan como copia). Ningún juego de prueba usa otra que copia: **Pendiente** en un juego.
+7. **Reglas de exactitud** repasadas contra 3dbrew: índice de las tablas de luz, niebla, prueba
+   alfa y factor geométrico ya coincidían. Sin tocar (ningún juego de prueba los usa): mezcla
+   mín/máx con factores y modos de repetición 4 a 7.
+8. **Marco punteado en Super Mario 3D Land:** no se pudo reproducir desde los estados que hay.
+   **Pendiente.**
+9. **DSP en otro hilo:** medido, 2,8 µs por fotograma de sonido en el Mac; no vale la pena.
+   Solo se redondea la mezcla final al más cercano.
+10. **`memcpy` nativo:** medido, 5,1 % de las instrucciones de Mario Kart 7 y sus cargas y
+    guardados múltiples ya se traducen; no se hizo (rompería la igualdad intérprete/traductor
+    por ~2 %).
+11. **Lectura adelantada de la ROM:** en el Thor los 8 tirones son del arranque (enlazado y
+    traducción), ninguno de lectura; no se hizo.
+12. **Pedir al sistema que el trabajo quepa en medio fotograma** (`FRAME_NANOS`): hecho. La demo
+    no cambia (7,56 ms, velocidad 1,000).
+13. **Teclado del sistema** (applet 0x401, `apt.rs`): el juego recibe el texto que el usuario
+    escribe en un diálogo de la app (longitud máxima, solo dígitos, texto inicial, pista,
+    cancelar si el juego lo admite); sin app que lo muestre escribe el texto inicial o un
+    nombre. Los campos de la petición son los de la cabecera pública de libctru, **sin comparar
+    con una consola**. Con pruebas del servicio. Ningún juego de prueba lo abre (Omega Ruby
+    dibuja su propio teclado): **Pendiente** en un juego y en el Thor.
+14. **Acelerómetro y giroscopio** del dispositivo llegan al juego (`hid.rs`, anillos de la
+    memoria compartida según 3dbrew). Instalado en el Thor y la demo sigue a 1,000. Hacia dónde
+    apunta cada eje está **supuesto**: **Pendiente** (volante en primera persona de Mario Kart 7).
+15. **Segundo stick, ZL y ZR:** no hecho. Solo existen en New 3DS (`ir:rst`) o con el Circle
+    Pad Pro (`ir:USER`); se emula la consola original y ningún juego de prueba los pide.
+16. **Datos de Mii, monedas de juego, EULA:** la EULA aceptada y un Mii de sustitución ya
+    estaban; las monedas de juego no se hicieron (ningún juego de prueba pide algo que falte:
+    los tres arrancan 2500 fotogramas sin un solo servicio u orden sin atender).
+17. **Trucos y mods:**
+    - **Trucos** (`cheats.rs`): códigos del formato común de las tarjetas de la consola (pares
+      de palabras; escrituras, condiciones, punteros, repeticiones, botones, parches), una vez
+      por fotograma. En la app: «Trucos» en el menú de pausa, con la lista escrita o pegada y
+      cada truco encendido o apagado; se guardan por juego. Los tipos de línea salen de las
+      descripciones públicas del formato, **sin comparar con una consola ni una tarjeta**; 8
+      pruebas propias. **Pendiente** con un código real en un juego.
+    - **Mods de archivos** (`mods.rs`): los archivos puestos en la carpeta del juego
+      (`Android/data/org.kitsu3ds.app/files/mods/<id del programa>/romfs/…`, o `--mods` en
+      `boot`) se leen en lugar de los del juego con la misma ruta; el archivo del juego no se
+      toca. Solo reemplaza archivos que el juego ya tiene. Mac: Mario Kart 7 con 598 de sus
+      archivos servidos desde la carpeta (copias idénticas) da las mismas dos pantallas en el
+      fotograma 3000. En el Thor: **Pendiente**.
+    - **Paquetes de texturas:** no hecho.
+18. **Cámara con imágenes en negro:** no hecho; ningún juego de prueba pide `cam:u`.
+
 ## Actualización 2026-12-06 (cuando va tarde, deja imágenes sin dibujar en vez de frenar el juego)
 
 Segunda tanda de ideas sacadas de la lectura de Pocket Native, escritas aquí.

@@ -143,7 +143,7 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_refreshIcon<'local>(
     jboolean::from(done)
 }
 
-/// `sessionStart(rom, sharedFont, saveFile, state: String, scale: Int, audioRate: Int): String`
+/// `sessionStart(rom, sharedFont, saveFile, state, mods: String, scale: Int, audioRate: Int): String`
 ///
 /// Starts running a port. Empty strings mean "none". Returns JSON:
 /// `{"ok":true,"id":N,"direct":bool}` or `{"ok":false,"error":...}`. With `direct` the screens
@@ -158,6 +158,7 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionStart<'local>(
     shared_font: JString<'local>,
     save_file: JString<'local>,
     state: JString<'local>,
+    mods: JString<'local>,
     scale: jint,
     audio_rate: jint,
 ) -> jstring {
@@ -167,6 +168,7 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionStart<'local>(
         shared_font: path(&mut env, &shared_font),
         save_file: path(&mut env, &save_file),
         state: path(&mut env, &state),
+        mods: path(&mut env, &mods),
         scale: usize::try_from(scale).unwrap_or(0).min(4),
     };
     let rate = u32::try_from(audio_rate).unwrap_or(48_000);
@@ -362,7 +364,8 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionAudio<'local>(
 /// `sessionCommand(id: Long, command: Int, argument: String)`
 ///
 /// 0 pause, 1 resume, 2 speed (argument: "1".."4"), 3 save the state to the file `argument`,
-/// 4 load the state in the file `argument`.
+/// 4 load the state in the file `argument`, 5 answer the system's keyboard with the text
+/// `argument`, 6 give the keyboard up, 7 run the cheats listed in `argument` (none if empty).
 // SAFETY: the exported name is the one the Java virtual machine looks up for
 // `org.kitsu3ds.app.Native.sessionCommand`; nothing else in the process defines it.
 #[unsafe(no_mangle)]
@@ -383,6 +386,9 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionCommand<'local>(
             2 => session.set_speed(argument.parse().unwrap_or(1)),
             3 => session.save_state(std::path::Path::new(&argument)),
             4 => session.load_state(std::path::Path::new(&argument)),
+            5 => session.answer_keyboard(Some(argument)),
+            6 => session.answer_keyboard(None),
+            7 => session.set_cheats(&argument),
             _ => {}
         }
     });
@@ -392,7 +398,8 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionCommand<'local>(
 ///
 /// JSON: `{"running":bool,"stopped":string|null,"speed":number,"frame":number,
 /// "renderer":string,"notice":string|null,"preparing":[done,total]|null,
-/// "reading":[done,total]|null}`.
+/// "reading":[done,total]|null,"keyboard":{"hint":string,"initial":string,"most":number,
+/// "digits":bool,"lines":bool,"cancel":bool,"empty":bool}|null}`.
 // SAFETY: the exported name is the one the Java virtual machine looks up for
 // `org.kitsu3ds.app.Native.sessionStatus`; nothing else in the process defines it.
 #[unsafe(no_mangle)]
@@ -402,14 +409,18 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionStatus<'local>(
     id: jlong,
 ) -> jstring {
     let result = catch_unwind(|| {
-        let status = session(id).and_then(|s| s.lock().ok().map(|s| s.status()));
+        let status = session(id).and_then(|s| {
+            s.lock()
+                .ok()
+                .map(|s| (s.status(), s.keyboard_request()))
+        });
         let optional = |s: &Option<String>| s.as_deref().map_or("null".to_string(), json_string);
         let pair = |p: Option<(usize, usize)>| {
             p.map_or("null".to_string(), |(done, total)| format!("[{done},{total}]"))
         };
         match status {
-            Some(s) => format!(
-                "{{\"running\":{},\"stopped\":{},\"speed\":{:.3},\"frame\":{},\"renderer\":{},\"notice\":{},\"preparing\":{},\"reading\":{}}}",
+            Some((s, keyboard)) => format!(
+                "{{\"running\":{},\"stopped\":{},\"speed\":{:.3},\"frame\":{},\"renderer\":{},\"notice\":{},\"preparing\":{},\"reading\":{},\"keyboard\":{}}}",
                 s.stopped.is_none(),
                 optional(&s.stopped),
                 s.speed,
@@ -417,7 +428,17 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionStatus<'local>(
                 json_string(&s.renderer),
                 optional(&s.notice),
                 pair(s.preparing),
-                pair(s.reading)
+                pair(s.reading),
+                keyboard.map_or("null".to_string(), |k| format!(
+                    "{{\"hint\":{},\"initial\":{},\"most\":{},\"digits\":{},\"lines\":{},\"cancel\":{},\"empty\":{}}}",
+                    json_string(&k.hint),
+                    json_string(&k.initial),
+                    k.most,
+                    k.digits,
+                    k.lines,
+                    k.may_cancel,
+                    k.may_be_empty
+                ))
             ),
             None => "{\"running\":false,\"stopped\":\"no such session\",\"speed\":0,\"frame\":0,\"renderer\":\"\",\"notice\":null}".to_string(),
         }

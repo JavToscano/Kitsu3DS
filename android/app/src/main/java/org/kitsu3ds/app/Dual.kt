@@ -265,6 +265,7 @@ fun LowerScreen(state: AppState, actions: Actions) {
             }
             if (state.showTouchControls(port)) SidewaysControls(session)
             if (menu) PauseMenu(state, session) { menu = false }
+            status.keyboard?.let { KeyboardDialog(session, it) }
         }
         return
     }

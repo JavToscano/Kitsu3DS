@@ -149,6 +149,7 @@ fn a_real_dump_becomes_a_port_that_runs() {
             shared_font: font,
             save_file: Some(dir.join("save.bin")),
             state: None,
+            mods: None,
             scale: 0,
         },
         48_000,

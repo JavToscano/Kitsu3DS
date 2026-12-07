@@ -12,7 +12,9 @@ use kitsune_errors::Result;
 use kitsune_kernel::{
     HleService, IpcRequest, IpcResponse, Object, ResetType, ResultCode, ServiceContext,
 };
+use kitsune_memory::Memory as _;
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 /// Command IDs (the high half of the IPC header).
 mod cmd {
@@ -72,6 +74,79 @@ fn closed_applet(applet: u32) -> Vec<u8> {
     }
 }
 
+/// The software keyboard, as a library applet.
+const KEYBOARD: u32 = 0x401;
+/// Size of the keyboard's parameters.
+const KEYBOARD_STATE: usize = 0x400;
+/// Places in the keyboard's parameters, as the homebrew library's header lays them out
+/// (libctru, `SwkbdState`; **not compared with a console here**).
+mod swkbd {
+    pub const TYPE: usize = 0x00;
+    pub const BUTTONS_LESS_ONE: usize = 0x04;
+    pub const VALID_INPUT: usize = 0x08;
+    pub const MAX_TEXT: usize = 0x20;
+    pub const HINT: usize = 0x90;
+    pub const HINT_MOST: usize = 64;
+    pub const MULTILINE: usize = 0x113;
+    pub const INITIAL_TEXT_OFFSET: usize = 0x120;
+    pub const RESULT: usize = 0x138;
+    pub const TEXT_OFFSET: usize = 0x144;
+    pub const TEXT_LENGTH: usize = 0x148;
+}
+
+/// What a title asks of the software keyboard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyboardRequest {
+    /// What the empty field shows.
+    pub hint: String,
+    /// The text the field starts with.
+    pub initial: String,
+    /// The most characters it takes (UTF-16 units).
+    pub most: usize,
+    /// Whether only digits are asked for.
+    pub digits: bool,
+    /// Whether the text may have several lines.
+    pub lines: bool,
+    /// Whether an empty text is taken.
+    pub may_be_empty: bool,
+    /// Whether there is a button to give up.
+    pub may_cancel: bool,
+}
+
+impl KeyboardRequest {
+    /// `text` as the keyboard would hand it over: cut to the most it takes, and `None` if
+    /// the title would not take it (empty or blank where that is not allowed).
+    pub fn accepted(&self, text: &str) -> Option<Vec<u16>> {
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        units.truncate(self.most.max(1));
+        let blank = String::from_utf16_lossy(&units).trim().is_empty();
+        (self.may_be_empty || !blank).then_some(units)
+    }
+}
+
+/// Where whoever shows the keyboard and the service meet: the service leaves what is asked
+/// in `request`; the answer is put in `answer`, the text or `None` for giving up.
+#[derive(Debug, Default)]
+pub struct Keyboard {
+    /// What is being asked, until it is answered.
+    pub request: Option<KeyboardRequest>,
+    /// The answer, until the service takes it.
+    pub answer: Option<Option<String>>,
+}
+
+/// Shared handle to a [`Keyboard`].
+pub type SharedKeyboard = Arc<Mutex<Keyboard>>;
+
+/// A keyboard the title is waiting for.
+#[derive(Debug)]
+struct Typing {
+    request: KeyboardRequest,
+    /// The parameters the title gave, which go back with the result in them.
+    state: Vec<u8>,
+    /// The memory the text goes to.
+    shared: u32,
+}
+
 /// Returned by `ReceiveParameter`/`GlanceParameter` when no parameter is pending. The pages say an
 /// error is returned but not its value, so this number is an **assumed placeholder**.
 pub const NO_PARAMETER: ResultCode = ResultCode(0xC880_CFFA);
@@ -117,12 +192,152 @@ pub struct Apt {
     pub cpu_time_limit: u32,
     /// Value given to `SetScreenCapturePostPermission`.
     pub screen_capture_post_permission: Option<u32>,
+    /// Who shows the software keyboard, if anybody. Without, it answers by itself.
+    keyboard: Option<SharedKeyboard>,
+    /// The keyboard the title is waiting for. Not part of a saved state: a state saved
+    /// while the keyboard is up resumes with the title still waiting.
+    typing: Option<Typing>,
+    /// When the keyboard's answer is next looked for.
+    typing_poll: u64,
 }
 
 impl Apt {
     /// Creates the service.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Has the software keyboard shown through `keyboard` instead of answering by itself.
+    pub fn set_keyboard(&mut self, keyboard: SharedKeyboard) {
+        self.keyboard = Some(keyboard);
+    }
+
+    /// What the title's keyboard parameters ask for.
+    fn keyboard_request(state: &[u8], initial: String) -> KeyboardRequest {
+        let word = |at: usize| {
+            u32::from_le_bytes([state[at], state[at + 1], state[at + 2], state[at + 3]])
+        };
+        let half = |at: usize| u16::from_le_bytes([state[at], state[at + 1]]);
+        let hint: Vec<u16> = (0..swkbd::HINT_MOST)
+            .map(|i| half(swkbd::HINT + 2 * i))
+            .take_while(|&c| c != 0)
+            .collect();
+        KeyboardRequest {
+            hint: String::from_utf16_lossy(&hint),
+            initial,
+            most: usize::from(half(swkbd::MAX_TEXT)),
+            digits: word(swkbd::TYPE) == 2,
+            lines: state[swkbd::MULTILINE] != 0,
+            may_be_empty: word(swkbd::VALID_INPUT) == 0,
+            may_cancel: word(swkbd::BUTTONS_LESS_ONE) > 0,
+        }
+    }
+
+    /// Ends the keyboard the title waits for with `text`, or with its giving-up button.
+    fn finish_typing(
+        &mut self,
+        ctx: &mut ServiceContext<'_>,
+        text: Option<Vec<u16>>,
+    ) -> Result<()> {
+        let Some(mut typing) = self.typing.take() else {
+            return Ok(());
+        };
+        let state = &mut typing.state;
+        let buttons = u32::from_le_bytes([state[4], state[5], state[6], state[7]]).min(2);
+        // The result names the button: of one, of two or of three, counted from the left;
+        // the rightmost takes the text and the leftmost gives up.
+        let result = match (&text, buttons) {
+            (_, 0) => 0,
+            (Some(_), 1) => 2,
+            (None, 1) => 1,
+            (Some(_), _) => 5,
+            (None, _) => 3,
+        };
+        let units = text.unwrap_or_default();
+        let mut bytes: Vec<u8> = units.iter().flat_map(|c| c.to_le_bytes()).collect();
+        bytes.extend([0, 0]);
+        // The text goes to the start of the memory the title shared.
+        match ctx.shared_mapping(typing.shared) {
+            Some(base) => ctx.mem.kernel_write(base, &bytes)?,
+            None => {
+                if let Some(Object::SharedMemory { data, .. }) = ctx.handles.get_mut(typing.shared)
+                    && data.len() >= bytes.len()
+                {
+                    data[..bytes.len()].copy_from_slice(&bytes);
+                }
+            }
+        }
+        state[swkbd::RESULT..swkbd::RESULT + 4].copy_from_slice(&(result as u32).to_le_bytes());
+        state[swkbd::TEXT_OFFSET..swkbd::TEXT_OFFSET + 4].copy_from_slice(&0u32.to_le_bytes());
+        state[swkbd::TEXT_LENGTH..swkbd::TEXT_LENGTH + 2]
+            .copy_from_slice(&(units.len() as u16).to_le_bytes());
+        self.deliver(
+            ctx,
+            Parameter {
+                sender: KEYBOARD,
+                command: COMMAND_WAKEUP_BY_EXIT,
+                data: typing.state,
+            },
+        );
+        Ok(())
+    }
+
+    /// Starts the software keyboard with the title's parameters at `at` and the memory
+    /// `shared` for the text. Returns whether the parameters were a keyboard's.
+    fn start_typing(
+        &mut self,
+        ctx: &mut ServiceContext<'_>,
+        at: u32,
+        size: u32,
+        shared: u32,
+    ) -> Result<bool> {
+        if size as usize != KEYBOARD_STATE {
+            return Ok(false);
+        }
+        let Ok(state) = ctx.mem.read_bytes(at, KEYBOARD_STATE) else {
+            return Ok(false);
+        };
+        // The text the field starts with is in the shared memory, where the parameters say.
+        let from = u32::from_le_bytes([
+            state[swkbd::INITIAL_TEXT_OFFSET],
+            state[swkbd::INITIAL_TEXT_OFFSET + 1],
+            state[swkbd::INITIAL_TEXT_OFFSET + 2],
+            state[swkbd::INITIAL_TEXT_OFFSET + 3],
+        ]);
+        let mut initial = Vec::new();
+        if let Some(base) = ctx.shared_mapping(shared) {
+            for i in 0..256u32 {
+                match ctx
+                    .mem
+                    .read_u16(base.wrapping_add(from).wrapping_add(2 * i))
+                {
+                    Ok(0) | Err(_) => break,
+                    Ok(unit) => initial.push(unit),
+                }
+            }
+        }
+        let request = Self::keyboard_request(&state, String::from_utf16_lossy(&initial));
+        self.typing = Some(Typing {
+            request: request.clone(),
+            state,
+            shared,
+        });
+        if let Some(keyboard) = &self.keyboard {
+            if let Ok(mut keyboard) = keyboard.lock() {
+                keyboard.answer = None;
+                keyboard.request = Some(request);
+            }
+        } else {
+            // Nobody to show it: what the field started with, or a name, is typed.
+            let text = if request.initial.trim().is_empty() {
+                if request.digits { "1" } else { "Kitsu" }
+            } else {
+                &request.initial
+            };
+            let text = request.accepted(text);
+            self.finish_typing(ctx, text)?;
+        }
+        Ok(true)
     }
 
     /// Canonical name; `APT:S` and `APT:U` are registered as aliases of it.
@@ -204,17 +419,80 @@ impl HleService for Apt {
         Self::NAME
     }
 
-    service_state!(
-        lock,
-        events,
-        parameters,
-        shared_font_handle,
-        locked_transition,
-        initialized,
-        enabled,
-        notified_to_wait,
-        screen_capture_post_permission,
-    );
+    fn save_state(
+        &mut self,
+        w: &mut kitsune_memory::state::Writer,
+        _mem: &mut kitsune_memory::AddressSpace,
+    ) -> Result<()> {
+        w.put(&self.lock);
+        w.put(&self.events);
+        w.put(&self.parameters);
+        w.put(&self.shared_font_handle);
+        w.put(&self.locked_transition);
+        w.put(&self.initialized);
+        w.put(&self.enabled);
+        w.put(&self.notified_to_wait);
+        w.put(&self.screen_capture_post_permission);
+        Ok(())
+    }
+
+    /// A keyboard being shown is not part of a snapshot: the state loaded is of a moment in
+    /// which the title was not waiting for this one, so it is put away.
+    fn load_state(&mut self, r: &mut kitsune_memory::state::Reader<'_>) -> Result<()> {
+        self.lock = r.get()?;
+        self.events = r.get()?;
+        self.parameters = r.get()?;
+        self.shared_font_handle = r.get()?;
+        self.locked_transition = r.get()?;
+        self.initialized = r.get()?;
+        self.enabled = r.get()?;
+        self.notified_to_wait = r.get()?;
+        self.screen_capture_post_permission = r.get()?;
+        self.typing = None;
+        if let Some(Ok(mut keyboard)) = self.keyboard.as_ref().map(|k| k.lock()) {
+            keyboard.request = None;
+            keyboard.answer = None;
+        }
+        Ok(())
+    }
+
+    fn next_poll(&self) -> Option<u64> {
+        self.typing.as_ref().map(|_| self.typing_poll)
+    }
+
+    /// While the title waits for the keyboard: once a frame, whether it has been answered.
+    /// An answer the title would not take (empty where a text is needed, giving up where
+    /// there is no button for it) is asked for again.
+    fn poll(&mut self, now: u64, ctx: &mut ServiceContext<'_>) -> Result<()> {
+        self.typing_poll = now + crate::gsp::TICKS_PER_FRAME;
+        let Some(typing) = &self.typing else {
+            return Ok(());
+        };
+        let Some(keyboard) = self.keyboard.clone() else {
+            return Ok(());
+        };
+        let Ok(mut keyboard) = keyboard.lock() else {
+            return Ok(());
+        };
+        let Some(answer) = keyboard.answer.take() else {
+            return Ok(());
+        };
+        let text = match answer {
+            Some(text) => typing.request.accepted(&text).map(Some),
+            None => typing.request.may_cancel.then_some(None),
+        };
+        match text {
+            Some(text) => {
+                keyboard.request = None;
+                drop(keyboard);
+                self.finish_typing(ctx, text)
+            }
+            None => {
+                keyboard.request = Some(typing.request.clone());
+                Ok(())
+            }
+        }
+    }
 
     fn dispatch(
         &mut self,
@@ -388,6 +666,23 @@ impl HleService for Apt {
             // StartLibraryApplet(applet id, size) + handle and the applet's parameters. No
             // applet runs here: it is over at once, and the title is woken with what the
             // applet gives back (see `closed_applet`).
+            cmd::START_LIBRARY_APPLET
+                if request.normal.len() == 2
+                    && request.normal[0] == KEYBOARD
+                    && request.translate.len() >= 4
+                    && self.start_typing(
+                        ctx,
+                        request.translate[3],
+                        request.normal[1],
+                        request.translate[1],
+                    )? =>
+            {
+                ctx.log(
+                    Self::NAME,
+                    "StartLibraryApplet: the software keyboard".to_string(),
+                );
+                IpcResponse::result(cmd::START_LIBRARY_APPLET, ResultCode::SUCCESS)
+            }
             cmd::START_LIBRARY_APPLET if request.normal.len() == 2 => {
                 let applet = request.normal[0];
                 ctx.log(
@@ -500,6 +795,96 @@ mod tests {
     use crate::testbed::TestBed;
     use kitsune_kernel::KernelEvent;
     use kitsune_memory::Memory;
+
+    #[test]
+    fn the_software_keyboard_waits_for_its_answer_and_hands_the_text_over() {
+        let (mut apt, mut bed) = (Apt::new(), TestBed::new());
+        let keyboard = SharedKeyboard::default();
+        apt.set_keyboard(keyboard.clone());
+        // The title's parameters: two buttons, a text of at most 4 that may not be empty,
+        // the hint "Hi"; and the memory for the text, mapped.
+        let (state, text) = (0x0800_0000, 0x0900_0000);
+        bed.mem
+            .map_zeroed(state, 0x1000, kitsune_memory::Perm::RW)
+            .unwrap();
+        bed.mem
+            .map_zeroed(text, 0x1000, kitsune_memory::Perm::RW)
+            .unwrap();
+        bed.mem.write_bytes(state + 4, &[1]).unwrap();
+        bed.mem.write_bytes(state + 8, &[1]).unwrap();
+        bed.mem.write_bytes(state + 0x20, &[4, 0]).unwrap();
+        bed.mem
+            .write_bytes(state + 0x90, &[b'H', 0, b'i', 0])
+            .unwrap();
+        let shared = bed.handles.insert(Object::SharedMemory {
+            data: Vec::new(),
+            mappings: vec![text],
+            default_address: 0,
+        });
+        let start = [
+            0x001E_0084,
+            0x401,
+            0x400,
+            0,
+            shared,
+            (0x400 << 14) | 2,
+            state,
+        ];
+        assert_eq!(bed.call_words(&mut apt, &start).words()[1], 0);
+        let asked = keyboard.lock().unwrap().request.clone().unwrap();
+        assert_eq!((asked.hint.as_str(), asked.most), ("Hi", 4));
+        assert!(asked.may_cancel && !asked.may_be_empty && apt.parameters.is_empty());
+        // An empty answer is not taken: the keyboard stays up.
+        keyboard.lock().unwrap().answer = Some(Some(" ".to_string()));
+        bed.poll(&mut apt, 1);
+        assert!(apt.parameters.is_empty() && keyboard.lock().unwrap().request.is_some());
+        // A text is cut to the most asked for and handed over with the right button.
+        keyboard.lock().unwrap().answer = Some(Some("Kitsune".to_string()));
+        bed.poll(&mut apt, 2);
+        assert!(keyboard.lock().unwrap().request.is_none());
+        let back = apt.parameters.pop_front().unwrap();
+        assert_eq!((back.sender, back.command), (0x401, COMMAND_WAKEUP_BY_EXIT));
+        assert_eq!(back.data[swkbd::RESULT], 2);
+        assert_eq!(back.data[swkbd::TEXT_LENGTH], 4);
+        assert_eq!(
+            bed.mem.read_bytes(text, 10).unwrap(),
+            [b'K', 0, b'i', 0, b't', 0, b's', 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn without_anybody_to_show_it_the_keyboard_types_a_name_itself() {
+        let (mut apt, mut bed) = (Apt::new(), TestBed::new());
+        let state = 0x0800_0000;
+        bed.mem
+            .map_zeroed(state, 0x1000, kitsune_memory::Perm::RW)
+            .unwrap();
+        bed.mem.write_bytes(state + 0x20, &[16, 0]).unwrap();
+        let shared = bed.handles.insert(Object::SharedMemory {
+            data: vec![0; 64],
+            mappings: Vec::new(),
+            default_address: 0,
+        });
+        let start = [
+            0x001E_0084,
+            0x401,
+            0x400,
+            0,
+            shared,
+            (0x400 << 14) | 2,
+            state,
+        ];
+        assert_eq!(bed.call_words(&mut apt, &start).words()[1], 0);
+        let back = apt.parameters.pop_front().unwrap();
+        assert_eq!(
+            (back.data[swkbd::RESULT], back.data[swkbd::TEXT_LENGTH]),
+            (0, 5)
+        );
+        match bed.handles.get(shared) {
+            Some(Object::SharedMemory { data, .. }) => assert_eq!(&data[..4], [b'K', 0, b'i', 0]),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn an_applet_started_is_over_at_once_and_the_mii_picker_gives_a_mii() {
