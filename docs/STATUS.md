@@ -84,6 +84,10 @@ copiado). Qué se hizo con cada una, y qué no:
     - **Paquetes de texturas:** no hecho.
 18. **Cámara con imágenes en negro:** no hecho; ningún juego de prueba pide `cam:u`.
 
+Thor con todo lo anterior instalado: la demo de Mario Kart 7 sigue a velocidad 1,000, 7,63 ms
+por fotograma, ninguna imagen omitida, y la carpeta de mods del juego se crea al iniciarlo. El
+teclado, los trucos y un mod de verdad no se han probado allí: **Pendiente**.
+
 ## Actualización 2026-12-06 (cuando va tarde, deja imágenes sin dibujar en vez de frenar el juego)
 
 Segunda tanda de ideas sacadas de la lectura de Pocket Native, escritas aquí.
