@@ -2691,9 +2691,12 @@ impl Pica {
             stencil: Stencil::from_regs(&r[..]),
             // With blending off the colour goes through a logic operation (GPUREG_LOGIC_OP).
             // "No operation" (6) leaves the colour buffer as it is: Super Mario 3D Land
-            // draws its shadow volumes so, for the stencil alone. The other operations
-            // are taken as "copy" (3), which is what nearly every draw without blending
-            // asks for.
+            // draws its shadow volumes so, for the stencil alone.
+            logic: if (r[0x100] >> 8) & 1 != 0 {
+                LOGIC_COPY
+            } else {
+                (r[0x102] & 0xF) as u8
+            },
             color_write: r[0x113] & 0xF != 0 && ((r[0x100] >> 8) & 1 != 0 || r[0x102] & 0xF != 6),
             // Adding the source times one to the destination times zero is the source itself:
             // such a "blend" needs neither the destination pixel nor the arithmetic.
@@ -3245,13 +3248,15 @@ fn prepare(st: &DrawState, tri: &[Vertex; 3]) -> Option<Prepared> {
     let sign = area2.signum();
     let cover = [(f1, f2), (f2, f0), (f0, f1)].map(|(a, b)| {
         let (ea, eb) = (sign * (a[1] - b[1]), sign * (b[0] - a[0]));
-        // A pixel centre exactly on an edge: when blending, it must be drawn by only one of
+        // A pixel centre exactly on an edge: when blending (or under a logic operation that
+        // reads the colour there), it must be drawn by only one of
         // the two triangles the edge separates, or it is blended twice (a line of darker dots
         // along the diagonal of a translucent quad). Their edge functions there are opposite,
         // so the signs of the coefficients pick exactly one. Opaque triangles keep the edge
         // on both sides: drawing it twice changes nothing, and meshes whose pieces do not
         // meet at shared vertices show no cracks.
-        let owned = !st.blend || ea > 0 || (ea == 0 && eb > 0);
+        let mixes = st.blend || !matches!(st.logic, 0 | 3..=5);
+        let owned = !mixes || ea > 0 || (ea == 0 && eb > 0);
         [
             ea,
             eb,
@@ -3656,6 +3661,9 @@ struct DrawState {
     depth_write: bool,
     stencil: Option<Stencil>,
     color_write: bool,
+    /// The logic operation between the colour drawn and the one there ([`logic_op`]); "copy"
+    /// when the draw blends instead.
+    logic: u8,
     blend: bool,
     blend_func: u32,
     blend_color: [f32; 4],
@@ -3816,11 +3824,40 @@ fn shade(st: &DrawState, band: &mut Band<'_>, fb: &mut FragBatch) {
         for c in 0..4 {
             if mask & (1 << c) != 0 {
                 px[c] = (clamp01(out[c]) * 255.0 + 0.5) as u8;
+                if st.logic != LOGIC_COPY {
+                    px[c] = logic_op(st.logic, px[c], old[c]);
+                }
             }
         }
         band.pixels[index] = px;
         band.color_dirty = true;
         band.fragments += 1;
+    }
+}
+
+/// The logic operation that writes the colour drawn as it is.
+const LOGIC_COPY: u8 = 3;
+
+/// A logic operation (GPUREG_LOGIC_OP, numbered as 3dbrew lists them) between the bits of
+/// the colour drawn, `s`, and of the one there, `d`.
+fn logic_op(op: u8, s: u8, d: u8) -> u8 {
+    match op & 0xF {
+        0 => 0,
+        1 => s & d,
+        2 => s & !d,
+        3 => s,
+        4 => 0xFF,
+        5 => !s,
+        6 => d,
+        7 => !d,
+        8 => !(s & d),
+        9 => s | d,
+        10 => !(s | d),
+        11 => s ^ d,
+        12 => !(s ^ d),
+        13 => !s & d,
+        14 => s | !d,
+        _ => !s | d,
     }
 }
 

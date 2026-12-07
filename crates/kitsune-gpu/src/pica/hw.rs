@@ -1522,16 +1522,26 @@ impl Pica {
                 ops: s.ops,
             }),
             color_mask,
-            blend: st.blend.then_some(BlendState {
-                equations: [func & 7, (func >> 8) & 7],
-                factors: [
-                    (func >> 16) & 0xF,
-                    (func >> 20) & 0xF,
-                    (func >> 24) & 0xF,
-                    (func >> 28) & 0xF,
-                ],
-                color: st.blend_color,
-            }),
+            blend: if st.blend {
+                Some(BlendState {
+                    equations: [func & 7, (func >> 8) & 7],
+                    factors: [
+                        (func >> 16) & 0xF,
+                        (func >> 20) & 0xF,
+                        (func >> 24) & 0xF,
+                        (func >> 28) & 0xF,
+                    ],
+                    color: st.blend_color,
+                })
+            } else {
+                logic_as_blend(st.logic)
+                    .1
+                    .map(|[source, there]| BlendState {
+                        equations: [0, 0],
+                        factors: [source, there, source, there],
+                        color: [0.0; 4],
+                    })
+            },
         };
         if let Some(backend) = self.backend.as_mut() {
             let drawing = std::time::Instant::now();
@@ -2165,6 +2175,31 @@ fn combine(func: u8, zero_five: &str) -> String {
     }
 }
 
+/// A logic operation as what a graphics card without them can do: what the fragment program
+/// gives (0 the colour, 1 zero, 2 one, 3 one minus the colour) and the blend factors of that
+/// and of the colour there, if it blends. Sums and products of colours stand for the
+/// operations on their bits: the same wherever a channel of the colour drawn is all zeros or
+/// all ones, which is what masks are, and close elsewhere. Two of the sixteen cannot be
+/// written so (not-and, and or-with-the-inverse) and are drawn as a copy.
+fn logic_as_blend(op: u8) -> (u32, Option<[u32; 2]>) {
+    // Factors: 0 zero, 1 one, 3 one minus the source, 4 the destination, 5 one minus it.
+    match op & 0xF {
+        0 => (1, None),
+        1 => (0, Some([4, 0])),
+        2 => (0, Some([5, 0])),
+        4 => (2, None),
+        5 => (3, None),
+        7 => (2, Some([5, 0])),
+        9 => (0, Some([5, 1])),
+        10 => (3, Some([5, 0])),
+        11 => (0, Some([5, 3])),
+        12 => (3, Some([5, 3])),
+        13 => (0, Some([0, 3])),
+        15 => (3, Some([5, 1])),
+        _ => (0, None),
+    }
+}
+
 /// How many of its inputs a combiner function reads, as [`combine`] writes it.
 fn inputs_read(func: u8) -> usize {
     match func {
@@ -2451,6 +2486,16 @@ pub(super) fn fragment_code(
         });
     }
     w.write(|s| s.push_str("    frag = clamp(color, 0.0, 1.0);\n"));
+    let given = logic_as_blend(st.logic).0;
+    w.note(given);
+    w.write(|s| {
+        s.push_str(match given {
+            1 => "    frag = vec4(0.0);\n",
+            2 => "    frag = vec4(1.0);\n",
+            3 => "    frag = 1.0 - frag;\n",
+            _ => "",
+        });
+    });
     let key = w.key();
     let source = w.into_text().map(|body| {
         let mut source = String::with_capacity(body.len() + 1024);
@@ -2776,6 +2821,33 @@ mod tests {
             v
         };
         [0, 1, 2, 2, 1, 3].into_iter().flat_map(corner).collect()
+    }
+
+    #[test]
+    fn logic_operations_written_as_blending_agree_on_all_or_nothing_colours() {
+        for op in 0..16u8 {
+            // (Not-and, and or-with-the-inverse, are drawn as copies; "no operation" writes
+            // no colour at all.)
+            if matches!(op, 6 | 8 | 14) {
+                continue;
+            }
+            let (given, blend) = logic_as_blend(op);
+            for (s, d) in [(0u8, 0u8), (0, 255), (255, 0), (255, 255)] {
+                let (colour, there) = (f32::from(s) / 255.0, f32::from(d) / 255.0);
+                let source = [colour, 0.0, 1.0, 1.0 - colour][given as usize];
+                let factor = |f: u32| [0.0, 1.0, 0.0, 1.0 - source, there, 1.0 - there][f as usize];
+                let out = match blend {
+                    Some([fs, fd]) => source * factor(fs) + there * factor(fd),
+                    None => source,
+                };
+                let want = super::super::logic_op(op, s, d);
+                assert_eq!(
+                    (out.clamp(0.0, 1.0) * 255.0) as u8,
+                    want,
+                    "op {op} on {s} {d}"
+                );
+            }
+        }
     }
 
     #[test]
