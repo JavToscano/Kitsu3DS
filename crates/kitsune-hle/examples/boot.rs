@@ -460,7 +460,16 @@ fn main() {
     if !profile.is_empty() {
         let mut v: Vec<_> = profile.into_iter().collect();
         v.sort_by_key(|e| std::cmp::Reverse(e.1));
-        for (pc, n) in v.iter().take(40) {
+        // The whole count first, so that a share can be worked out; `KITSUNE_PROFILE_ALL`
+        // lists every address instead of the forty most sampled.
+        let total: u64 = v.iter().map(|e| e.1).sum();
+        println!("  profile total {total}");
+        let most = if std::env::var_os("KITSUNE_PROFILE_ALL").is_some() {
+            usize::MAX
+        } else {
+            40
+        };
+        for (pc, n) in v.iter().take(most) {
             println!("  profile {pc:#010x} {n}");
         }
     }

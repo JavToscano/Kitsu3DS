@@ -513,6 +513,8 @@ impl Dsp {
                 [left, right]
             };
             for (side, value) in sides.into_iter().enumerate() {
+                // The sums are kept whole up to here and rounded once, to the nearest.
+                let value = value.round();
                 pcm[side][n] = if wraps {
                     value.clamp(-2_147_483_600.0, 2_147_483_600.0) as i32 as i16
                 } else {
