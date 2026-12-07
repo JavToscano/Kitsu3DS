@@ -2,6 +2,10 @@ package org.kitsu3ds.app
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -9,6 +13,7 @@ import android.os.Build
 import android.os.PerformanceHintManager
 import android.view.KeyEvent
 import android.view.Surface
+import android.view.WindowManager
 import org.json.JSONObject
 import java.io.File
 import java.nio.ByteBuffer
@@ -90,6 +95,7 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
     @Volatile private var touch: Pair<Int, Int>? = null
     @Volatile private var alive = true
     private var hinting = false
+    private var sensors: Pair<SensorManager, SensorEventListener>? = null
 
     private val audio = thread(name = "kitsu-audio") { playSound() }
 
@@ -202,6 +208,8 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
      * from a background thread.
      */
     fun close(saveAutomatic: Boolean) {
+        sensors?.let { (manager, listener) -> manager.unregisterListener(listener) }
+        sensors = null
         if (!alive) return
         if (saveAutomatic && status().running) {
             saveState(0)
@@ -240,6 +248,50 @@ class GameSession private constructor(val port: Port, private val id: Long, scal
             }
             hints?.close()
         }
+    }
+
+    /**
+     * Gives the game what the device's accelerometer and gyroscope read, for as long as the
+     * session lives: games that are steered or aimed by moving the console read them. Does
+     * nothing on a device without them.
+     */
+    fun followMotion(context: Context) {
+        if (sensors != null) return
+        val manager = context.getSystemService(SensorManager::class.java) ?: return
+        val window = context.getSystemService(WindowManager::class.java)
+        val listener = object : SensorEventListener {
+            private val acceleration = FloatArray(3)
+            private val turning = FloatArray(3)
+
+            override fun onSensorChanged(event: SensorEvent) {
+                if (!alive) return
+                // Sensors count along the device as it is built; the game is told along the
+                // screen as it is shown now.
+                @Suppress("DEPRECATION")
+                val quarter = window?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+                val (x, y) = event.values[0] to event.values[1]
+                val (right, top) = when (quarter) {
+                    Surface.ROTATION_90 -> -y to x
+                    Surface.ROTATION_180 -> -x to -y
+                    Surface.ROTATION_270 -> y to -x
+                    else -> x to y
+                }
+                val into = if (event.sensor.type == Sensor.TYPE_GYROSCOPE) turning else acceleration
+                into[0] = right; into[1] = top; into[2] = event.values[2]
+                Native.sessionMotion(
+                    id, acceleration[0], acceleration[1], acceleration[2],
+                    turning[0], turning[1], turning[2],
+                )
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) {}
+        }
+        for (type in intArrayOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE)) {
+            manager.getDefaultSensor(type)?.let {
+                manager.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME)
+            }
+        }
+        sensors = manager to listener
     }
 
     private fun playSound() {

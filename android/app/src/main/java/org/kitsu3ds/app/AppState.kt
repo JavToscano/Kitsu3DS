@@ -297,7 +297,7 @@ class AppState(private val context: Context) {
             main.postDelayed({
                 starting = false
                 inserting = null
-                result.onSuccess { session = it; it.hintLoad(context) }
+                result.onSuccess { session = it; it.hintLoad(context); it.followMotion(context) }
                 result.onFailure { message = "No se pudo iniciar ${port.title}: ${it.message}" }
                 refresh()
             }, left)

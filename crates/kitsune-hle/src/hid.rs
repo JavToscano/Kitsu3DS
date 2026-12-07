@@ -113,6 +113,48 @@ pub const CIRCLE_MOST: i16 = 0x9C;
 /// of the pad state: right, left, up, down).
 const CIRCLE_HELD: i16 = 41;
 
+/// Raw accelerometer units per g. (The figure homebrew libraries give; **not compared with a
+/// console here**.)
+pub const ACCELEROMETER_RAW_PER_G: f32 = 512.0;
+/// Times a second the accelerometer's and the gyroscope's rings get an entry. (About what
+/// homebrew measures; the pad's ring gets 234.)
+const SENSOR_HZ: [u32; 2] = [104, 101];
+/// Times a second the service is polled.
+const POLL_HZ: u32 = 234;
+
+/// What the motion sensors read, in the console's raw units.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Motion {
+    /// The accelerometer's three axes ([`ACCELEROMETER_RAW_PER_G`] units per g).
+    pub accelerometer: [i16; 3],
+    /// The gyroscope's roll, pitch and yaw rates ([`GYROSCOPE_RAW_PER_DPS`] units per degree
+    /// per second).
+    pub gyroscope: [i16; 3],
+}
+
+impl Motion {
+    /// The console's readings for a device that reads `acceleration` (m/s², what holds it up
+    /// included, as a phone reports it) and `turning` (radians per second), both along the
+    /// screen's right, the screen's top and out of the screen towards whoever looks at it.
+    ///
+    /// **Which way each of the console's axes points is not documented where this project
+    /// may look, and has not been compared with a console**: lying flat the console is taken
+    /// to read minus one g on its second axis, the other two are taken as the screen's left
+    /// and bottom, and roll, pitch and yaw as turning about the screen's top, right and
+    /// front. A game that tilts the wrong way says which of these to turn round.
+    pub fn from_device(acceleration: [f32; 3], turning: [f32; 3]) -> Self {
+        let raw = |v: f32| v.round().clamp(-32768.0, 32767.0) as i16;
+        let g = ACCELEROMETER_RAW_PER_G / 9.806_65;
+        let dps = GYROSCOPE_RAW_PER_DPS * 180.0 / std::f32::consts::PI;
+        let [ax, ay, az] = acceleration;
+        let [gx, gy, gz] = turning;
+        Self {
+            accelerometer: [raw(-ax * g), raw(-az * g), raw(ay * g)],
+            gyroscope: [raw(gy * dps), raw(gx * dps), raw(gz * dps)],
+        }
+    }
+}
+
 /// Scripted button presses: `(first frame, number of frames, button mask)`, in 60 Hz frames.
 #[derive(Debug, Default, Clone)]
 pub struct InputScript {
@@ -123,6 +165,8 @@ pub struct InputScript {
     /// Pushes of the circle pad: `(first frame, number of frames, x, y)`, each axis from
     /// -[`CIRCLE_MOST`] to [`CIRCLE_MOST`] with up and right positive.
     pub sticks: Vec<(u64, u64, i16, i16)>,
+    /// What the motion sensors read now (nothing, without any).
+    pub motion: Motion,
 }
 
 impl InputScript {
@@ -172,6 +216,11 @@ pub struct Hid {
     touch_index: u32,
     started: bool,
     handles: Option<IpcHandles>,
+    /// For the accelerometer and the gyroscope: how far along each is towards its next entry
+    /// (in [`SENSOR_HZ`] per poll, out of [`POLL_HZ`]) and its ring's last entry, if any. Not
+    /// part of a snapshot: after one is loaded the rings start again at their first entry.
+    sensor_due: [u32; 2],
+    sensor_index: [Option<u32>; 2],
     /// Whether the accelerometer is enabled.
     pub accelerometer: bool,
     /// Whether the low-rate gyroscope is enabled.
@@ -222,8 +271,8 @@ impl HleService for Hid {
     }
 
     /// Once per frame: appends a pad entry to the ring in shared memory and signals the pad
-    /// events. The pad section (buttons and circle pad) and the touch section are maintained;
-    /// the motion sensors stay zero.
+    /// events. The pad section (buttons and circle pad) and the touch section are maintained,
+    /// and those of the motion sensors that are enabled.
     fn poll(&mut self, now: u64, ctx: &mut ServiceContext<'_>) -> Result<()> {
         self.next_update = kitsune_kernel::next_period(self.next_update, now, PAD_UPDATE_TICKS);
         let Some(h) = self.handles else {
@@ -309,6 +358,56 @@ impl HleService for Hid {
         }
         ctx.signal_event(h.events[0]);
         ctx.signal_event(h.events[1]);
+        let motion = self
+            .input
+            .as_ref()
+            .and_then(|i| i.lock().ok().map(|s| s.motion))
+            .unwrap_or_default();
+        let [roll, pitch, yaw] = motion.gyroscope;
+        // (section, entries in its ring, the raw entry, a ring entry, its event)
+        let sensors = [
+            (
+                layout::ACCELEROMETER,
+                8,
+                motion.accelerometer,
+                motion.accelerometer,
+                h.events[2],
+            ),
+            // The gyroscope's ring entries hold yaw before pitch; its raw entry does not.
+            (
+                layout::GYROSCOPE,
+                32,
+                motion.gyroscope,
+                [roll, yaw, pitch],
+                h.events[3],
+            ),
+        ];
+        for (k, (section, entries, raw, entry, event)) in sensors.into_iter().enumerate() {
+            if ![self.accelerometer, self.gyroscope][k] {
+                (self.sensor_due[k], self.sensor_index[k]) = (0, None);
+                continue;
+            }
+            self.sensor_due[k] += SENSOR_HZ[k];
+            if self.sensor_due[k] < POLL_HZ {
+                continue;
+            }
+            self.sensor_due[k] -= POLL_HZ;
+            let index = self.sensor_index[k].map_or(0, |i| (i + 1) % entries);
+            self.sensor_index[k] = Some(index);
+            let at = base + section as u32;
+            if index == 0 {
+                let (lo, hi) = (ctx.mem.read_u32(at)?, ctx.mem.read_u32(at + 4)?);
+                ctx.mem.kernel_write(at + 8, &lo.to_le_bytes())?;
+                ctx.mem.kernel_write(at + 12, &hi.to_le_bytes())?;
+                ctx.mem.kernel_write(at, &now.to_le_bytes())?;
+            }
+            ctx.mem.kernel_write(at + 0x10, &index.to_le_bytes())?;
+            let bytes =
+                |v: [i16; 3]| -> Vec<u8> { v.iter().flat_map(|c| c.to_le_bytes()).collect() };
+            ctx.mem.kernel_write(at + 0x18, &bytes(raw))?;
+            ctx.mem.kernel_write(at + 0x20 + index * 6, &bytes(entry))?;
+            ctx.signal_event(event);
+        }
         Ok(())
     }
 
@@ -472,6 +571,51 @@ mod tests {
             "the same handles are returned each time"
         );
         assert_eq!(hid.ipc_handles().unwrap().shared_memory, w[3]);
+    }
+
+    #[test]
+    fn an_enabled_sensor_fills_its_ring_and_a_disabled_one_does_not() {
+        let input: SharedInput = Arc::default();
+        input.lock().unwrap().motion = Motion::from_device([0.0, 0.0, 9.806_65], [0.0, 0.0, 1.0]);
+        let (mut hid, mut bed) = (Hid::with_input(input), TestBed::new());
+        let shared = bed.call_words(&mut hid, &[0x000A_0000]).words()[3];
+        let base = 0x1000_0000;
+        bed.mem
+            .map_zeroed(base, 0x1000, kitsune_memory::Perm::RW)
+            .unwrap();
+        if let Some(Object::SharedMemory { mappings, .. }) = bed.handles.get_mut(shared) {
+            mappings.push(base);
+        }
+        bed.call_words(&mut hid, &[0x0013_0000]);
+        for tick in 0..POLL_HZ as u64 {
+            bed.poll(&mut hid, tick * PAD_UPDATE_TICKS);
+        }
+        // Lying flat and turning one radian a second about the screen's front: no entry for
+        // the accelerometer, which is off, and 101 for the gyroscope, the last one the
+        // 101st of a ring of 32 (yaw is the second number of a ring entry).
+        let accelerometer = base + layout::ACCELEROMETER as u32;
+        assert_eq!(
+            bed.mem.read_bytes(accelerometer, 0x50).unwrap(),
+            vec![0; 0x50]
+        );
+        let gyroscope = base + layout::GYROSCOPE as u32;
+        let index = bed.mem.read_u32(gyroscope + 0x10).unwrap();
+        assert_eq!(index, 100 % 32);
+        let yaw = (GYROSCOPE_RAW_PER_DPS * 180.0 / std::f32::consts::PI).round() as u16;
+        assert_eq!(
+            bed.mem.read_u16(gyroscope + 0x20 + index * 6 + 2).unwrap(),
+            yaw
+        );
+        assert_eq!(bed.mem.read_u16(gyroscope + 0x18 + 4).unwrap(), yaw);
+        // The accelerometer, once on, reads minus one g on its second axis.
+        bed.call_words(&mut hid, &[0x0011_0000]);
+        for tick in POLL_HZ as u64..POLL_HZ as u64 + 3 {
+            bed.poll(&mut hid, tick * PAD_UPDATE_TICKS);
+        }
+        assert_eq!(
+            bed.mem.read_u16(accelerometer + 0x20 + 2).unwrap() as i16,
+            -512
+        );
     }
 
     #[test]

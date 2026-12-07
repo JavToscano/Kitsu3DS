@@ -31,6 +31,12 @@ object Native {
 
     external fun sessionInput(id: Long, pad: Int, touchX: Int, touchY: Int, stickX: Int, stickY: Int)
 
+    /**
+     * What the accelerometer (m/s²) and the gyroscope (radians per second) read, along the
+     * screen's right, its top and out of it.
+     */
+    external fun sessionMotion(id: Long, ax: Float, ay: Float, az: Float, gx: Float, gy: Float, gz: Float)
+
     external fun sessionSurface(id: Long, screen: Int, surface: android.view.Surface?)
 
     external fun sessionFrame(id: Long, screen: Int, pixels: ByteBuffer): Int

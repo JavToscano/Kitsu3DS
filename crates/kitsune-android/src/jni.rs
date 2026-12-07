@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use jni::JNIEnv;
 use jni::objects::{JByteBuffer, JObject, JShortArray, JString, JValue};
-use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::sys::{jboolean, jfloat, jint, jlong, jstring};
 
 use crate::port::{self, json_string};
 use crate::session::{Config, Screen, Session};
@@ -212,6 +212,34 @@ pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionInput<'local>(
         {
             let axis = |v: jint| v.clamp(-0x9C, 0x9C) as i16;
             session.set_input(pad as u32, touch, (axis(stick_x), axis(stick_y)));
+        }
+    });
+}
+
+/// `sessionMotion(id: Long, ax: Float, ay: Float, az: Float, gx: Float, gy: Float, gz: Float)`
+///
+/// Sets what the device's accelerometer (m/s²) and gyroscope (radians per second) read, along
+/// the screen's right, its top and out of it.
+// SAFETY: the exported name is the one the Java virtual machine looks up for
+// `org.kitsu3ds.app.Native.sessionMotion`; nothing else in the process defines it.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_org_kitsu3ds_app_Native_sessionMotion<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    id: jlong,
+    ax: jfloat,
+    ay: jfloat,
+    az: jfloat,
+    gx: jfloat,
+    gy: jfloat,
+    gz: jfloat,
+) {
+    let _ = catch_unwind(|| {
+        if let Some(session) = session(id)
+            && let Ok(session) = session.lock()
+        {
+            session.set_motion([ax, ay, az], [gx, gy, gz]);
         }
     });
 }

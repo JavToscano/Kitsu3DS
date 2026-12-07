@@ -89,6 +89,7 @@ struct Control {
     pad: u32,
     touch: Option<(u16, u16)>,
     stick: (i16, i16),
+    motion: kitsune_hle::hid::Motion,
     paused: bool,
     /// Frames to run per frame of real time (1 is normal).
     speed: u32,
@@ -179,6 +180,15 @@ impl Session {
     /// picture of it about twice a second.
     pub fn outputs(&self) -> &kitsune_gl::Outputs {
         &self.outputs
+    }
+
+    /// Sets what the device's motion sensors read: `acceleration` in m/s² and `turning` in
+    /// radians per second, along the screen's right, its top and out of it
+    /// ([`kitsune_hle::hid::Motion::from_device`]).
+    pub fn set_motion(&self, acceleration: [f32; 3], turning: [f32; 3]) {
+        if let Ok(mut c) = self.control.lock() {
+            c.motion = kitsune_hle::hid::Motion::from_device(acceleration, turning);
+        }
     }
 
     /// Sets the buttons held (bits of [`kitsune_hle::hid::button`]) and the touch on the bottom
@@ -509,7 +519,7 @@ impl Machine {
         let mut worked = Duration::ZERO;
         let may_skip = std::env::var_os("KITSUNE_NO_SKIP").is_none();
         loop {
-            let (pad, touch, stick, paused, speed, save, load) = {
+            let (pad, touch, stick, motion, paused, speed, save, load) = {
                 let Ok(mut c) = control.lock() else {
                     return "the app's side of the session panicked".to_string();
                 };
@@ -520,6 +530,7 @@ impl Machine {
                     c.pad,
                     c.touch,
                     c.stick,
+                    c.motion,
                     c.paused,
                     c.speed.max(1),
                     c.save.take(),
@@ -556,6 +567,7 @@ impl Machine {
                 script.presses.clear();
                 script.touches.clear();
                 script.sticks.clear();
+                script.motion = motion;
                 if stick != (0, 0) {
                     script.sticks.push((self.frame, 6, stick.0, stick.1));
                 }
